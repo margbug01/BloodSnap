@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #if !__has_feature(objc_arc)
 #error "mac_app.m must be compiled with -fobjc-arc"
@@ -97,11 +98,13 @@ int32_t myss_mac_has_tcc_cdhash(void) {
 /* ---- Token-handle byte-buffer store ---- */
 
 #define MYSS_BUF_SLOT_CAP 256
+#define MYSS_BUF_MMAP_THRESHOLD ((size_t)262144u) /* 256 KiB */
 
 typedef struct {
     uint64_t token;
     uint8_t *data;
     size_t len;
+    bool is_mmap;
 } myss_buf_slot_t;
 
 static pthread_mutex_t g_buf_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -127,7 +130,18 @@ int32_t myss_mac_buf_store_bytes(
     }
 
     size_t n = (size_t)len;
-    uint8_t *copy = (uint8_t *)malloc(n);
+    bool is_mmap = false;
+    uint8_t *copy = NULL;
+    if (n >= MYSS_BUF_MMAP_THRESHOLD) {
+        void *mapped = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mapped != MAP_FAILED) {
+            copy = (uint8_t *)mapped;
+            is_mmap = true;
+        }
+    }
+    if (copy == NULL) {
+        copy = (uint8_t *)malloc(n);
+    }
     if (copy == NULL) {
         return MYSS_MAC_ERR_FAILED;
     }
@@ -145,6 +159,7 @@ int32_t myss_mac_buf_store_bytes(
             g_buf_slots[i].token = tok;
             g_buf_slots[i].data = copy;
             g_buf_slots[i].len = n;
+            g_buf_slots[i].is_mmap = is_mmap;
             stored = true;
             break;
         }
@@ -152,7 +167,11 @@ int32_t myss_mac_buf_store_bytes(
     pthread_mutex_unlock(&g_buf_mu);
 
     if (!stored) {
-        free(copy);
+        if (is_mmap) {
+            (void)munmap(copy, n);
+        } else {
+            free(copy);
+        }
         return MYSS_MAC_ERR_FAILED;
     }
     *out_token = tok;
@@ -185,23 +204,27 @@ void myss_mac_buf_free(uint64_t token) {
     }
     uint8_t *to_free = NULL;
     size_t to_len = 0;
+    bool to_is_mmap = false;
     pthread_mutex_lock(&g_buf_mu);
     for (int i = 0; i < MYSS_BUF_SLOT_CAP; i++) {
         if (g_buf_slots[i].token == token) {
             to_free = g_buf_slots[i].data;
             to_len = g_buf_slots[i].len;
+            to_is_mmap = g_buf_slots[i].is_mmap;
             g_buf_slots[i].token = 0u;
             g_buf_slots[i].data = NULL;
             g_buf_slots[i].len = 0;
+            g_buf_slots[i].is_mmap = false;
             break;
         }
     }
     pthread_mutex_unlock(&g_buf_mu);
     if (to_free != NULL) {
-        if (to_len > 0) {
-            memset(to_free, 0, to_len);
+        if (to_is_mmap) {
+            (void)munmap(to_free, to_len);
+        } else {
+            free(to_free);
         }
-        free(to_free);
     }
 }
 
@@ -560,12 +583,21 @@ int32_t myss_mac_app_init(void) {
     }
 }
 
+static bool myss_event_is_motion_only(NSEvent *e) {
+    if (e == nil) {
+        return true;
+    }
+    NSEventType t = e.type;
+    return (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged);
+}
+
 int32_t myss_mac_pump_events(uint32_t timeout_ms) {
     @autoreleasepool {
         if (![NSThread isMainThread] || NSApp == nil) {
             return MYSS_MAC_ERR_NO_APP;
         }
         int32_t pumped = 0;
+        bool needs_window_update = false;
         NSDate *deadline = (timeout_ms == 0u || myss_event_has_pending())
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:((double)timeout_ms / 1000.0)];
@@ -575,9 +607,12 @@ int32_t myss_mac_pump_events(uint32_t timeout_ms) {
                                             inMode:NSDefaultRunLoopMode
                                            dequeue:YES];
         if (ev != nil) {
+            if (!myss_event_is_motion_only(ev)) {
+                needs_window_update = true;
+            }
             [NSApp sendEvent:ev];
             pumped++;
-            while (pumped < 64) {
+            while (pumped < 16) {
                 NSEvent *more = [NSApp nextEventMatchingMask:NSEventMaskAny
                                                    untilDate:[NSDate distantPast]
                                                       inMode:NSDefaultRunLoopMode
@@ -585,10 +620,15 @@ int32_t myss_mac_pump_events(uint32_t timeout_ms) {
                 if (more == nil) {
                     break;
                 }
+                if (!myss_event_is_motion_only(more)) {
+                    needs_window_update = true;
+                }
                 [NSApp sendEvent:more];
                 pumped++;
             }
-            [NSApp updateWindows];
+            if (needs_window_update) {
+                [NSApp updateWindows];
+            }
         }
         return pumped;
     }

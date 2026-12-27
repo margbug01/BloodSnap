@@ -58,8 +58,7 @@ priv struct AppRuntime {
     pub next_stream_id: u64
     pub last_translate_source: str
     pub last_ocr_text: str
-    pub last_capture: Option<myss_core.PixelBuffer>
-    pub collage_inputs: Vec<myss_core.PixelBuffer>
+    pub collage_paths: Vec<str>
     pub input_replace_sess: Option<myss_core.InputReplaceSession>
     pub running: bool
     pub next_capture_seq: u64
@@ -89,8 +88,7 @@ priv fn runtime_new(home: str) -> AppRuntime {
         next_stream_id: 1u64,
         last_translate_source: "",
         last_ocr_text: "",
-        last_capture: .None,
-        collage_inputs: [],
+        collage_paths: [],
         input_replace_sess: .None,
         running: true,
         next_capture_seq: 1u64,
@@ -170,15 +168,18 @@ priv fn decode_utf8_payload(bytes: [u8]) -> str {
     (try std.text.from_utf8_slice(bytes)).ok() ?? ""
 }
 
-priv fn append_collage_candidate(mut rt: AppRuntime, img: myss_core.PixelBuffer) {
-    if rt.collage_inputs.len() >= 8u64 {
-        let trimmed: Vec<myss_core.PixelBuffer> = []
-        for i in 1..rt.collage_inputs.len() {
-            trimmed.push(rt.collage_inputs[i].clone())
-        }
-        rt.collage_inputs = trimmed
+priv fn append_collage_path(mut rt: AppRuntime, path: str) {
+    if path.is_empty() {
+        return
     }
-    rt.collage_inputs.push(img.clone())
+    if rt.collage_paths.len() >= 8u64 {
+        let trimmed: Vec<str> = []
+        for i in 1..rt.collage_paths.len() {
+            trimmed.push(rt.collage_paths[i].clone())
+        }
+        rt.collage_paths = trimmed
+    }
+    rt.collage_paths.push(path.clone())
 }
 
 priv fn handle_copy_image(
@@ -190,6 +191,7 @@ priv fn handle_copy_image(
         err => {
             log_mac_error("encode_png", err)
             write_toast("MySs", myss_core.localize("导出失败", lang))
+            myss_mac.MacHost.reclaim_memory()
             return
         }
     }
@@ -203,12 +205,26 @@ priv fn handle_copy_image(
     try { std.sys.Fs.make_dir_all(tmp_dir)? } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("myss[clipboard]: mkdir failed for $tmp_dir")
     }
+    let seq = rt.next_capture_seq
     let decision = myss_core.plan_clipboard_projection(
         front_bundle,
         tmp_dir,
-        rt.next_capture_seq,
+        seq,
         true,
     )
+    let saved_path = if !decision.temp_path.is_empty() {
+        decision.temp_path.clone()
+    } else {
+        let hist_dir = std.path.join(rt.home, ".cache/myss/history")
+        try { std.sys.Fs.make_dir_all(hist_dir)? } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("myss[history]: mkdir failed for $hist_dir")
+        }
+        std.path.join(hist_dir, "shot-${seq}.png")
+    }
+    try { std.sys.Fs.write(saved_path, png)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("myss[history]: write failed for $saved_path")
+    }
+
     let copied = if (try myss_mac.MacHost.clipboard_write_smart(png, decision.temp_path, decision.mode)).is_ok() {
         true
     } else {
@@ -224,11 +240,11 @@ priv fn handle_copy_image(
         }
     }
     if !copied {
+        myss_mac.MacHost.reclaim_memory()
         return
     }
 
-    let ts = rt.next_capture_seq.to_i64() * 1000i64
-    let seq = rt.next_capture_seq
+    let ts = seq.to_i64() * 1000i64
     rt.next_capture_seq += 1u64
     let entry_opt = myss_core.history_ring_enqueue(
         mut rt.history,
@@ -245,19 +261,19 @@ priv fn handle_copy_image(
     let shelf_item = myss_core.shelf_store_add(
         mut rt.shelf,
         "Shot #${seq} (${img.width}x${img.height})",
-        decision.temp_path,
+        saved_path,
         img.width,
         img.height,
         ts,
     )
     let _ = shelf_item
-    rt.last_capture = .Some(img.clone())
-    append_collage_candidate(mut rt, img)
+    append_collage_path(mut rt, saved_path)
     try { myss_mac.MacHost.quick_access_show(img, "MySs #${seq}")? } catch {
         err => log_mac_error("quick_access_show", err)
     }
     let msg = "${img.width}x${img.height} PNG"
     write_toast(myss_core.localize("已复制截图", lang), msg)
+    myss_mac.MacHost.reclaim_memory()
 }
 
 priv fn handle_save_image(
@@ -271,16 +287,21 @@ priv fn handle_save_image(
     let chosen = try { myss_mac.MacHost.save_panel(suggested)? } catch {
         err => {
             log_mac_error("save_panel", err)
+            myss_mac.MacHost.reclaim_memory()
             return
         }
     }
-    let .Some(dest) = chosen else { return }
+    let .Some(dest) = chosen else {
+        myss_mac.MacHost.reclaim_memory()
+        return
+    }
     let encoded = if is_jpeg {
         let q = rt.config.jpeg_quality.to_f64() / 100.0
         try { myss_mac.MacHost.encode_jpeg(img, q)? } catch {
             err => {
                 log_mac_error("encode_jpeg", err)
                 write_toast("MySs", myss_core.localize("导出失败", lang))
+                myss_mac.MacHost.reclaim_memory()
                 return
             }
         }
@@ -289,6 +310,7 @@ priv fn handle_save_image(
             err => {
                 log_mac_error("encode_png", err)
                 write_toast("MySs", myss_core.localize("导出失败", lang))
+                myss_mac.MacHost.reclaim_memory()
                 return
             }
         }
@@ -304,6 +326,7 @@ priv fn handle_save_image(
     } else {
         write_toast("MySs", myss_core.localize("保存失败", lang))
     }
+    myss_mac.MacHost.reclaim_memory()
 }
 
 priv fn looks_like_latex_formula(text: str) -> bool {
@@ -394,6 +417,7 @@ priv fn handle_ocr_image(
 }
 
 priv fn start_area_capture(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
+    myss_mac.MacHost.quick_access_close()
     let lang = rt.config.interface_language
     if !ensure_permission(rt, .ScreenRecording) {
         return
@@ -422,6 +446,7 @@ priv fn start_area_capture(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Std
 priv fn run_fullscreen_capture(
     mut rt: AppRuntime,
 ) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+    myss_mac.MacHost.quick_access_close()
     let lang = rt.config.interface_language
     if !ensure_permission(rt, .ScreenRecording) {
         return
@@ -773,25 +798,42 @@ priv fn collage_mode_from_segment(seg: i64) -> myss_core.CollageLayoutMode {
     }
 }
 
-priv fn open_collage_studio(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
+priv fn load_collage_inputs(
+    paths: [str],
+) -> Vec<myss_core.PixelBuffer> needs { myss_mac.MacHost, std.sys.Fs } {
     let inputs: Vec<myss_core.PixelBuffer> = []
-    for i in 0..rt.collage_inputs.len() {
-        inputs.push(rt.collage_inputs[i].clone())
+    let limit = if paths.len() > 8u64 { 8u64 } else { paths.len() }
+    for i in 0..limit {
+        let raw = try { std.sys.Fs.read(paths[i])? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        if raw.is_empty() {
+            continue
+        }
+        if (try myss_mac.MacHost.decode_image(raw)).ok() is .Some(decoded) {
+            inputs.push(decoded)
+        }
     }
-    if inputs.is_empty() {
-        if rt.last_capture is .Some(img) {
-            inputs.push(img.clone())
-        } else {
+    inputs
+}
+
+priv fn open_collage_studio(
+    rt: AppRuntime,
+) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+    {
+        let inputs = load_collage_inputs(rt.collage_paths)
+        if inputs.is_empty() {
             inputs.push(myss_core.pixel_buffer_blank(160u32, 120u32, myss_core.rgba(48u8, 82u8, 148u8, 255u8), 2.0))
             inputs.push(myss_core.pixel_buffer_blank(160u32, 120u32, myss_core.rgba(40u8, 136u8, 128u8, 255u8), 2.0))
         }
-    }
-    let opts = myss_core.collage_options_default()
-    if myss_core.stitch_collage(inputs, opts) is .Some(preview) {
-        let _ = try { myss_mac.MacHost.collage_window_show(preview)? } catch {
-            err => log_mac_error("collage_window_show", err)
+        let opts = myss_core.collage_options_default()
+        if myss_core.stitch_collage(inputs, opts) is .Some(preview) {
+            let _ = try { myss_mac.MacHost.collage_window_show(preview)? } catch {
+                err => log_mac_error("collage_window_show", err)
+            }
         }
     }
+    myss_mac.MacHost.reclaim_memory()
 }
 
 priv fn open_shelf(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
@@ -895,7 +937,7 @@ priv fn handle_settings_saved(
 /// Dispatches a single native host event into MySs core/mac handlers.
 pub fn dispatch_event(
     mut rt: AppRuntime,
-    ev: myss_mac.HostEvent,
+    move ev: myss_mac.HostEvent,
 ) needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let k = ev.kind
     if k == myss_mac.EVENT_MENU_QUIT {
@@ -992,6 +1034,7 @@ pub fn dispatch_event(
     }
     if k == myss_mac.EVENT_PERMISSION_CLOSED {
         myss_mac.MacHost.permission_guide_close()
+        myss_mac.MacHost.reclaim_memory()
         return
     }
     if k == myss_mac.EVENT_MENU_CHECK_UPDATE {
@@ -1002,20 +1045,24 @@ pub fn dispatch_event(
     }
 
     // Overlay & Pin actions
+    if k == myss_mac.EVENT_OVERLAY_CANCEL || k == myss_mac.EVENT_PIN_CLOSED {
+        myss_mac.MacHost.reclaim_memory()
+        return
+    }
     if k == myss_mac.EVENT_OVERLAY_COPY || k == myss_mac.EVENT_PIN_COPY {
-        if myss_mac.event_to_pixel_buffer(ev) is .Some(buf) {
+        if myss_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
             handle_copy_image(mut rt, buf)
         }
         return
     }
     if k == myss_mac.EVENT_OVERLAY_SAVE || k == myss_mac.EVENT_PIN_SAVE {
-        if myss_mac.event_to_pixel_buffer(ev) is .Some(buf) {
+        if myss_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
             handle_save_image(rt, buf)
         }
         return
     }
     if k == myss_mac.EVENT_OVERLAY_PIN {
-        if myss_mac.event_to_pixel_buffer(ev) is .Some(buf) {
+        if myss_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
             let _ = try { myss_mac.MacHost.pin_show(buf, std.f64.NAN, std.f64.NAN)? } catch {
                 err => {
                     log_mac_error("pin_show", err)
@@ -1023,10 +1070,11 @@ pub fn dispatch_event(
                 }
             }
         }
+        myss_mac.MacHost.reclaim_memory()
         return
     }
     if k == myss_mac.EVENT_OVERLAY_OCR || k == myss_mac.EVENT_PIN_OCR {
-        if myss_mac.event_to_pixel_buffer(ev) is .Some(buf) {
+        if myss_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
             handle_ocr_image(mut rt, buf)
         }
         return
@@ -1303,11 +1351,15 @@ pub fn dispatch_event(
 
     // Collage, Shelf, History, Settings window events
     if k == myss_mac.EVENT_COLLAGE_EXPORT {
-        let opts = myss_core.collage_options_default()
-        opts.layout = collage_mode_from_segment(ev.param1)
-        if myss_core.stitch_collage(rt.collage_inputs, opts) is .Some(out) {
-            handle_save_image(rt, out)
+        {
+            let inputs = load_collage_inputs(rt.collage_paths)
+            let opts = myss_core.collage_options_default()
+            opts.layout = collage_mode_from_segment(ev.param1)
+            if myss_core.stitch_collage(inputs, opts) is .Some(out) {
+                handle_save_image(rt, out)
+            }
         }
+        myss_mac.MacHost.reclaim_memory()
         return
     }
     if k == myss_mac.EVENT_COLLAGE_CLOSED {
@@ -1338,10 +1390,12 @@ pub fn dispatch_event(
     }
     if k == myss_mac.EVENT_SHELF_CLOSED {
         myss_mac.MacHost.shelf_close()
+        myss_mac.MacHost.reclaim_memory()
         return
     }
     if k == myss_mac.EVENT_HISTORY_CLOSED {
         myss_mac.MacHost.history_window_close()
+        myss_mac.MacHost.reclaim_memory()
         return
     }
     if k == myss_mac.EVENT_SETTINGS_SAVED {
@@ -1350,6 +1404,7 @@ pub fn dispatch_event(
     }
     if k == myss_mac.EVENT_SETTINGS_CLOSED {
         myss_mac.MacHost.settings_window_close()
+        myss_mac.MacHost.reclaim_memory()
         return
     }
 }
@@ -1410,7 +1465,7 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
                 }
             }
             let .Some(ev) = ev_opt else { break }
-            dispatch_event(mut rt, ev)
+            dispatch_event(mut rt, move ev)
             if !rt.running { break }
             continue()
         }

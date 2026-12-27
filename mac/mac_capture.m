@@ -14,15 +14,111 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #if !__has_feature(objc_arc)
 #error "mac_capture.m must be compiled with -fobjc-arc"
 #endif
+
+/* Exported internal helper for direct zero-copy CGImageRef display capture. */
+int32_t myss_mac_capture_display_cgimage(
+    uint32_t display_id,
+    void **out_cgimage,
+    double *out_scale,
+    int32_t *out_cs
+);
+
+#define MYSS_CAP_MMAP_THRESHOLD ((size_t)262144u) /* 256 KiB */
+
+typedef struct {
+    uint8_t *ptr;
+    size_t len;
+    bool is_mmap;
+} myss_cap_buf_t;
+
+static myss_cap_buf_t myss_cap_buf_alloc(size_t n, bool zero_init) {
+    myss_cap_buf_t out = { .ptr = NULL, .len = 0, .is_mmap = false };
+    if (n == 0) {
+        return out;
+    }
+    if (n >= MYSS_CAP_MMAP_THRESHOLD) {
+        void *mapped = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mapped != MAP_FAILED) {
+            out.ptr = (uint8_t *)mapped;
+            out.len = n;
+            out.is_mmap = true;
+            return out;
+        }
+    }
+    uint8_t *mem = zero_init ? (uint8_t *)calloc(1, n) : (uint8_t *)malloc(n);
+    if (mem != NULL) {
+        out.ptr = mem;
+        out.len = n;
+        out.is_mmap = false;
+    }
+    return out;
+}
+
+static void myss_cap_buf_free(myss_cap_buf_t *b) {
+    if (b == NULL || b->ptr == NULL) {
+        return;
+    }
+    if (b->is_mmap) {
+        (void)munmap(b->ptr, b->len);
+    } else {
+        free(b->ptr);
+    }
+    b->ptr = NULL;
+    b->len = 0;
+    b->is_mmap = false;
+}
+
+static void myss_provider_munmap_cb(void *info, const void *data, size_t size) {
+    (void)info;
+    if (data != NULL && size > 0) {
+        (void)munmap((void *)(uintptr_t)data, size);
+    }
+}
+
+static void myss_provider_free_cb(void *info, const void *data, size_t size) {
+    (void)info;
+    (void)size;
+    free((void *)(uintptr_t)data);
+}
+
+static bool myss_rgba_has_non_opaque_alpha(const uint8_t *buf, size_t pixel_count) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const uint32_t *px = (const uint32_t *)buf;
+    size_t i = 0;
+    while (i < pixel_count) {
+        size_t end = i + 4096u;
+        if (end > pixel_count) {
+            end = pixel_count;
+        }
+        uint32_t chunk = 0xFF000000u;
+        for (; i < end; i++) {
+            chunk &= px[i];
+        }
+        if ((chunk & 0xFF000000u) != 0xFF000000u) {
+            return true;
+        }
+    }
+    return false;
+#else
+    for (size_t i = 0; i < pixel_count; i++) {
+        if (buf[i * 4u + 3u] != 255u) {
+            return true;
+        }
+    }
+    return false;
+#endif
+}
 
 /* ---- Color space & RGBA <-> CGImage helpers ---- */
 
@@ -159,8 +255,8 @@ static CGImageRef myss_cgimage_from_straight_rgba(
 
     if (opaque_rgb) {
         /* Composite straight RGBA over white into RGBX for JPEG encoding. */
-        uint8_t *tmp = (uint8_t *)malloc(total);
-        if (tmp == NULL) {
+        myss_cap_buf_t tmp = myss_cap_buf_alloc(total, false);
+        if (tmp.ptr == NULL) {
             CGColorSpaceRelease(cs);
             return NULL;
         }
@@ -169,20 +265,19 @@ static CGImageRef myss_cgimage_from_straight_rgba(
             size_t o = i * 4u;
             uint32_t a = rgba[o + 3u];
             uint32_t inv = 255u - a;
-            tmp[o] = (uint8_t)((rgba[o] * a + 255u * inv + 127u) / 255u);
-            tmp[o + 1u] = (uint8_t)((rgba[o + 1u] * a + 255u * inv + 127u) / 255u);
-            tmp[o + 2u] = (uint8_t)((rgba[o + 2u] * a + 255u * inv + 127u) / 255u);
-            tmp[o + 3u] = 255u;
+            tmp.ptr[o] = (uint8_t)((rgba[o] * a + 255u * inv + 127u) / 255u);
+            tmp.ptr[o + 1u] = (uint8_t)((rgba[o + 1u] * a + 255u * inv + 127u) / 255u);
+            tmp.ptr[o + 2u] = (uint8_t)((rgba[o + 2u] * a + 255u * inv + 127u) / 255u);
+            tmp.ptr[o + 3u] = 255u;
         }
-        CFDataRef data = CFDataCreate(kCFAllocatorDefault, tmp, (CFIndex)total);
-        free(tmp);
-        if (data == NULL) {
-            CGColorSpaceRelease(cs);
-            return NULL;
-        }
-        CGDataProviderRef prov = CGDataProviderCreateWithCFData(data);
-        CFRelease(data);
+        CGDataProviderRef prov = CGDataProviderCreateWithData(
+            NULL,
+            tmp.ptr,
+            tmp.len,
+            tmp.is_mmap ? myss_provider_munmap_cb : myss_provider_free_cb
+        );
         if (prov == NULL) {
+            myss_cap_buf_free(&tmp);
             CGColorSpaceRelease(cs);
             return NULL;
         }
@@ -193,13 +288,9 @@ static CGImageRef myss_cgimage_from_straight_rgba(
         return img;
     }
 
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, rgba, (CFIndex)total);
-    if (data == NULL) {
-        CGColorSpaceRelease(cs);
-        return NULL;
-    }
-    CGDataProviderRef prov = CGDataProviderCreateWithCFData(data);
-    CFRelease(data);
+    /* Synchronous non-copying path for encode_png_rgba: caller finishes CGImageDestinationFinalize
+     * and releases the returned CGImageRef before `rgba` is mutated or freed. */
+    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, rgba, total, NULL);
     if (prov == NULL) {
         CGColorSpaceRelease(cs);
         return NULL;
@@ -216,12 +307,15 @@ static bool myss_cgimage_to_straight_rgba(
     uint32_t *out_w,
     uint32_t *out_h,
     int32_t *out_cs,
-    uint8_t **out_rgba,
-    size_t *out_len
+    myss_cap_buf_t *out_buf
 ) {
-    if (image == NULL) {
+    if (image == NULL || out_buf == NULL) {
         return false;
     }
+    out_buf->ptr = NULL;
+    out_buf->len = 0;
+    out_buf->is_mmap = false;
+
     size_t w = CGImageGetWidth(image);
     size_t h = CGImageGetHeight(image);
     if (w == 0 || h == 0 || w > 32768u || h > 32768u) {
@@ -235,18 +329,21 @@ static bool myss_cgimage_to_straight_rgba(
     CGColorSpaceRef src_cs = CGImageGetColorSpace(image);
     int32_t cs_tag = myss_detect_colorspace_tag(src_cs);
 
-    uint8_t *buf = (uint8_t *)calloc(1, total);
-    if (buf == NULL) {
+    myss_cap_buf_t buf = myss_cap_buf_alloc(total, true);
+    if (buf.ptr == NULL) {
         return false;
     }
 
-    /* Fast exact path: if image is already 8bpc straight RGBA32, copy rows directly without premultiply loss. */
     CGBitmapInfo src_bi = CGImageGetBitmapInfo(image);
     CGImageAlphaInfo src_alpha = (CGImageAlphaInfo)(src_bi & kCGBitmapAlphaInfoMask);
     CGBitmapInfo src_order = src_bi & kCGBitmapByteOrderMask;
+    bool cs_is_rgb = (src_cs == NULL || CGColorSpaceGetModel(src_cs) == kCGColorSpaceModelRGB);
+
+    /* Fast exact path 1: already 8bpc straight RGBA32 (32Big), copy rows directly. */
     bool order_is_32big = (src_order == kCGBitmapByteOrderDefault || src_order == kCGBitmapByteOrder32Big);
     if (CGImageGetBitsPerComponent(image) == 8 &&
         CGImageGetBitsPerPixel(image) == 32 &&
+        cs_is_rgb &&
         order_is_32big &&
         (src_alpha == kCGImageAlphaLast || src_alpha == kCGImageAlphaNoneSkipLast)) {
         CGDataProviderRef prov = CGImageGetDataProvider(image);
@@ -255,11 +352,12 @@ static bool myss_cgimage_to_straight_rgba(
             size_t src_bpr = CGImageGetBytesPerRow(image);
             const uint8_t *src_bytes = CFDataGetBytePtr(raw);
             CFIndex raw_len = CFDataGetLength(raw);
-            if (src_bytes != NULL && src_bpr >= w * 4u && (uint64_t)raw_len >= (uint64_t)src_bpr * (uint64_t)h) {
+            if (src_bytes != NULL && src_bpr >= w * 4u && raw_len >= 0 &&
+                (uint64_t)raw_len >= (uint64_t)src_bpr * (uint64_t)h) {
                 for (size_t y = 0; y < h; y++) {
-                    memcpy(buf + y * (w * 4u), src_bytes + y * src_bpr, w * 4u);
+                    memcpy(buf.ptr + y * (w * 4u), src_bytes + y * src_bpr, w * 4u);
                     if (src_alpha == kCGImageAlphaNoneSkipLast) {
-                        uint8_t *row = buf + y * (w * 4u);
+                        uint8_t *row = buf.ptr + y * (w * 4u);
                         for (size_t x = 0; x < w; x++) {
                             row[x * 4u + 3u] = 255u;
                         }
@@ -269,11 +367,72 @@ static bool myss_cgimage_to_straight_rgba(
                 *out_w = (uint32_t)w;
                 *out_h = (uint32_t)h;
                 *out_cs = cs_tag;
-                *out_rgba = buf;
-                *out_len = total;
+                *out_buf = buf;
                 return true;
             }
             CFRelease(raw);
+        }
+    }
+
+    /* Fast SIMD path 2: 32Little BGRA (ScreenCaptureKit / IOSurface) via vImage channel permute. */
+    if (CGImageGetBitsPerComponent(image) == 8 &&
+        CGImageGetBitsPerPixel(image) == 32 &&
+        cs_is_rgb &&
+        src_order == kCGBitmapByteOrder32Little &&
+        (src_alpha == kCGImageAlphaPremultipliedFirst ||
+         src_alpha == kCGImageAlphaNoneSkipFirst ||
+         src_alpha == kCGImageAlphaFirst)) {
+        CGDataProviderRef prov = CGImageGetDataProvider(image);
+        CFDataRef raw = (prov != NULL) ? CGDataProviderCopyData(prov) : NULL;
+        if (raw != NULL) {
+            size_t src_bpr = CGImageGetBytesPerRow(image);
+            const uint8_t *src_bytes = CFDataGetBytePtr(raw);
+            CFIndex raw_len = CFDataGetLength(raw);
+            if (src_bytes != NULL && src_bpr >= w * 4u && (src_bpr & 3u) == 0u &&
+                raw_len >= 0 && (uint64_t)raw_len >= (uint64_t)src_bpr * (uint64_t)h) {
+                vImage_Buffer src_v = {
+                    .data = (void *)(uintptr_t)src_bytes,
+                    .height = (vImagePixelCount)h,
+                    .width = (vImagePixelCount)w,
+                    .rowBytes = src_bpr,
+                };
+                vImage_Buffer dst_v = {
+                    .data = buf.ptr,
+                    .height = (vImagePixelCount)h,
+                    .width = (vImagePixelCount)w,
+                    .rowBytes = w * 4u,
+                };
+                const uint8_t permute[4] = { 2u, 1u, 0u, 3u }; /* BGRA -> RGBA */
+                vImage_Error verr = vImagePermuteChannels_ARGB8888(&src_v, &dst_v, permute, kvImageNoFlags);
+                CFRelease(raw);
+                if (verr == kvImageNoError) {
+                    size_t px_count = w * h;
+                    if (src_alpha == kCGImageAlphaNoneSkipFirst) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                        uint32_t *px = (uint32_t *)buf.ptr;
+                        for (size_t i = 0; i < px_count; i++) {
+                            px[i] |= 0xFF000000u;
+                        }
+#else
+                        for (size_t i = 0; i < px_count; i++) {
+                            buf.ptr[i * 4u + 3u] = 255u;
+                        }
+#endif
+                    } else if (src_alpha == kCGImageAlphaPremultipliedFirst &&
+                               myss_rgba_has_non_opaque_alpha(buf.ptr, px_count)) {
+                        if (vImageUnpremultiplyData_RGBA8888(&dst_v, &dst_v, kvImageNoFlags) != kvImageNoError) {
+                            myss_unpremultiply_rgba_inplace(buf.ptr, px_count);
+                        }
+                    }
+                    *out_w = (uint32_t)w;
+                    *out_h = (uint32_t)h;
+                    *out_cs = cs_tag;
+                    *out_buf = buf;
+                    return true;
+                }
+            } else {
+                CFRelease(raw);
+            }
         }
     }
 
@@ -285,31 +444,60 @@ static bool myss_cgimage_to_straight_rgba(
         draw_cs = myss_create_colorspace(cs_tag);
     }
     if (draw_cs == NULL) {
-        free(buf);
+        myss_cap_buf_free(&buf);
         return false;
     }
 
     CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
-    CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, w * 4u, draw_cs, bi);
+    CGContextRef ctx = CGBitmapContextCreate(buf.ptr, w, h, 8, w * 4u, draw_cs, bi);
     CGColorSpaceRelease(draw_cs);
     if (ctx == NULL) {
-        free(buf);
+        myss_cap_buf_free(&buf);
         return false;
     }
     CGContextSetBlendMode(ctx, kCGBlendModeCopy);
     CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h), image);
     CGContextRelease(ctx);
 
-    myss_unpremultiply_rgba_inplace(buf, w * h);
+    if (myss_rgba_has_non_opaque_alpha(buf.ptr, w * h)) {
+        myss_unpremultiply_rgba_inplace(buf.ptr, w * h);
+    }
     *out_w = (uint32_t)w;
     *out_h = (uint32_t)h;
     *out_cs = cs_tag;
-    *out_rgba = buf;
-    *out_len = total;
+    *out_buf = buf;
     return true;
 }
 
-/* ---- ScreenCaptureKit Display Capture ---- */
+/* ---- ScreenCaptureKit Display Capture (Cached SCContentFilter + Direct CGImageRef) ---- */
+
+static pthread_mutex_t g_sc_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber *, id> *g_sc_filter_cache = nil;
+static NSMutableDictionary<NSNumber *, NSValue *> *g_sc_size_cache = nil;
+static dispatch_once_t g_sc_obs_once;
+static id g_sc_screen_observer = nil;
+
+static void myss_sc_cache_ensure_observer(void) {
+    dispatch_once(&g_sc_obs_once, ^{
+        g_sc_screen_observer = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+                        pthread_mutex_lock(&g_sc_cache_mu);
+                        [g_sc_filter_cache removeAllObjects];
+                        [g_sc_size_cache removeAllObjects];
+                        pthread_mutex_unlock(&g_sc_cache_mu);
+                    }];
+    });
+}
+
+static void myss_sc_cache_invalidate_display(CGDirectDisplayID display_id) {
+    pthread_mutex_lock(&g_sc_cache_mu);
+    [g_sc_filter_cache removeObjectForKey:@(display_id)];
+    [g_sc_size_cache removeObjectForKey:@(display_id)];
+    pthread_mutex_unlock(&g_sc_cache_mu);
+}
 
 static NSScreen *myss_find_screen_for_display(CGDirectDisplayID display_id) {
     NSArray<NSScreen *> *screens = [NSScreen screens];
@@ -320,6 +508,181 @@ static NSScreen *myss_find_screen_for_display(CGDirectDisplayID display_id) {
         }
     }
     return [NSScreen mainScreen] ?: screens.firstObject;
+}
+
+int32_t myss_mac_capture_display_cgimage(
+    uint32_t display_id,
+    void **out_cgimage,
+    double *out_scale,
+    int32_t *out_cs
+) {
+    if (out_cgimage == NULL || out_scale == NULL || out_cs == NULL) {
+        return MYSS_MAC_ERR_INVALID_ARG;
+    }
+    *out_cgimage = NULL;
+    *out_scale = 1.0;
+    *out_cs = MYSS_CS_UNKNOWN;
+
+    /* Check permission silently FIRST so SCShareableContent never triggers an unexpected modal. */
+    if (!CGPreflightScreenCaptureAccess()) {
+        return MYSS_MAC_ERR_NO_PERMISSION;
+    }
+
+    @autoreleasepool {
+        if (@available(macOS 14.0, *)) {
+            myss_sc_cache_ensure_observer();
+            CGDirectDisplayID target_id = (display_id == 0u) ? CGMainDisplayID() : (CGDirectDisplayID)display_id;
+            dispatch_time_t wait5s = dispatch_time(DISPATCH_TIME_NOW, (int64_t)5 * (int64_t)NSEC_PER_SEC);
+
+            for (int attempt = 0; attempt < 2; attempt++) {
+                SCContentFilter *filter = nil;
+                CGDirectDisplayID chosen_id = target_id;
+                size_t fallback_w = 0;
+                size_t fallback_h = 0;
+                bool from_cache = false;
+
+                if (attempt == 0) {
+                    pthread_mutex_lock(&g_sc_cache_mu);
+                    id cached = g_sc_filter_cache[@(target_id)];
+                    NSValue *szVal = g_sc_size_cache[@(target_id)];
+                    pthread_mutex_unlock(&g_sc_cache_mu);
+                    if ([cached isKindOfClass:[SCContentFilter class]]) {
+                        filter = (SCContentFilter *)cached;
+                        if (szVal != nil) {
+                            NSSize sz = szVal.sizeValue;
+                            fallback_w = (size_t)llround((double)sz.width);
+                            fallback_h = (size_t)llround((double)sz.height);
+                        }
+                        from_cache = true;
+                    }
+                }
+
+                if (filter == nil) {
+                    dispatch_semaphore_t content_sem = dispatch_semaphore_create(0);
+                    __block SCShareableContent *shareable = nil;
+                    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                               onScreenWindowsOnly:YES
+                                                                 completionHandler:^(SCShareableContent *content, NSError *err) {
+                        (void)err;
+                        shareable = content;
+                        dispatch_semaphore_signal(content_sem);
+                    }];
+
+                    if (dispatch_semaphore_wait(content_sem, wait5s) != 0) {
+                        return MYSS_MAC_ERR_TIMEOUT;
+                    }
+                    if (shareable == nil || shareable.displays.count == 0) {
+                        return MYSS_MAC_ERR_FAILED;
+                    }
+
+                    SCDisplay *chosen = nil;
+                    pthread_mutex_lock(&g_sc_cache_mu);
+                    if (g_sc_filter_cache == nil) {
+                        g_sc_filter_cache = [NSMutableDictionary dictionary];
+                    }
+                    if (g_sc_size_cache == nil) {
+                        g_sc_size_cache = [NSMutableDictionary dictionary];
+                    }
+                    for (SCDisplay *d in shareable.displays) {
+                        SCContentFilter *df = [[SCContentFilter alloc] initWithDisplay:d excludingWindows:@[]];
+                        if (df != nil) {
+                            g_sc_filter_cache[@(d.displayID)] = df;
+                            g_sc_size_cache[@(d.displayID)] = [NSValue valueWithSize:NSMakeSize((CGFloat)d.width, (CGFloat)d.height)];
+                        }
+                        if (d.displayID == target_id) {
+                            chosen = d;
+                            filter = df;
+                        }
+                    }
+                    pthread_mutex_unlock(&g_sc_cache_mu);
+
+                    if (chosen == nil) {
+                        chosen = shareable.displays.firstObject;
+                        if (chosen != nil) {
+                            pthread_mutex_lock(&g_sc_cache_mu);
+                            id f = g_sc_filter_cache[@(chosen.displayID)];
+                            pthread_mutex_unlock(&g_sc_cache_mu);
+                            filter = [f isKindOfClass:[SCContentFilter class]]
+                                ? (SCContentFilter *)f
+                                : [[SCContentFilter alloc] initWithDisplay:chosen excludingWindows:@[]];
+                        }
+                    }
+                    if (chosen == nil || filter == nil) {
+                        return MYSS_MAC_ERR_FAILED;
+                    }
+                    chosen_id = chosen.displayID;
+                    fallback_w = (size_t)chosen.width;
+                    fallback_h = (size_t)chosen.height;
+                }
+
+                NSScreen *screen = myss_find_screen_for_display(chosen_id);
+                double scale = (screen != nil && screen.backingScaleFactor >= 1.0)
+                    ? (double)screen.backingScaleFactor
+                    : 2.0;
+
+                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                size_t cap_w = (screen != nil)
+                    ? (size_t)llround((double)screen.frame.size.width * scale)
+                    : (size_t)llround((double)fallback_w * scale);
+                size_t cap_h = (screen != nil)
+                    ? (size_t)llround((double)screen.frame.size.height * scale)
+                    : (size_t)llround((double)fallback_h * scale);
+                if (cap_w == 0) cap_w = (fallback_w > 0) ? fallback_w : CGDisplayPixelsWide(chosen_id);
+                if (cap_h == 0) cap_h = (fallback_h > 0) ? fallback_h : CGDisplayPixelsHigh(chosen_id);
+                cfg.width = cap_w;
+                cfg.height = cap_h;
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                cfg.showsCursor = NO;
+                cfg.capturesAudio = NO;
+                cfg.ignoreShadowsDisplay = NO;
+                cfg.ignoreShadowsSingleWindow = NO;
+
+                CGColorSpaceRef disp_cs = (screen != nil && screen.colorSpace != nil)
+                    ? CGColorSpaceRetain(screen.colorSpace.CGColorSpace)
+                    : CGDisplayCopyColorSpace(chosen_id);
+                int32_t disp_tag = myss_detect_colorspace_tag(disp_cs);
+                if (disp_cs != NULL) {
+                    CGColorSpaceRelease(disp_cs);
+                }
+                cfg.colorSpaceName = (disp_tag == MYSS_CS_DISPLAY_P3)
+                    ? kCGColorSpaceDisplayP3
+                    : kCGColorSpaceSRGB;
+
+                dispatch_semaphore_t shot_sem = dispatch_semaphore_create(0);
+                __block CGImageRef captured = NULL;
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:cfg
+                                          completionHandler:^(CGImageRef sampleImage, NSError *err) {
+                    (void)err;
+                    if (sampleImage != NULL) {
+                        captured = CGImageRetain(sampleImage);
+                    }
+                    dispatch_semaphore_signal(shot_sem);
+                }];
+
+                if (dispatch_semaphore_wait(shot_sem, wait5s) != 0) {
+                    return MYSS_MAC_ERR_TIMEOUT;
+                }
+                if (captured != NULL) {
+                    int32_t img_cs = myss_detect_colorspace_tag(CGImageGetColorSpace(captured));
+                    if (img_cs == MYSS_CS_UNKNOWN) {
+                        img_cs = (disp_tag == MYSS_CS_DISPLAY_P3) ? MYSS_CS_DISPLAY_P3 : MYSS_CS_SRGB;
+                    }
+                    *out_cgimage = (void *)captured;
+                    *out_scale = scale;
+                    *out_cs = img_cs;
+                    return MYSS_MAC_OK;
+                }
+                if (from_cache) {
+                    myss_sc_cache_invalidate_display(target_id);
+                    continue;
+                }
+                return MYSS_MAC_ERR_FAILED;
+            }
+            return MYSS_MAC_ERR_FAILED;
+        }
+        return MYSS_MAC_ERR_UNSUPPORTED;
+    }
 }
 
 int32_t myss_mac_capture_display_rgba(
@@ -342,122 +705,39 @@ int32_t myss_mac_capture_display_rgba(
     *out_token = 0u;
     *out_len = 0u;
 
-    /* Check permission silently FIRST so SCShareableContent never triggers an unexpected modal. */
-    if (!CGPreflightScreenCaptureAccess()) {
-        return MYSS_MAC_ERR_NO_PERMISSION;
-    }
-
     @autoreleasepool {
-        if (@available(macOS 14.0, *)) {
-            CGDirectDisplayID target_id = (display_id == 0u) ? CGMainDisplayID() : (CGDirectDisplayID)display_id;
-
-            dispatch_semaphore_t content_sem = dispatch_semaphore_create(0);
-            __block SCShareableContent *shareable = nil;
-            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                       onScreenWindowsOnly:YES
-                                                         completionHandler:^(SCShareableContent *content, NSError *err) {
-                (void)err;
-                shareable = content;
-                dispatch_semaphore_signal(content_sem);
-            }];
-
-            dispatch_time_t wait5s = dispatch_time(DISPATCH_TIME_NOW, (int64_t)5 * (int64_t)NSEC_PER_SEC);
-            if (dispatch_semaphore_wait(content_sem, wait5s) != 0) {
-                return MYSS_MAC_ERR_TIMEOUT;
-            }
-            if (shareable == nil || shareable.displays.count == 0) {
-                return MYSS_MAC_ERR_FAILED;
-            }
-
-            SCDisplay *chosen = nil;
-            for (SCDisplay *d in shareable.displays) {
-                if (d.displayID == target_id) {
-                    chosen = d;
-                    break;
-                }
-            }
-            if (chosen == nil) {
-                chosen = shareable.displays.firstObject;
-            }
-            if (chosen == nil) {
-                return MYSS_MAC_ERR_FAILED;
-            }
-
-            NSScreen *screen = myss_find_screen_for_display(chosen.displayID);
-            double scale = (screen != nil && screen.backingScaleFactor >= 1.0)
-                ? (double)screen.backingScaleFactor
-                : 2.0;
-
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:chosen excludingWindows:@[]];
-            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-            size_t cap_w = (screen != nil)
-                ? (size_t)llround((double)screen.frame.size.width * scale)
-                : (size_t)llround((double)chosen.width * scale);
-            size_t cap_h = (screen != nil)
-                ? (size_t)llround((double)screen.frame.size.height * scale)
-                : (size_t)llround((double)chosen.height * scale);
-            if (cap_w == 0) cap_w = (size_t)chosen.width;
-            if (cap_h == 0) cap_h = (size_t)chosen.height;
-            cfg.width = cap_w;
-            cfg.height = cap_h;
-            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-            cfg.showsCursor = NO;
-            cfg.capturesAudio = NO;
-            cfg.ignoreShadowsDisplay = NO;
-            cfg.ignoreShadowsSingleWindow = NO;
-
-            CGColorSpaceRef disp_cs = (screen != nil && screen.colorSpace != nil)
-                ? CGColorSpaceRetain(screen.colorSpace.CGColorSpace)
-                : CGDisplayCopyColorSpace(chosen.displayID);
-            int32_t disp_tag = myss_detect_colorspace_tag(disp_cs);
-            if (disp_cs != NULL) {
-                CGColorSpaceRelease(disp_cs);
-            }
-            cfg.colorSpaceName = (disp_tag == MYSS_CS_DISPLAY_P3)
-                ? kCGColorSpaceDisplayP3
-                : kCGColorSpaceSRGB;
-
-            dispatch_semaphore_t shot_sem = dispatch_semaphore_create(0);
-            __block CGImageRef captured = NULL;
-            [SCScreenshotManager captureImageWithFilter:filter
-                                          configuration:cfg
-                                      completionHandler:^(CGImageRef sampleImage, NSError *err) {
-                (void)err;
-                if (sampleImage != NULL) {
-                    captured = CGImageRetain(sampleImage);
-                }
-                dispatch_semaphore_signal(shot_sem);
-            }];
-
-            if (dispatch_semaphore_wait(shot_sem, wait5s) != 0) {
-                return MYSS_MAC_ERR_TIMEOUT;
-            }
-            if (captured == NULL) {
-                return MYSS_MAC_ERR_FAILED;
-            }
-
-            uint32_t w = 0u, h = 0u;
-            int32_t cs_tag = MYSS_CS_SRGB;
-            uint8_t *rgba = NULL;
-            size_t rgba_len = 0;
-            bool ok = myss_cgimage_to_straight_rgba(captured, &w, &h, &cs_tag, &rgba, &rgba_len);
-            CGImageRelease(captured);
-            if (!ok || rgba == NULL) {
-                return MYSS_MAC_ERR_FAILED;
-            }
-
-            int32_t rc = myss_mac_buf_store_bytes(rgba, (uint64_t)rgba_len, out_token, out_len);
-            free(rgba);
-            if (rc != MYSS_MAC_OK) {
-                return rc;
-            }
-            *out_w = w;
-            *out_h = h;
-            *out_scale = scale;
-            *out_cs = cs_tag;
-            return MYSS_MAC_OK;
+        void *raw_cg = NULL;
+        double scale = 1.0;
+        int32_t cap_cs = MYSS_CS_UNKNOWN;
+        int32_t cap_rc = myss_mac_capture_display_cgimage(display_id, &raw_cg, &scale, &cap_cs);
+        if (cap_rc != MYSS_MAC_OK || raw_cg == NULL) {
+            return (cap_rc != MYSS_MAC_OK) ? cap_rc : MYSS_MAC_ERR_FAILED;
         }
-        return MYSS_MAC_ERR_UNSUPPORTED;
+
+        CGImageRef captured = (CGImageRef)raw_cg;
+        uint32_t w = 0u, h = 0u;
+        int32_t cs_tag = MYSS_CS_SRGB;
+        myss_cap_buf_t rgba = {0};
+        bool ok = myss_cgimage_to_straight_rgba(captured, &w, &h, &cs_tag, &rgba);
+        CGImageRelease(captured);
+        if (!ok || rgba.ptr == NULL) {
+            myss_cap_buf_free(&rgba);
+            return MYSS_MAC_ERR_FAILED;
+        }
+        if (cs_tag == MYSS_CS_UNKNOWN && cap_cs != MYSS_CS_UNKNOWN) {
+            cs_tag = cap_cs;
+        }
+
+        int32_t rc = myss_mac_buf_store_bytes(rgba.ptr, (uint64_t)rgba.len, out_token, out_len);
+        myss_cap_buf_free(&rgba);
+        if (rc != MYSS_MAC_OK) {
+            return rc;
+        }
+        *out_w = w;
+        *out_h = h;
+        *out_scale = scale;
+        *out_cs = cs_tag;
+        return MYSS_MAC_OK;
     }
 }
 
@@ -680,16 +960,16 @@ int32_t myss_mac_decode_image_rgba(
 
         uint32_t w = 0u, h = 0u;
         int32_t cs_tag = MYSS_CS_UNKNOWN;
-        uint8_t *rgba = NULL;
-        size_t rgba_len = 0;
-        bool ok = myss_cgimage_to_straight_rgba(img, &w, &h, &cs_tag, &rgba, &rgba_len);
+        myss_cap_buf_t rgba = {0};
+        bool ok = myss_cgimage_to_straight_rgba(img, &w, &h, &cs_tag, &rgba);
         CGImageRelease(img);
-        if (!ok || rgba == NULL) {
+        if (!ok || rgba.ptr == NULL) {
+            myss_cap_buf_free(&rgba);
             return MYSS_MAC_ERR_FAILED;
         }
 
-        int32_t rc = myss_mac_buf_store_bytes(rgba, (uint64_t)rgba_len, out_token, out_len);
-        free(rgba);
+        int32_t rc = myss_mac_buf_store_bytes(rgba.ptr, (uint64_t)rgba.len, out_token, out_len);
+        myss_cap_buf_free(&rgba);
         if (rc != MYSS_MAC_OK) {
             return rc;
         }
@@ -1007,7 +1287,8 @@ int32_t myss_mac_render_annotations_rgba(
     }
 
     @autoreleasepool {
-        uint8_t *work = (uint8_t *)malloc(total);
+        myss_cap_buf_t work_buf = myss_cap_buf_alloc(total, false);
+        uint8_t *work = work_buf.ptr;
         if (work == NULL) {
             return MYSS_MAC_ERR_FAILED;
         }
@@ -1015,14 +1296,14 @@ int32_t myss_mac_render_annotations_rgba(
 
         CGColorSpaceRef cs = myss_create_colorspace(MYSS_CS_SRGB);
         if (cs == NULL) {
-            free(work);
+            myss_cap_buf_free(&work_buf);
             return MYSS_MAC_ERR_FAILED;
         }
         CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
         CGContextRef ctx = CGBitmapContextCreate(work, w, h, 8, (size_t)w * 4u, cs, bi);
         if (ctx == NULL) {
             CGColorSpaceRelease(cs);
-            free(work);
+            myss_cap_buf_free(&work_buf);
             return MYSS_MAC_ERR_FAILED;
         }
 
@@ -1190,9 +1471,11 @@ int32_t myss_mac_render_annotations_rgba(
         CGContextRelease(ctx);
         CGColorSpaceRelease(cs);
 
-        myss_unpremultiply_rgba_inplace(work, (size_t)w * (size_t)h);
+        if (myss_rgba_has_non_opaque_alpha(work, (size_t)w * (size_t)h)) {
+            myss_unpremultiply_rgba_inplace(work, (size_t)w * (size_t)h);
+        }
         int32_t rc = myss_mac_buf_store_bytes(work, (uint64_t)total, out_token, out_len);
-        free(work);
+        myss_cap_buf_free(&work_buf);
         return rc;
     }
 }

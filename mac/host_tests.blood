@@ -316,7 +316,7 @@ test "event_to_pixel_buffer decodes overlay RGBA event payload" {
         param4: 1i64,
         payload: img.data,
     }
-    let decoded = event_to_pixel_buffer(ev)
+    let decoded = event_to_pixel_buffer(move ev)
     assert decoded is .Some(_)
     if decoded is .Some(pb) {
         assert pb.width == 4u32
@@ -419,6 +419,63 @@ test "MacHost.Live NLLanguageRecognizer, OS build version, hotkey scan, and reco
 
         let _ = MacHost.system_hotkey_conflicts(0u32, MOD_OPTION)?
         let _ = MacHost.seconds_since_user_input()
+        MacHost.reclaim_memory()
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live large >= 256 KiB mmap buffer and Display P3 @2x PNG/JPEG round-trip" {
+    provide { MacSys, MacHost.Live } {
+        // 512x256 RGBA = 524,288 bytes (512 KiB), well above the 256 KiB mmap threshold.
+        let base = myss_core.pixel_buffer_blank(512u32, 256u32, myss_core.rgba(30u8, 60u8, 90u8, 255u8), 2.0)
+        let img = myss_core.PixelBuffer {
+            width: base.width,
+            height: base.height,
+            bytes_per_row: base.bytes_per_row,
+            color_space: .DisplayP3,
+            scale: 2.0,
+            data: base.data,
+        }
+        assert myss_core.set_pixel(mut img, 0u32, 0u32, myss_core.rgba(250u8, 20u8, 110u8, 255u8))
+        assert myss_core.set_pixel(mut img, 255u32, 128u32, myss_core.rgba(15u8, 210u8, 85u8, 255u8))
+        assert myss_core.set_pixel(mut img, 511u32, 255u32, myss_core.rgba(80u8, 120u8, 240u8, 180u8))
+
+        // 1. Direct mmap FFI token buffer round-trip via event inbox (> 256 KiB).
+        MacHost.clear_events()
+        MacHost.push_event(EVENT_OVERLAY_COPY, 512i64, 256i64, 200i64, 1i64, img.data)?
+        let polled = MacHost.poll_event()?
+        assert polled is .Some(_)
+        if polled is .Some(ev) {
+            assert ev.payload.len() == 524288u64
+            let pb_opt = event_to_pixel_buffer(move ev)
+            assert pb_opt is .Some(_)
+            if pb_opt is .Some(pb) {
+                assert pb.width == 512u32 && pb.height == 256u32
+                assert pb.color_space == myss_core.ColorSpaceKind.DisplayP3
+                assert myss_core.pixel_at(pb, 0u32, 0u32) == .Some(myss_core.rgba(250u8, 20u8, 110u8, 255u8))
+                assert myss_core.pixel_at(pb, 511u32, 255u32) == .Some(myss_core.rgba(80u8, 120u8, 240u8, 180u8))
+            }
+        }
+
+        // 2. Zero-copy PNG encode + mmap-backed decode preserves Display P3, @2x DPI, and exact pixels.
+        let png = MacHost.encode_png(img)?
+        assert png.len() > 64u64
+        let decoded = MacHost.decode_image(png)?
+        assert decoded.width == 512u32
+        assert decoded.height == 256u32
+        assert decoded.color_space == myss_core.ColorSpaceKind.DisplayP3
+        assert decoded.scale > 1.95 && decoded.scale < 2.05
+        assert myss_core.pixel_at(decoded, 0u32, 0u32) == .Some(myss_core.rgba(250u8, 20u8, 110u8, 255u8))
+        assert myss_core.pixel_at(decoded, 255u32, 128u32) == .Some(myss_core.rgba(15u8, 210u8, 85u8, 255u8))
+        assert myss_core.pixel_at(decoded, 511u32, 255u32) == .Some(myss_core.rgba(80u8, 120u8, 240u8, 180u8))
+
+        // 3. Large mmap-backed JPEG encode + decode round-trip.
+        let jpg = MacHost.encode_jpeg(img, 0.92)?
+        assert jpg.len() > 64u64
+        let decoded_jpg = MacHost.decode_image(jpg)?
+        assert decoded_jpg.width == 512u32 && decoded_jpg.height == 256u32
+        assert decoded_jpg.scale > 1.95 && decoded_jpg.scale < 2.05
+
         MacHost.reclaim_memory()
     }
 }

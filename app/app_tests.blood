@@ -8,22 +8,47 @@ test "dispatch_event handles quit cleanly under Stub host" {
     provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
         let rt = runtime_new("/tmp/myss-test")
         assert rt.running
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_MENU_QUIT, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_MENU_QUIT, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.running
     }
 }
 
-test "dispatch_event overlay copy updates history, shelf, and collage candidates" {
+test "dispatch_event overlay copy updates history, shelf, and disk-backed collage paths" {
     provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
         let rt = runtime_new("/tmp/myss-test")
         let buf = myss_core.pixel_buffer_blank(8u32, 6u32, myss_core.rgba(12u8, 34u8, 56u8, 255u8), 2.0)
         dispatch_event(
             mut rt,
-            make_event(myss_mac.EVENT_OVERLAY_COPY, 8i64, 6i64, 200i64, 0i64, buf.data),
+            move make_event(myss_mac.EVENT_OVERLAY_COPY, 8i64, 6i64, 200i64, 0i64, buf.data),
         )
         assert myss_core.history_ring_entries(rt.history).len() == 1u64
         assert rt.shelf.items.len() == 1u64
-        assert rt.collage_inputs.len() == 1u64
+        assert rt.collage_paths.len() == 1u64
+        let first_path = rt.collage_paths[0u64].clone()
+        assert !first_path.is_empty()
+        assert std.sys.Fs.exists(first_path)?
+
+        // Pushing 8 more captures caps collage_paths at 8 and evicts the oldest path string.
+        for _ in 0..8u64 {
+            dispatch_event(
+                mut rt,
+                move make_event(myss_mac.EVENT_OVERLAY_COPY, 8i64, 6i64, 200i64, 0i64, buf.data),
+            )
+        }
+        assert rt.collage_paths.len() == 8u64
+        assert rt.collage_paths[0u64] != first_path
+    }
+}
+
+test "dispatch_event handles pin close, overlay cancel, and window close reclaim events" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/myss-reclaim-test")
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_PIN_CLOSED, 1i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_OVERLAY_CANCEL, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SETTINGS_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SHELF_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_HISTORY_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
+        assert rt.running
     }
 }
 
@@ -32,11 +57,11 @@ test "dispatch_event longshot auto/manual/stop lifecycle under Stub host" {
         let rt = runtime_new("/tmp/myss-test")
         rt.longshot_active = true
         rt.longshot_ctx = .Some(myss_core.scroll_context_stitcher_new(4000u32))
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_LONGSHOT_AUTO, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_LONGSHOT_AUTO, 0i64, 0i64, 0i64, 0i64, []))
         assert rt.longshot_auto_mode
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_LONGSHOT_MANUAL, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_LONGSHOT_MANUAL, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.longshot_auto_mode
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_LONGSHOT_STOP, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_LONGSHOT_STOP, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.longshot_active
         assert rt.longshot_ctx is .None
     }
@@ -48,8 +73,8 @@ test "dispatch_event SSE streaming chunks accumulate and strip thinking tags" {
         rt.active_stream_id = 7u64
         rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
         let chunk = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"<think>x</think>世界\"}}]}\n\n")
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_SSE_CHUNK, 7i64, 200i64, 0i64, 0i64, chunk))
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_SSE_DONE, 7i64, 200i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SSE_CHUNK, 7i64, 200i64, 0i64, 0i64, chunk))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SSE_DONE, 7i64, 200i64, 0i64, 0i64, []))
         assert rt.active_stream_id == 0u64
         assert myss_core.strip_thinking_tags(rt.sse_accumulated) == "世界"
     }
@@ -59,7 +84,7 @@ test "dispatch_event settings save merges dirty fields and persists JSON" {
     provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
         let rt = runtime_new("/tmp/myss-settings-test")
         // flags=3 (auto_copy=true, login=true), fmt=1 (JPEG), lang=2 (En), quality=82
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_SETTINGS_SAVED, 3i64, 1i64, 2i64, 82i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SETTINGS_SAVED, 3i64, 1i64, 2i64, 82i64, []))
         assert rt.config.auto_copy_on_capture
         assert rt.config.default_capture_format is .Jpeg
         assert rt.config.interface_language is .En
@@ -75,11 +100,11 @@ test "dispatch_event permission menu, relaunch, and close events work under Stub
         let rt = runtime_new("/tmp/myss-perm-test")
         assert ensure_permission(rt, .ScreenRecording)
         assert ensure_permission(rt, .Accessibility)
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_MENU_PERMISSIONS, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_MENU_PERMISSIONS, 0i64, 0i64, 0i64, 0i64, []))
         assert rt.running
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_PERMISSION_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_PERMISSION_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
         assert rt.running
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_PERMISSION_RELAUNCH, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_PERMISSION_RELAUNCH, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.running
     }
 }
@@ -89,7 +114,7 @@ test "dispatch_event shelf remove updates shelf store" {
         let rt = runtime_new("/tmp/myss-shelf-test")
         let it = myss_core.shelf_store_add(mut rt.shelf, "Shot", "/tmp/a.png", 100u32, 80u32, 1000i64)
         assert rt.shelf.items.len() == 1u64
-        dispatch_event(mut rt, make_event(myss_mac.EVENT_SHELF_ITEM_DELETE, it.id.to_i64(), 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SHELF_ITEM_DELETE, it.id.to_i64(), 0i64, 0i64, 0i64, []))
         assert rt.shelf.items.is_empty()
     }
 }

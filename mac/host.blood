@@ -742,8 +742,8 @@ pub fn parse_vision_ocr_output(raw: str) -> VisionOcrResult {
     VisionOcrResult { lines, barcodes, raw: raw.clone() }
 }
 
-/// Decodes an overlay or pin image event payload into a `myss_core.PixelBuffer`.
-pub fn event_to_pixel_buffer(ev: HostEvent) -> Option<myss_core.PixelBuffer> {
+/// Decodes an overlay or pin image event payload into a `myss_core.PixelBuffer` without cloning `ev.payload`.
+pub fn event_to_pixel_buffer(move ev: HostEvent) -> Option<myss_core.PixelBuffer> {
     if ev.kind == EVENT_OVERLAY_COPY || ev.kind == EVENT_OVERLAY_SAVE ||
        ev.kind == EVENT_OVERLAY_PIN || ev.kind == EVENT_OVERLAY_OCR {
         if ev.param1 <= 0i64 || ev.param2 <= 0i64 {
@@ -763,7 +763,7 @@ pub fn event_to_pixel_buffer(ev: HostEvent) -> Option<myss_core.PixelBuffer> {
             bytes_per_row: w * 4u32,
             color_space: cs,
             scale,
-            data: ev.payload.clone(),
+            data: ev.payload,
         })
     }
     if ev.kind == EVENT_PIN_COPY || ev.kind == EVENT_PIN_SAVE || ev.kind == EVENT_PIN_OCR {
@@ -783,7 +783,7 @@ pub fn event_to_pixel_buffer(ev: HostEvent) -> Option<myss_core.PixelBuffer> {
             bytes_per_row: w * 4u32,
             color_space: .Srgb,
             scale,
-            data: ev.payload.clone(),
+            data: ev.payload,
         })
     }
     .None

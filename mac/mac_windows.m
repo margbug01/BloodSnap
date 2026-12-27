@@ -30,10 +30,12 @@
 #include <malloc/malloc.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 
 #if !__has_feature(objc_arc)
@@ -47,12 +49,34 @@ static NSString *win_copy_utf8(const uint8_t *ptr, uint64_t len) {
     return [[NSString alloc] initWithBytes:ptr length:(NSUInteger)len encoding:NSUTF8StringEncoding] ?: @"";
 }
 
+static void win_provider_munmap_cb(void *info, const void *data, size_t size) {
+    (void)info;
+    if (data != NULL && size > 0) {
+        (void)munmap((void *)(uintptr_t)data, size);
+    }
+}
+
 static NSImage *win_image_from_rgba(const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
     if (rgba == NULL || w == 0u || h == 0u || len < (uint64_t)w * (uint64_t)h * 4u) {
         return nil;
     }
-    NSData *d = [NSData dataWithBytes:rgba length:(size_t)w * (size_t)h * 4u];
-    CGDataProviderRef prov = CGDataProviderCreateWithCFData((__bridge CFDataRef)d);
+    size_t total = (size_t)w * (size_t)h * 4u;
+    CGDataProviderRef prov = NULL;
+    if (total >= 262144u) {
+        void *mapped = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mapped != MAP_FAILED) {
+            memcpy(mapped, rgba, total);
+            prov = CGDataProviderCreateWithData(NULL, mapped, total, win_provider_munmap_cb);
+            if (prov == NULL) {
+                (void)munmap(mapped, total);
+            }
+        }
+    }
+    if (prov == NULL) {
+        NSData *d = [NSData dataWithBytes:rgba length:total];
+        if (d == nil) return nil;
+        prov = CGDataProviderCreateWithCFData((__bridge CFDataRef)d);
+    }
     if (prov == NULL) return nil;
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGImageRef cg = CGImageCreate(
@@ -65,6 +89,75 @@ static NSImage *win_image_from_rgba(const uint8_t *rgba, uint64_t len, uint32_t 
     if (cg == NULL) return nil;
     NSImage *img = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize(w, h)];
     CGImageRelease(cg);
+    return img;
+}
+
+static NSImage *win_thumbnail_from_rgba(
+    const uint8_t *rgba,
+    uint64_t len,
+    uint32_t w,
+    uint32_t h,
+    uint32_t max_edge
+) {
+    if (rgba == NULL || w == 0u || h == 0u || max_edge == 0u || len < (uint64_t)w * (uint64_t)h * 4u) {
+        return nil;
+    }
+    uint32_t tw = w;
+    uint32_t th = h;
+    if (w > max_edge || h > max_edge) {
+        double scale = (w >= h)
+            ? ((double)max_edge / (double)w)
+            : ((double)max_edge / (double)h);
+        tw = (uint32_t)llround((double)w * scale);
+        th = (uint32_t)llround((double)h * scale);
+        if (tw < 1u) tw = 1u;
+        if (th < 1u) th = 1u;
+    }
+
+    size_t src_total = (size_t)w * (size_t)h * 4u;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (cs == NULL) return nil;
+
+    /* Borrow incoming full-res RGBA synchronously only for the duration of CGContextDrawImage. */
+    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, rgba, src_total, NULL);
+    if (prov == NULL) {
+        CGColorSpaceRelease(cs);
+        return nil;
+    }
+    CGImageRef src_cg = CGImageCreate(
+        w, h, 8, 32, (size_t)w * 4u, cs,
+        (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaLast),
+        prov, NULL, true, kCGRenderingIntentDefault
+    );
+    CGDataProviderRelease(prov);
+    if (src_cg == NULL) {
+        CGColorSpaceRelease(cs);
+        return nil;
+    }
+
+    CGContextRef ctx = CGBitmapContextCreate(
+        NULL,
+        tw,
+        th,
+        8,
+        (size_t)tw * 4u,
+        cs,
+        (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast)
+    );
+    CGColorSpaceRelease(cs);
+    if (ctx == NULL) {
+        CGImageRelease(src_cg);
+        return nil;
+    }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)tw, (CGFloat)th), src_cg);
+    CGImageRelease(src_cg);
+
+    CGImageRef thumb_cg = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (thumb_cg == NULL) return nil;
+    NSImage *img = [[NSImage alloc] initWithCGImage:thumb_cg size:NSMakeSize((CGFloat)tw, (CGFloat)th)];
+    CGImageRelease(thumb_cg);
     return img;
 }
 
@@ -266,6 +359,8 @@ void myss_mac_ocr_window_close(void) {
 @property (nonatomic, copy) NSString *latexSource;
 @end
 
+static MyssLatexWindowController *g_latex_ctrl = nil;
+
 @implementation MyssLatexWindowController
 - (void)onCopyLatex:(id)sender {
     (void)sender;
@@ -273,9 +368,21 @@ void myss_mac_ocr_window_close(void) {
     [pb clearContents];
     [pb setString:(self.latexSource ?: @"") forType:NSPasteboardTypeString];
 }
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    if (self.webView != nil) {
+        [self.webView stopLoading];
+        [self.webView removeFromSuperview];
+        self.webView = nil;
+    }
+    self.window.delegate = nil;
+    self.window = nil;
+    if (g_latex_ctrl == self) {
+        g_latex_ctrl = nil;
+    }
+    myss_mac_reclaim_memory();
+}
 @end
-
-static MyssLatexWindowController *g_latex_ctrl = nil;
 
 static MyssLatexWindowController *win_build_latex_controller(NSString *latex, NSString *html) {
     MyssLatexWindowController *ctrl = [[MyssLatexWindowController alloc] init];
@@ -325,6 +432,11 @@ void myss_mac_latex_window_close(void) {
         MyssLatexWindowController *ctrl = g_latex_ctrl;
         g_latex_ctrl = nil;
         if (ctrl != nil) {
+            if (ctrl.webView != nil) {
+                [ctrl.webView stopLoading];
+                [ctrl.webView removeFromSuperview];
+                ctrl.webView = nil;
+            }
             ctrl.window.delegate = nil;
             [ctrl.window orderOut:nil];
             [ctrl.window close];
@@ -626,6 +738,7 @@ void myss_mac_tts_stop(void) {
     @autoreleasepool {
         if (g_tts != nil) {
             [g_tts stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+            g_tts = nil;
         }
     }
 }
@@ -988,6 +1101,12 @@ int32_t myss_mac_shelf_show(void) {
         if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
         if (g_shelf_ctrl == nil) {
             g_shelf_ctrl = win_build_shelf_controller();
+        } else if (g_shelf_ctrl.stack != nil) {
+            NSArray<NSView *> *existing = [g_shelf_ctrl.stack.arrangedSubviews copy];
+            for (NSView *v in existing) {
+                [g_shelf_ctrl.stack removeArrangedSubview:v];
+                [v removeFromSuperview];
+            }
         }
         [g_shelf_ctrl.panel orderFrontRegardless];
         return MYSS_MAC_OK;
@@ -1254,8 +1373,59 @@ void myss_mac_settings_window_close(void) {
 
 /* ---- History Preview & QuickAccess Floating Card ---- */
 
+@interface MyssHistoryWindowDelegate : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) NSWindow *window;
+@end
+
 static NSWindow *g_history_win = nil;
+static MyssHistoryWindowDelegate *g_history_del = nil;
+
+@implementation MyssHistoryWindowDelegate
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    if (g_history_win == self.window) {
+        g_history_win = nil;
+    }
+    if (g_history_del == self) {
+        g_history_del = nil;
+    }
+    self.window.delegate = nil;
+    self.window = nil;
+    myss_mac_event_push(MYSS_EVENT_HISTORY_CLOSED, 0, 0, 0, 0, 0, 0);
+}
+@end
+
+@interface MyssQuickAccessController : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) NSPanel *panel;
+@property (nonatomic, strong) NSTimer *dismissTimer;
+- (void)cancelTimer;
+@end
+
 static NSPanel *g_quick_panel = nil;
+static MyssQuickAccessController *g_quick_ctrl = nil;
+
+@implementation MyssQuickAccessController
+- (void)cancelTimer {
+    if (self.dismissTimer != nil) {
+        [self.dismissTimer invalidate];
+        self.dismissTimer = nil;
+    }
+}
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    [self cancelTimer];
+    if (g_quick_panel == self.panel) {
+        g_quick_panel = nil;
+    }
+    if (g_quick_ctrl == self) {
+        g_quick_ctrl = nil;
+    }
+    self.panel.delegate = nil;
+    self.panel.contentView = nil;
+    self.panel = nil;
+    myss_mac_reclaim_memory();
+}
+@end
 
 int32_t myss_mac_history_window_show(const uint8_t *summary_utf8, uint64_t summary_len) {
     @autoreleasepool {
@@ -1267,6 +1437,9 @@ int32_t myss_mac_history_window_show(const uint8_t *summary_utf8, uint64_t summa
                                                         defer:NO];
         win.title = @"MySs Capture History";
         win.releasedWhenClosed = NO;
+        MyssHistoryWindowDelegate *del = [[MyssHistoryWindowDelegate alloc] init];
+        del.window = win;
+        win.delegate = del;
         NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(12, 12, 496, 336)];
         scroll.hasVerticalScroller = YES;
         NSTextView *tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 492, 332)];
@@ -1276,6 +1449,7 @@ int32_t myss_mac_history_window_show(const uint8_t *summary_utf8, uint64_t summa
         tv.accessibilityLabel = @"Capture history list";
         scroll.documentView = tv;
         [win.contentView addSubview:scroll];
+        g_history_del = del;
         g_history_win = win;
         win_activate_app();
         [win center];
@@ -1286,10 +1460,17 @@ int32_t myss_mac_history_window_show(const uint8_t *summary_utf8, uint64_t summa
 
 void myss_mac_history_window_close(void) {
     @autoreleasepool {
-        if (g_history_win != nil) {
-            [g_history_win orderOut:nil];
-            [g_history_win close];
-            g_history_win = nil;
+        NSWindow *win = g_history_win;
+        MyssHistoryWindowDelegate *del = g_history_del;
+        g_history_win = nil;
+        g_history_del = nil;
+        if (del != nil) {
+            del.window = nil;
+        }
+        if (win != nil) {
+            win.delegate = nil;
+            [win orderOut:nil];
+            [win close];
         }
     }
 }
@@ -1314,11 +1495,37 @@ int32_t myss_mac_quick_access_show(
         p.title = win_copy_utf8(title_utf8, title_len);
         p.level = NSFloatingWindowLevel;
         p.floatingPanel = YES;
+        p.releasedWhenClosed = NO;
+
+        MyssQuickAccessController *ctrl = [[MyssQuickAccessController alloc] init];
+        ctrl.panel = p;
+        p.delegate = ctrl;
+
         NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 8, 216, 136)];
-        iv.image = win_image_from_rgba(rgba, len, w, h);
+        iv.image = win_thumbnail_from_rgba(rgba, len, w, h, 480u);
         iv.imageScaling = NSImageScaleProportionallyUpOrDown;
         iv.accessibilityLabel = @"Quick access capture thumbnail";
         [p.contentView addSubview:iv];
+
+        __weak MyssQuickAccessController *weakCtrl = ctrl;
+        ctrl.dismissTimer = [NSTimer scheduledTimerWithTimeInterval:3.5 repeats:NO block:^(__unused NSTimer *timer) {
+            @autoreleasepool {
+                MyssQuickAccessController *strongCtrl = weakCtrl;
+                if (strongCtrl == nil) return;
+                [strongCtrl cancelTimer];
+                NSPanel *panel = strongCtrl.panel;
+                if (panel != nil) {
+                    [panel orderOut:nil];
+                    [panel close];
+                } else if (g_quick_ctrl == strongCtrl) {
+                    g_quick_ctrl = nil;
+                    g_quick_panel = nil;
+                    myss_mac_reclaim_memory();
+                }
+            }
+        }];
+
+        g_quick_ctrl = ctrl;
         g_quick_panel = p;
         [p orderFrontRegardless];
         return MYSS_MAC_OK;
@@ -1327,10 +1534,20 @@ int32_t myss_mac_quick_access_show(
 
 void myss_mac_quick_access_close(void) {
     @autoreleasepool {
-        if (g_quick_panel != nil) {
-            [g_quick_panel orderOut:nil];
-            [g_quick_panel close];
-            g_quick_panel = nil;
+        MyssQuickAccessController *ctrl = g_quick_ctrl;
+        NSPanel *p = g_quick_panel;
+        g_quick_ctrl = nil;
+        g_quick_panel = nil;
+        if (ctrl != nil) {
+            [ctrl cancelTimer];
+            if (p == nil) p = ctrl.panel;
+            ctrl.panel = nil;
+        }
+        if (p != nil) {
+            p.delegate = nil;
+            [p orderOut:nil];
+            [p close];
+            p.contentView = nil;
         }
     }
 }
@@ -1341,6 +1558,8 @@ void myss_mac_quick_access_close(void) {
 @property (nonatomic, strong) NSData *pngData;
 @property (nonatomic, copy) NSString *filePath;
 @end
+
+static MyssLazyPngProvider *g_lazy_provider = nil;
 
 @implementation MyssLazyPngProvider
 - (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
@@ -1354,9 +1573,16 @@ void myss_mac_quick_access_close(void) {
         [item setString:self.filePath forType:NSPasteboardTypeString];
     }
 }
+- (void)pasteboardFinishedWithDataProvider:(NSPasteboard *)pasteboard {
+    (void)pasteboard;
+    self.pngData = nil;
+    self.filePath = nil;
+    if (g_lazy_provider == self) {
+        g_lazy_provider = nil;
+    }
+    myss_mac_reclaim_memory();
+}
 @end
-
-static MyssLazyPngProvider *g_lazy_provider = nil;
 
 /* mode: 0=ImageOnly, 1=ImageAndFileUrl, 2=TempPngPathText, 3=LazyImagePromise */
 int32_t myss_mac_clipboard_write_smart(
@@ -1376,6 +1602,7 @@ int32_t myss_mac_clipboard_write_smart(
         [pb clearContents];
 
         if (mode == 2 && pathStr.length > 0) {
+            g_lazy_provider = nil;
             [pngData writeToFile:pathStr atomically:YES];
             return [pb setString:pathStr forType:NSPasteboardTypeString] ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
         }
@@ -1390,6 +1617,7 @@ int32_t myss_mac_clipboard_write_smart(
             [item setDataProvider:prov forTypes:types];
             return [pb writeObjects:@[item]] ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
         }
+        g_lazy_provider = nil;
         NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
         [item setData:pngData forType:NSPasteboardTypePNG];
         if (mode == 1 && pathStr.length > 0) {
@@ -1469,8 +1697,21 @@ int32_t myss_mac_os_build_version(uint64_t *out_token, uint64_t *out_len) {
     }
 }
 
+static _Atomic bool g_reclaim_scheduled = false;
+
 void myss_mac_reclaim_memory(void) {
     malloc_zone_pressure_relief(NULL, 0);
+    bool expected = false;
+    if (atomic_compare_exchange_strong(&g_reclaim_scheduled, &expected, true)) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500LL * NSEC_PER_MSEC)),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+            ^{
+                atomic_store(&g_reclaim_scheduled, false);
+                malloc_zone_pressure_relief(NULL, 0);
+            }
+        );
+    }
 }
 
 /* ---- Guided macOS Permission Wizard, Status Probes, Requests & Relaunch ---- */
