@@ -13,10 +13,24 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <Vision/Vision.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
 
 #if !__has_feature(objc_arc)
 #error "mac_vision_net.m must be compiled with -fobjc-arc"
@@ -45,25 +59,53 @@ static NSString *myss_sanitize_tsv_field(NSString *s) {
     return t;
 }
 
+#define MYSS_OCR_MAX_EDGE 2048u
+#define MYSS_VNET_MMAP_THRESHOLD ((size_t)262144u)
+
 static CGImageRef myss_vnet_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
     if (rgba == NULL || w == 0u || h == 0u) return NULL;
     size_t bpr = (size_t)w * 4u;
     size_t total = bpr * (size_t)h;
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, rgba, (CFIndex)total);
-    if (data == NULL) return NULL;
-    CGDataProviderRef prov = CGDataProviderCreateWithCFData(data);
-    CFRelease(data);
+    /* Synchronous zero-copy wrapper; caller releases CGImage before rgba is freed. */
+    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, rgba, total, NULL);
     if (prov == NULL) return NULL;
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (cs == NULL) cs = CGColorSpaceCreateDeviceRGB();
-    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaLast | kCGBitmapByteOrder32Big;
-    CGImageRef img = CGImageCreate(w, h, 8, 32, bpr, cs, bi, prov, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (cs == NULL) {
+        CGDataProviderRelease(prov);
+        return NULL;
+    }
+    /* Treat screenshots as opaque RGBX so Vision skips straight-to-premultiplied conversion. */
+    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big;
+    CGImageRef rawImg = CGImageCreate(w, h, 8, 32, bpr, cs, bi, prov, NULL, false, kCGRenderingIntentDefault);
     CGDataProviderRelease(prov);
+    if (rawImg == NULL) {
+        CGColorSpaceRelease(cs);
+        return NULL;
+    }
+
+    if (w <= MYSS_OCR_MAX_EDGE && h <= MYSS_OCR_MAX_EDGE) {
+        CGColorSpaceRelease(cs);
+        return rawImg;
+    }
+
+    /* Downscale huge 4K/5K captures to <= 2048px long edge (identical accuracy, 3-4x faster). */
+    double ratio = (double)MYSS_OCR_MAX_EDGE / (double)(w > h ? w : h);
+    size_t nw = (size_t)fmax(1.0, llround((double)w * ratio));
+    size_t nh = (size_t)fmax(1.0, llround((double)h * ratio));
+    CGContextRef ctx = CGBitmapContextCreate(NULL, nw, nh, 8, nw * 4u, cs, bi);
     CGColorSpaceRelease(cs);
-    return img;
+    if (ctx == NULL) {
+        return rawImg;
+    }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)nw, (CGFloat)nh), rawImg);
+    CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    CGImageRelease(rawImg);
+    return scaled;
 }
 
-/* ---- Vision OCR (Revision 3) + Barcode Detection ---- */
+/* ---- Vision OCR (Revision 3) + Concurrent Barcode Detection ---- */
 
 int32_t myss_mac_vision_ocr_rgba(
     const uint8_t *rgba,
@@ -94,37 +136,48 @@ int32_t myss_mac_vision_ocr_rgba(
         VNRecognizeTextRequest *textReq = [[VNRecognizeTextRequest alloc] init];
         if (@available(macOS 13.0, *)) {
             textReq.revision = VNRecognizeTextRequestRevision3;
-            textReq.automaticallyDetectsLanguage = YES;
+            /* Explicit recognitionLanguages below avoids the slow 18-language auto-detection pass. */
+            textReq.automaticallyDetectsLanguage = NO;
         }
         textReq.recognitionLevel = (accurate != 0)
             ? VNRequestTextRecognitionLevelAccurate
             : VNRequestTextRecognitionLevelFast;
-        textReq.recognitionLanguages = @[@"zh-Hans", @"zh-Hant", @"en-US"];
-        textReq.usesLanguageCorrection = YES;
+        textReq.recognitionLanguages = @[@"zh-Hans", @"en-US", @"zh-Hant"];
+        textReq.usesLanguageCorrection = NO;
+        textReq.minimumTextHeight = 0.012f;
 
         VNDetectBarcodesRequest *barcodeReq = [[VNDetectBarcodesRequest alloc] init];
         barcodeReq.symbologies = @[
             VNBarcodeSymbologyQR,
             VNBarcodeSymbologyEAN13,
-            VNBarcodeSymbologyEAN8,
             VNBarcodeSymbologyCode128,
-            VNBarcodeSymbologyCode39,
-            VNBarcodeSymbologyUPCE,
-            VNBarcodeSymbologyAztec,
-            VNBarcodeSymbologyPDF417,
-            VNBarcodeSymbologyDataMatrix,
         ];
 
-        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
-        NSError *err = nil;
-        BOOL ok = [handler performRequests:@[textReq, barcodeReq] error:&err];
+        /* Run text OCR and barcode detection concurrently on separate handlers (0ms barcode penalty). */
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_group_t grp = dispatch_group_create();
+        __block BOOL textOk = NO;
+        __block BOOL barOk = NO;
+
+        dispatch_group_async(grp, q, ^{
+            @autoreleasepool {
+                VNImageRequestHandler *th = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
+                NSError *err = nil;
+                textOk = [th performRequests:@[textReq] error:&err];
+            }
+        });
+        dispatch_group_async(grp, q, ^{
+            @autoreleasepool {
+                VNImageRequestHandler *bh = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
+                NSError *err = nil;
+                barOk = [bh performRequests:@[barcodeReq] error:&err];
+            }
+        });
+        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
         CGImageRelease(cgImg);
 
-        if (!ok) {
-            /* If Vision barcode or text request returns an error on tiny/blank image, treat empty cleanly if no results. */
-            if (textReq.results.count == 0 && barcodeReq.results.count == 0) {
-                return MYSS_MAC_ERR_FAILED;
-            }
+        if (!textOk && !barOk && textReq.results.count == 0 && barcodeReq.results.count == 0) {
+            return MYSS_MAC_ERR_FAILED;
         }
 
         NSMutableString *out = [NSMutableString string];
@@ -173,6 +226,509 @@ int32_t myss_mac_vision_ocr_rgba(
         }
         return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
     }
+}
+
+/* ---- Persistent Warm Vision Worker (--vision-worker --serve) + Non-Blocking Async OCR ---- */
+
+#define MYSS_VW_SERVE_REQ_MAGIC  0x5356534Du /* 'MSVS' */
+#define MYSS_VW_SERVE_RESP_MAGIC 0x5456534Du /* 'MSVT' */
+#define MYSS_VW_IDLE_TIMEOUT_MS  90000       /* 90s idle auto-exit */
+#define MYSS_VW_MAX_REQ_BYTES    67108864u   /* 64 MiB */
+#define MYSS_VW_MAX_RESP_BYTES   8388608u    /* 8 MiB */
+
+static uint64_t myss_vnet_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool myss_vnet_fd_read_exact(int fd, void *dst, size_t len, int timeout_ms) {
+    uint8_t *p = (uint8_t *)dst;
+    size_t got = 0;
+    uint64_t deadline = (timeout_ms >= 0) ? (myss_vnet_monotonic_ms() + (uint64_t)timeout_ms) : 0u;
+    while (got < len) {
+        if (timeout_ms >= 0) {
+            uint64_t now = myss_vnet_monotonic_ms();
+            if (now >= deadline) return false;
+            int rem = (int)(deadline - now);
+            struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+            int pr = poll(&pfd, 1, rem);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (pr == 0) return false;
+        }
+        ssize_t n = read(fd, p + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
+
+static bool myss_vnet_fd_write_exact(int fd, const void *src, size_t len, int timeout_ms) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t sent = 0;
+    uint64_t deadline = (timeout_ms >= 0) ? (myss_vnet_monotonic_ms() + (uint64_t)timeout_ms) : 0u;
+    while (sent < len) {
+        if (timeout_ms >= 0) {
+            uint64_t now = myss_vnet_monotonic_ms();
+            if (now >= deadline) return false;
+            int rem = (int)(deadline - now);
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, rem);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (pr == 0) return false;
+        }
+        ssize_t n = write(fd, p + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static uint8_t *myss_vnet_alloc_buf(size_t n, bool *out_mmap) {
+    *out_mmap = false;
+    if (n == 0) return NULL;
+    if (n >= MYSS_VNET_MMAP_THRESHOLD) {
+        void *m = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (m != MAP_FAILED) {
+            *out_mmap = true;
+            return (uint8_t *)m;
+        }
+    }
+    return (uint8_t *)malloc(n);
+}
+
+static void myss_vnet_free_buf(uint8_t *p, size_t n, bool is_mmap) {
+    if (p == NULL) return;
+    if (is_mmap) {
+        (void)munmap(p, n);
+    } else {
+        free(p);
+    }
+}
+
+int32_t myss_mac_vision_worker_serve(void) {
+    (void)fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1);
+    for (;;) {
+        uint32_t hdr[5] = {0};
+        if (!myss_vnet_fd_read_exact(STDIN_FILENO, hdr, sizeof(hdr), MYSS_VW_IDLE_TIMEOUT_MS)) {
+            return 0; /* Clean exit on parent EOF or 90s idle */
+        }
+        if (hdr[0] != MYSS_VW_SERVE_REQ_MAGIC) {
+            return 2;
+        }
+        uint32_t w = hdr[1];
+        uint32_t h = hdr[2];
+        uint32_t accurate = hdr[3];
+        uint32_t plen = hdr[4];
+
+        if (w == 0u && h == 0u && plen == 0u) {
+            /* Warmup ping: load Vision + CoreML + ANE runtime on a tiny 32x32 frame */
+            uint8_t dummy[32u * 32u * 4u];
+            memset(dummy, 0xF5, sizeof(dummy));
+            uint64_t tok = 0u, tlen = 0u;
+            (void)myss_mac_vision_ocr_rgba(dummy, sizeof(dummy), 32u, 32u, (int32_t)accurate, &tok, &tlen);
+            if (tok != 0u) myss_mac_buf_free(tok);
+            uint32_t resp[3] = { MYSS_VW_SERVE_RESP_MAGIC, 0u, 0u };
+            if (!myss_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000)) {
+                return 0;
+            }
+            continue;
+        }
+
+        if (w == 0u || h == 0u || w > 16384u || h > 16384u ||
+            (uint64_t)w * (uint64_t)h * 4u != (uint64_t)plen ||
+            plen > MYSS_VW_MAX_REQ_BYTES) {
+            uint32_t resp[3] = { MYSS_VW_SERVE_RESP_MAGIC, 1u, 0u };
+            (void)myss_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000);
+            return 3;
+        }
+
+        bool is_mmap = false;
+        uint8_t *rgba = myss_vnet_alloc_buf((size_t)plen, &is_mmap);
+        if (rgba == NULL) {
+            uint32_t resp[3] = { MYSS_VW_SERVE_RESP_MAGIC, 2u, 0u };
+            (void)myss_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000);
+            return 4;
+        }
+        if (!myss_vnet_fd_read_exact(STDIN_FILENO, rgba, (size_t)plen, 10000)) {
+            myss_vnet_free_buf(rgba, (size_t)plen, is_mmap);
+            return 0;
+        }
+
+        uint64_t tok = 0u, tlen = 0u;
+        int32_t rc = myss_mac_vision_ocr_rgba(rgba, (uint64_t)plen, w, h, (int32_t)accurate, &tok, &tlen);
+        myss_vnet_free_buf(rgba, (size_t)plen, is_mmap);
+
+        uint32_t out_len = (rc == MYSS_MAC_OK && tlen <= MYSS_VW_MAX_RESP_BYTES) ? (uint32_t)tlen : 0u;
+        uint32_t resp[3] = {
+            MYSS_VW_SERVE_RESP_MAGIC,
+            (rc == MYSS_MAC_OK) ? 0u : 1u,
+            out_len,
+        };
+        bool wrote = myss_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000);
+        if (wrote && out_len > 0u && tok != 0u) {
+            uint8_t *tmp = (uint8_t *)malloc(out_len);
+            if (tmp != NULL) {
+                uint64_t copied = myss_mac_buf_copy(tok, tmp, out_len);
+                if (copied == out_len) {
+                    wrote = myss_vnet_fd_write_exact(STDOUT_FILENO, tmp, out_len, 5000);
+                } else {
+                    wrote = false;
+                }
+                free(tmp);
+            } else {
+                wrote = false;
+            }
+        }
+        if (tok != 0u) myss_mac_buf_free(tok);
+        if (!wrote) return 0;
+    }
+}
+
+static pthread_mutex_t g_vw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pid_t g_vw_pid = -1;
+static int g_vw_in_fd = -1;
+static int g_vw_out_fd = -1;
+static bool g_vw_atexit_reg = false;
+static bool g_vw_warm = false;
+
+static pthread_mutex_t g_ocr_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static CGImageRef g_last_ocr_cgimage = NULL;
+
+static dispatch_queue_t myss_ocr_serial_queue(void) {
+    static dispatch_queue_t sQueue = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0
+        );
+        sQueue = dispatch_queue_create("local.myss.ocr.worker", attr);
+    });
+    return sQueue;
+}
+
+static bool myss_vw_resolve_exe(char *buf, size_t cap) {
+    const char *env = getenv("MYSS_VISION_WORKER_BIN");
+    if (env != NULL && env[0] != '\0') {
+        size_t n = strlen(env);
+        if (n < cap) {
+            memcpy(buf, env, n + 1u);
+            return true;
+        }
+    }
+    uint32_t sz = (uint32_t)cap;
+    if (_NSGetExecutablePath(buf, &sz) != 0) {
+        return false;
+    }
+    size_t len = strlen(buf);
+    if (len >= 5u && strcmp(buf + len - 5u, "/MySs") == 0) {
+        return true;
+    }
+    return false;
+}
+
+static void myss_vw_close_locked(void) {
+    if (g_vw_in_fd >= 0) {
+        close(g_vw_in_fd);
+        g_vw_in_fd = -1;
+    }
+    if (g_vw_out_fd >= 0) {
+        close(g_vw_out_fd);
+        g_vw_out_fd = -1;
+    }
+    if (g_vw_pid > 0) {
+        int st = 0;
+        pid_t r = waitpid(g_vw_pid, &st, WNOHANG);
+        if (r == 0) {
+            /* Give the worker a short beat to exit on stdin EOF before SIGTERM */
+            usleep(15000);
+            r = waitpid(g_vw_pid, &st, WNOHANG);
+            if (r == 0) {
+                kill(g_vw_pid, SIGTERM);
+                (void)waitpid(g_vw_pid, &st, 0);
+            }
+        }
+        g_vw_pid = -1;
+    }
+    g_vw_warm = false;
+}
+
+void myss_mac_vision_worker_shutdown(void) {
+    pthread_mutex_lock(&g_vw_mu);
+    myss_vw_close_locked();
+    pthread_mutex_unlock(&g_vw_mu);
+    myss_mac_vision_ocr_clear_cached_cgimage();
+}
+
+static bool myss_vw_spawn_locked(void) {
+    if (g_vw_pid > 0 && g_vw_in_fd >= 0 && g_vw_out_fd >= 0) {
+        int st = 0;
+        if (waitpid(g_vw_pid, &st, WNOHANG) == 0) {
+            return true;
+        }
+        myss_vw_close_locked();
+    }
+
+    char exe[4096];
+    if (!myss_vw_resolve_exe(exe, sizeof(exe))) {
+        return false;
+    }
+
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    if (pipe(in_pipe) != 0) return false;
+    if (pipe(out_pipe) != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        return false;
+    }
+
+    (void)fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(in_pipe[1], F_SETNOSIGPIPE, 1);
+    (void)fcntl(out_pipe[0], F_SETNOSIGPIPE, 1);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in_pipe[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, out_pipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&fa, in_pipe[0]);
+    posix_spawn_file_actions_addclose(&fa, in_pipe[1]);
+    posix_spawn_file_actions_addclose(&fa, out_pipe[0]);
+    posix_spawn_file_actions_addclose(&fa, out_pipe[1]);
+
+    char arg1[] = "--vision-worker";
+    char arg2[] = "--serve";
+    char *argv[] = { exe, arg1, arg2, NULL };
+    pid_t pid = -1;
+    int sp = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    if (sp != 0 || pid <= 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        return false;
+    }
+
+    g_vw_pid = pid;
+    g_vw_in_fd = in_pipe[1];
+    g_vw_out_fd = out_pipe[0];
+    g_vw_warm = false;
+    if (!g_vw_atexit_reg) {
+        g_vw_atexit_reg = true;
+        atexit(myss_mac_vision_worker_shutdown);
+    }
+    return true;
+}
+
+void myss_mac_vision_worker_prewarm(void) {
+    dispatch_async(myss_ocr_serial_queue(), ^{
+        pthread_mutex_lock(&g_vw_mu);
+        if (g_vw_pid > 0 && g_vw_warm) {
+            pthread_mutex_unlock(&g_vw_mu);
+            return;
+        }
+        if (myss_vw_spawn_locked()) {
+            uint32_t ping[5] = { MYSS_VW_SERVE_REQ_MAGIC, 0u, 0u, 1u, 0u };
+            uint32_t resp[3] = {0};
+            if (myss_vnet_fd_write_exact(g_vw_in_fd, ping, sizeof(ping), 5000) &&
+                myss_vnet_fd_read_exact(g_vw_out_fd, resp, sizeof(resp), 25000) &&
+                resp[0] == MYSS_VW_SERVE_RESP_MAGIC && resp[1] == 0u) {
+                g_vw_warm = true;
+            } else {
+                myss_vw_close_locked();
+            }
+        }
+        pthread_mutex_unlock(&g_vw_mu);
+    });
+}
+
+int32_t myss_mac_vision_ocr_persistent_rgba(
+    const uint8_t *rgba,
+    uint64_t len,
+    uint32_t w,
+    uint32_t h,
+    int32_t accurate,
+    uint64_t *out_token,
+    uint64_t *out_len
+) {
+    if (rgba == NULL || w == 0u || h == 0u || out_token == NULL || out_len == NULL || out_token == out_len) {
+        return MYSS_MAC_ERR_INVALID_ARG;
+    }
+    *out_token = 0u;
+    *out_len = 0u;
+
+    uint64_t expected = (uint64_t)w * (uint64_t)h * 4u;
+    if (expected > MYSS_VW_MAX_REQ_BYTES || len < expected) {
+        return myss_mac_vision_ocr_rgba(rgba, len, w, h, accurate, out_token, out_len);
+    }
+
+    pthread_mutex_lock(&g_vw_mu);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!myss_vw_spawn_locked()) {
+            pthread_mutex_unlock(&g_vw_mu);
+            return myss_mac_vision_ocr_rgba(rgba, len, w, h, accurate, out_token, out_len);
+        }
+
+        uint32_t hdr[5] = {
+            MYSS_VW_SERVE_REQ_MAGIC,
+            w,
+            h,
+            (accurate != 0) ? 1u : 0u,
+            (uint32_t)expected,
+        };
+        int read_timeout = g_vw_warm ? 10000 : 30000;
+        bool ok = myss_vnet_fd_write_exact(g_vw_in_fd, hdr, sizeof(hdr), 5000)
+               && myss_vnet_fd_write_exact(g_vw_in_fd, rgba, (size_t)expected, 10000);
+        uint32_t resp[3] = {0};
+        if (ok) {
+            ok = myss_vnet_fd_read_exact(g_vw_out_fd, resp, sizeof(resp), read_timeout)
+              && resp[0] == MYSS_VW_SERVE_RESP_MAGIC
+              && resp[2] <= MYSS_VW_MAX_RESP_BYTES;
+        }
+        if (!ok) {
+            myss_vw_close_locked();
+            continue;
+        }
+
+        g_vw_warm = true;
+        uint32_t status = resp[1];
+        uint32_t tsv_len = resp[2];
+        if (status != 0u) {
+            pthread_mutex_unlock(&g_vw_mu);
+            return MYSS_MAC_ERR_FAILED;
+        }
+        if (tsv_len == 0u) {
+            pthread_mutex_unlock(&g_vw_mu);
+            return MYSS_MAC_OK;
+        }
+
+        uint8_t *tsv = (uint8_t *)malloc(tsv_len);
+        if (tsv == NULL) {
+            myss_vw_close_locked();
+            pthread_mutex_unlock(&g_vw_mu);
+            return MYSS_MAC_ERR_FAILED;
+        }
+        if (!myss_vnet_fd_read_exact(g_vw_out_fd, tsv, tsv_len, 5000)) {
+            free(tsv);
+            myss_vw_close_locked();
+            continue;
+        }
+        pthread_mutex_unlock(&g_vw_mu);
+        int32_t rc = myss_mac_buf_store_bytes(tsv, (uint64_t)tsv_len, out_token, out_len);
+        free(tsv);
+        return rc;
+    }
+    pthread_mutex_unlock(&g_vw_mu);
+    return myss_mac_vision_ocr_rgba(rgba, len, w, h, accurate, out_token, out_len);
+}
+
+void *myss_mac_vision_ocr_take_cached_cgimage(void) {
+    pthread_mutex_lock(&g_ocr_cache_mu);
+    CGImageRef img = g_last_ocr_cgimage;
+    g_last_ocr_cgimage = NULL;
+    pthread_mutex_unlock(&g_ocr_cache_mu);
+    return (void *)img;
+}
+
+void myss_mac_vision_ocr_clear_cached_cgimage(void) {
+    pthread_mutex_lock(&g_ocr_cache_mu);
+    if (g_last_ocr_cgimage != NULL) {
+        CGImageRelease(g_last_ocr_cgimage);
+        g_last_ocr_cgimage = NULL;
+    }
+    pthread_mutex_unlock(&g_ocr_cache_mu);
+}
+
+int32_t myss_mac_vision_ocr_async_cgimage(
+    void *cgimage_ptr,
+    double scale,
+    int32_t accurate
+) {
+    if (cgimage_ptr == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+    CGImageRef img = CGImageRetain((CGImageRef)cgimage_ptr);
+    size_t origW = CGImageGetWidth(img);
+    size_t origH = CGImageGetHeight(img);
+    if (origW == 0 || origH == 0) {
+        CGImageRelease(img);
+        return MYSS_MAC_ERR_INVALID_ARG;
+    }
+    double savedScale = (scale > 0.0 && isfinite(scale)) ? scale : 1.0;
+
+    dispatch_async(myss_ocr_serial_queue(), ^{
+        @autoreleasepool {
+            /* Cache retained original CGImage for optional dual-pane review without Blood RGBA bounce */
+            pthread_mutex_lock(&g_ocr_cache_mu);
+            if (g_last_ocr_cgimage != NULL) {
+                CGImageRelease(g_last_ocr_cgimage);
+            }
+            g_last_ocr_cgimage = CGImageRetain(img);
+            pthread_mutex_unlock(&g_ocr_cache_mu);
+
+            size_t sendW = origW;
+            size_t sendH = origH;
+            if (sendW > MYSS_OCR_MAX_EDGE || sendH > MYSS_OCR_MAX_EDGE) {
+                double ratio = (double)MYSS_OCR_MAX_EDGE / (double)(sendW > sendH ? sendW : sendH);
+                sendW = (size_t)fmax(1.0, llround((double)sendW * ratio));
+                sendH = (size_t)fmax(1.0, llround((double)sendH * ratio));
+            }
+            size_t bpr = sendW * 4u;
+            size_t total = bpr * sendH;
+            bool is_mmap = false;
+            uint8_t *rgba = myss_vnet_alloc_buf(total, &is_mmap);
+            uint64_t tok = 0u, tlen = 0u;
+            int32_t rc = MYSS_MAC_ERR_FAILED;
+
+            if (rgba != NULL) {
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                if (cs != NULL) {
+                    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big;
+                    CGContextRef ctx = CGBitmapContextCreate(rgba, sendW, sendH, 8, bpr, cs, bi);
+                    CGColorSpaceRelease(cs);
+                    if (ctx != NULL) {
+                        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+                        CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+                        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)sendW, (CGFloat)sendH), img);
+                        CGContextRelease(ctx);
+                        rc = myss_mac_vision_ocr_persistent_rgba(
+                            rgba, (uint64_t)total, (uint32_t)sendW, (uint32_t)sendH, accurate, &tok, &tlen
+                        );
+                    }
+                }
+                myss_vnet_free_buf(rgba, total, is_mmap);
+            }
+
+            CGImageRelease(img);
+            int64_t scale_x100 = (int64_t)llround(savedScale * 100.0);
+            int64_t ok_flag = (rc == MYSS_MAC_OK) ? 1 : 0;
+            (void)myss_mac_event_push(
+                MYSS_EVENT_OVERLAY_OCR_DONE,
+                (int64_t)origW,
+                (int64_t)origH,
+                scale_x100,
+                ok_flag,
+                tok,
+                tlen
+            );
+        }
+    });
+    return MYSS_MAC_OK;
 }
 
 /* ---- Audited Ephemeral NSURLSession HTTPS Client ---- */

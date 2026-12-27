@@ -12,6 +12,7 @@
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -246,6 +247,29 @@ static pthread_mutex_t g_event_mu = PTHREAD_MUTEX_INITIALIZER;
 static myss_event_entry_t g_event_ring[MYSS_EVENT_RING_CAP];
 static uint32_t g_event_head = 0u;
 static uint32_t g_event_count = 0u;
+static atomic_bool g_app_wake_pending = false;
+
+static void myss_wake_app_runloop(void) {
+    if (NSApp == nil) return;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_app_wake_pending, &expected, true)) {
+        return;
+    }
+    NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                       location:NSZeroPoint
+                                  modifierFlags:0
+                                      timestamp:0
+                                   windowNumber:0
+                                        context:nil
+                                        subtype:0x4D59
+                                          data1:0
+                                          data2:0];
+    if (wake != nil) {
+        [NSApp postEvent:wake atStart:NO];
+    } else {
+        atomic_store(&g_app_wake_pending, false);
+    }
+}
 
 static bool myss_event_has_pending(void) {
     pthread_mutex_lock(&g_event_mu);
@@ -287,6 +311,7 @@ int32_t myss_mac_event_push(
     if (dropped_token != 0u) {
         myss_mac_buf_free(dropped_token);
     }
+    myss_wake_app_runloop();
     return MYSS_MAC_OK;
 }
 
@@ -607,10 +632,14 @@ int32_t myss_mac_pump_events(uint32_t timeout_ms) {
                                             inMode:NSDefaultRunLoopMode
                                            dequeue:YES];
         if (ev != nil) {
-            if (!myss_event_is_motion_only(ev)) {
-                needs_window_update = true;
+            if (ev.type == NSEventTypeApplicationDefined && ev.subtype == 0x4D59) {
+                atomic_store(&g_app_wake_pending, false);
+            } else {
+                if (!myss_event_is_motion_only(ev)) {
+                    needs_window_update = true;
+                }
+                [NSApp sendEvent:ev];
             }
-            [NSApp sendEvent:ev];
             pumped++;
             while (pumped < 16) {
                 NSEvent *more = [NSApp nextEventMatchingMask:NSEventMaskAny
@@ -620,10 +649,14 @@ int32_t myss_mac_pump_events(uint32_t timeout_ms) {
                 if (more == nil) {
                     break;
                 }
-                if (!myss_event_is_motion_only(more)) {
-                    needs_window_update = true;
+                if (more.type == NSEventTypeApplicationDefined && more.subtype == 0x4D59) {
+                    atomic_store(&g_app_wake_pending, false);
+                } else {
+                    if (!myss_event_is_motion_only(more)) {
+                        needs_window_update = true;
+                    }
+                    [NSApp sendEvent:more];
                 }
-                [NSApp sendEvent:more];
                 pumped++;
             }
             if (needs_window_update) {
@@ -888,9 +921,9 @@ static int32_t myss_show_toast_on_main(NSString *title, NSString *body, uint32_t
     card.wantsLayer = YES;
     card.layer.cornerRadius = 14.0;
     card.layer.masksToBounds = YES;
-    card.layer.backgroundColor = [[NSColor colorWithCalibratedRed:0.10 green:0.11 blue:0.13 alpha:0.92] CGColor];
+    card.layer.backgroundColor = [[NSColor colorWithDeviceRed:0.10 green:0.11 blue:0.13 alpha:0.92] CGColor];
     card.layer.borderWidth = 1.0;
-    card.layer.borderColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.14] CGColor];
+    card.layer.borderColor = [[NSColor colorWithDeviceWhite:1.0 alpha:0.14] CGColor];
 
     NSTextField *titleLabel = [NSTextField labelWithString:title];
     titleLabel.font = titleAttrs[NSFontAttributeName];

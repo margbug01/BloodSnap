@@ -185,6 +185,10 @@ priv fn ocr_single_tile(
     let accurate = accuracy is .Accurate
     if worker_exe is .Some(exe) {
         if myss_core.vision_can_transfer(tile.width, tile.height) {
+            if (try myss_mac.MacHost.vision_ocr_persistent(tile, accurate)).ok() is .Some(pers_res) {
+                let (obs, barcodes) = convert_host_ocr_observations(pers_res)
+                return (obs, barcodes, true)
+            }
             let op = if accurate { myss_core.VisionWorkerOp.Ocr } else { myss_core.VisionWorkerOp.Barcodes }
             if myss_core.encode_vision_request(op, false, true, false, tile) is .Some(wire) {
                 if run_vision_worker_subprocess(exe, wire, timeout_ms) is .Some(resp) {

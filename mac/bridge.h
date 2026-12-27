@@ -56,6 +56,9 @@ extern "C" {
 #define MYSS_EVENT_OVERLAY_SAVE       22u
 #define MYSS_EVENT_OVERLAY_PIN        23u
 #define MYSS_EVENT_OVERLAY_OCR        24u
+#define MYSS_EVENT_OVERLAY_COPIED_META 25u
+#define MYSS_EVENT_OVERLAY_SAVED_META  26u
+#define MYSS_EVENT_OVERLAY_OCR_DONE    27u
 #define MYSS_EVENT_PIN_COPY           30u
 #define MYSS_EVENT_PIN_SAVE           31u
 #define MYSS_EVENT_PIN_OCR            32u
@@ -219,6 +222,11 @@ int32_t myss_mac_overlay_debug_render_toolbar(
     const uint8_t *lang_tag,
     uint64_t lang_len
 );
+int32_t myss_mac_quick_access_show_cgimage(
+    void *cgimage_ptr,
+    const uint8_t *title_utf8,
+    uint64_t title_len
+);
 int32_t myss_mac_overlay_begin(
     const uint8_t *rgba,
     uint64_t len,
@@ -252,6 +260,24 @@ int32_t myss_mac_vision_ocr_rgba(
     uint64_t *out_token,
     uint64_t *out_len
 );
+int32_t myss_mac_vision_worker_serve(void);
+void myss_mac_vision_worker_prewarm(void);
+void myss_mac_vision_worker_shutdown(void);
+int32_t myss_mac_vision_ocr_persistent_rgba(
+    const uint8_t *rgba,
+    uint64_t len,
+    uint32_t w,
+    uint32_t h,
+    int32_t accurate,
+    uint64_t *out_token,
+    uint64_t *out_len
+);
+int32_t myss_mac_vision_ocr_async_cgimage(
+    void *cgimage_ptr,
+    double scale,
+    int32_t accurate
+);
+void myss_mac_vision_ocr_clear_cached_cgimage(void);
 int32_t myss_mac_http_post_json(
     const uint8_t *url,
     uint64_t url_len,

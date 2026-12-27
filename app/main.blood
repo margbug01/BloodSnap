@@ -416,6 +416,93 @@ priv fn handle_ocr_image(
     write_toast("MySs OCR", summary)
 }
 
+priv fn handle_ocr_done_meta(
+    mut rt: AppRuntime,
+    move ev: myss_mac.HostEvent,
+) needs { myss_mac.MacHost, std.sys.Stdio } {
+    let lang = rt.config.interface_language
+    if ev.param4 == 0i64 {
+        myss_mac.MacHost.ocr_clear_cached_image()
+        write_toast("MySs OCR", myss_core.localize("识别失败", lang))
+        myss_mac.MacHost.reclaim_memory()
+        return
+    }
+    let raw_tsv = decode_utf8_payload(ev.payload)
+    let parsed = myss_mac.parse_vision_ocr_output(raw_tsv)
+    let (observations, barcodes) = convert_host_ocr_observations(parsed)
+
+    let table_md = myss_core.ocr_format_table_markdown(observations)
+    let plain_text = myss_core.ocr_format_text(observations, .PreserveLines)
+    let display_text = if table_md is .Some(md) { md } else { plain_text }
+    let pii = myss_core.detect_sensitive_pii(display_text)
+    let line_count = observations.len()
+    let barcode_count = barcodes.len()
+
+    if display_text.is_empty() && barcode_count == 0u64 {
+        myss_mac.MacHost.ocr_clear_cached_image()
+        write_toast("MySs OCR", myss_core.localize("未识别到文字", lang))
+        myss_mac.MacHost.reclaim_memory()
+        return
+    }
+
+    let copy_text = if !display_text.is_empty() {
+        display_text.clone()
+    } else {
+        barcodes[0u64].payload.clone()
+    }
+    rt.last_ocr_text = copy_text.clone()
+
+    try { myss_mac.MacHost.clipboard_write_text(copy_text)? } catch {
+        err => log_mac_error("clipboard_write_text", err)
+    }
+
+    if barcode_count > 0u64 {
+        let qr_action = myss_core.classify_qr_payload(barcodes[0u64].payload)
+        let action_tag = std.text.show(qr_action)
+        write_toast("MySs QR ($action_tag)", barcodes[0u64].payload)
+    }
+
+    if looks_like_latex_formula(copy_text) {
+        let html = myss_core.build_latex_preview_html(copy_text, true)
+        let _ = try { myss_mac.MacHost.latex_window_show(copy_text, html)? } catch {
+            err => log_mac_error("latex_window_show", err)
+        }
+    }
+
+    let w = if ev.param1 > 0i64 { ev.param1.to_u32() } else { 0u32 }
+    let h = if ev.param2 > 0i64 { ev.param2.to_u32() } else { 0u32 }
+    let scale = if ev.param3 > 0i64 { ev.param3.to_f64() / 100.0 } else { 2.0 }
+    let policy = myss_core.ocr_auto_open_policy_default()
+    let img_pt = myss_core.size(w.to_f64() / scale, h.to_f64() / scale)
+    let decision = myss_core.ocr_decide_presentation(
+        .Auto,
+        myss_core.OCRPresentationInput {
+            image_size_pt: img_pt,
+            screen_size_pt: myss_core.size(1440.0, 900.0),
+            is_long_image: h > w * 3u32,
+            option_held: false,
+        },
+        policy,
+    )
+    let needs_review = decision.opens_dual_pane
+        || myss_core.ocr_needs_dual_pane_review(copy_text, table_md.is_some(), policy)
+    if needs_review {
+        let boxes: Vec<myss_core.Rect> = []
+        for i in 0..observations.len() {
+            boxes.push(observations[i].box_norm)
+        }
+        let _ = try { myss_mac.MacHost.ocr_window_show_cached(boxes, copy_text)? } catch {
+            err => log_mac_error("ocr_window_show_cached", err)
+        }
+    } else {
+        myss_mac.MacHost.ocr_clear_cached_image()
+    }
+
+    let summary = "已复制 ${line_count} 行（二维码 ${barcode_count} / 敏感项 ${pii.len()}）"
+    write_toast("MySs OCR", summary)
+    myss_mac.MacHost.reclaim_memory()
+}
+
 priv fn start_area_capture(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
     myss_mac.MacHost.quick_access_close()
     let lang = rt.config.interface_language
@@ -958,6 +1045,7 @@ pub fn dispatch_event(
     if k == myss_mac.EVENT_MENU_CAPTURE_OCR
         || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_OCR_CAPTURE.to_i64())
     {
+        myss_mac.MacHost.vision_worker_prewarm()
         start_area_capture(rt)
         return
     }
@@ -1034,6 +1122,46 @@ pub fn dispatch_event(
     // Overlay & Pin actions
     if k == myss_mac.EVENT_OVERLAY_CANCEL || k == myss_mac.EVENT_PIN_CLOSED {
         myss_mac.MacHost.reclaim_memory()
+        return
+    }
+    if k == myss_mac.EVENT_OVERLAY_COPIED_META {
+        let lang = rt.config.interface_language
+        let w = if ev.param1 > 0i64 { ev.param1.to_u32() } else { 0u32 }
+        let h = if ev.param2 > 0i64 { ev.param2.to_u32() } else { 0u32 }
+        let scale = if ev.param3 > 0i64 { ev.param3.to_f64() / 100.0 } else { 1.0 }
+        let clip_path = decode_utf8_payload(ev.payload)
+        let seq = rt.next_capture_seq
+        let ts = seq.to_i64() * 1000i64
+        rt.next_capture_seq += 1u64
+        if myss_core.history_ring_enqueue(mut rt.history, w, h, scale, ts, false) is .Some(entry) {
+            let _ = myss_core.history_ring_mark_committed(mut rt.history, entry.id)
+        }
+        if !clip_path.is_empty() {
+            let _ = myss_core.shelf_store_add(
+                mut rt.shelf,
+                "Shot #${seq} (${w}x${h})",
+                clip_path,
+                w,
+                h,
+                ts,
+            )
+            append_collage_path(mut rt, clip_path)
+        }
+        write_toast(myss_core.localize("已复制截图", lang), "${w}x${h} PNG")
+        myss_mac.MacHost.reclaim_memory()
+        return
+    }
+    if k == myss_mac.EVENT_OVERLAY_SAVED_META {
+        let lang = rt.config.interface_language
+        let dest = decode_utf8_payload(ev.payload)
+        if !dest.is_empty() {
+            write_toast(myss_core.localize("已保存", lang), dest)
+        }
+        myss_mac.MacHost.reclaim_memory()
+        return
+    }
+    if k == myss_mac.EVENT_OVERLAY_OCR_DONE {
+        handle_ocr_done_meta(mut rt, move ev)
         return
     }
     if k == myss_mac.EVENT_OVERLAY_COPY || k == myss_mac.EVENT_PIN_COPY {
@@ -1435,7 +1563,8 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
     }
 
     while rt.running {
-        let _ = try { myss_mac.MacHost.pump_events(16u32)? } catch {
+        let pump_ms = if rt.longshot_active { 16u32 } else { 60000u32 }
+        let _ = try { myss_mac.MacHost.pump_events(pump_ms)? } catch {
             err => {
                 log_mac_error("pump_events", err)
                 0i32
@@ -1475,6 +1604,7 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
     myss_mac.MacHost.permission_guide_close()
     myss_mac.MacHost.history_window_close()
     myss_mac.MacHost.quick_access_close()
+    myss_mac.MacHost.vision_worker_shutdown()
     0u8
 }
 
@@ -1914,6 +2044,7 @@ pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, 
     } catch {
         std.sys.IoError { .. } => return 29u8
     }
+    myss_mac.MacHost.vision_worker_shutdown()
     0u8
 }
 
@@ -1947,6 +2078,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 return run_self_test()
             }
             if cmd == "--vision-worker" {
+                if args.len() >= 2u64 && args[1u64] == "--serve" {
+                    let rc = myss_mac.MacHost.vision_worker_serve()
+                    return if rc < 0i32 { 1u8 } else { rc.to_u8() }
+                }
                 return run_vision_worker()
             }
             if cmd == "--ocr-file" {

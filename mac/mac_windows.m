@@ -338,6 +338,41 @@ int32_t myss_mac_ocr_window_show(
     }
 }
 
+extern void *myss_mac_vision_ocr_take_cached_cgimage(void);
+
+int32_t myss_mac_ocr_window_show_cached(
+    const double *boxes_f64,
+    uint64_t boxes_f64_len,
+    const uint8_t *text_utf8,
+    uint64_t text_len
+) {
+    @autoreleasepool {
+        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
+        myss_mac_ocr_window_close();
+        CGImageRef cg = (CGImageRef)myss_mac_vision_ocr_take_cached_cgimage();
+        NSImage *img = nil;
+        if (cg != NULL) {
+            img = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize((CGFloat)CGImageGetWidth(cg), (CGFloat)CGImageGetHeight(cg))];
+            CGImageRelease(cg);
+        }
+        NSMutableArray<NSValue *> *boxes = [NSMutableArray array];
+        if (boxes_f64 != NULL && boxes_f64_len >= 4u) {
+            uint64_t count = boxes_f64_len / 4u;
+            for (uint64_t i = 0; i < count; i++) {
+                CGRect r = CGRectMake(boxes_f64[i * 4u], boxes_f64[i * 4u + 1u], boxes_f64[i * 4u + 2u], boxes_f64[i * 4u + 3u]);
+                [boxes addObject:[NSValue valueWithRect:r]];
+            }
+        }
+        NSString *text = win_copy_utf8(text_utf8, text_len);
+        MyssOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, @"Copy Text", @"Translate");
+        g_ocr_ctrl = ctrl;
+        win_activate_app();
+        [ctrl.window center];
+        [ctrl.window makeKeyAndOrderFront:nil];
+        return MYSS_MAC_OK;
+    }
+}
+
 void myss_mac_ocr_window_close(void) {
     @autoreleasepool {
         MyssOcrWindowController *ctrl = g_ocr_ctrl;
@@ -1475,6 +1510,102 @@ void myss_mac_history_window_close(void) {
     }
 }
 
+static NSImage *win_thumbnail_from_cgimage(CGImageRef src, uint32_t max_edge) {
+    if (src == NULL) return nil;
+    size_t w = CGImageGetWidth(src);
+    size_t h = CGImageGetHeight(src);
+    if (w == 0 || h == 0) return nil;
+    uint32_t limit = (max_edge == 0u) ? 480u : max_edge;
+    size_t tw = w;
+    size_t th = h;
+    if (w > limit || h > limit) {
+        if (w >= h) {
+            tw = limit;
+            th = (size_t)llround((double)h * (double)limit / (double)w);
+        } else {
+            th = limit;
+            tw = (size_t)llround((double)w * (double)limit / (double)h);
+        }
+        if (tw < 1u) tw = 1u;
+        if (th < 1u) th = 1u;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (cs == NULL) return nil;
+    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, tw, th, 8, tw * 4u, cs, bi);
+    CGColorSpaceRelease(cs);
+    if (ctx == NULL) return nil;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)tw, (CGFloat)th), src);
+    CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (scaled == NULL) return nil;
+    NSImage *out = [[NSImage alloc] initWithCGImage:scaled size:NSMakeSize((CGFloat)tw, (CGFloat)th)];
+    CGImageRelease(scaled);
+    return out;
+}
+
+static int32_t win_quick_access_show_image(NSImage *thumb, NSString *titleStr) {
+    if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
+    myss_mac_quick_access_close();
+    NSScreen *screen = [NSScreen mainScreen];
+    NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+    NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(vis) - 248.0, NSMinY(vis) + 24.0, 232.0, 160.0)
+                                            styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskNonactivatingPanel)
+                                              backing:NSBackingStoreBuffered
+                                                defer:NO];
+    p.title = titleStr ?: @"MySs";
+    p.level = NSFloatingWindowLevel;
+    p.floatingPanel = YES;
+    p.releasedWhenClosed = NO;
+
+    MyssQuickAccessController *ctrl = [[MyssQuickAccessController alloc] init];
+    ctrl.panel = p;
+    p.delegate = ctrl;
+
+    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 8, 216, 136)];
+    iv.image = thumb;
+    iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+    iv.accessibilityLabel = @"Quick access capture thumbnail";
+    [p.contentView addSubview:iv];
+
+    __weak MyssQuickAccessController *weakCtrl = ctrl;
+    ctrl.dismissTimer = [NSTimer scheduledTimerWithTimeInterval:3.5 repeats:NO block:^(__unused NSTimer *timer) {
+        @autoreleasepool {
+            MyssQuickAccessController *strongCtrl = weakCtrl;
+            if (strongCtrl == nil) return;
+            [strongCtrl cancelTimer];
+            NSPanel *panel = strongCtrl.panel;
+            if (panel != nil) {
+                [panel orderOut:nil];
+                [panel close];
+            } else if (g_quick_ctrl == strongCtrl) {
+                g_quick_ctrl = nil;
+                g_quick_panel = nil;
+                myss_mac_reclaim_memory();
+            }
+        }
+    }];
+
+    g_quick_ctrl = ctrl;
+    g_quick_panel = p;
+    [p orderFrontRegardless];
+    return MYSS_MAC_OK;
+}
+
+int32_t myss_mac_quick_access_show_cgimage(
+    void *cgimage_ptr,
+    const uint8_t *title_utf8,
+    uint64_t title_len
+) {
+    @autoreleasepool {
+        if (cgimage_ptr == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+        NSImage *thumb = win_thumbnail_from_cgimage((CGImageRef)cgimage_ptr, 480u);
+        NSString *title = win_copy_utf8(title_utf8, title_len);
+        return win_quick_access_show_image(thumb, title);
+    }
+}
+
 int32_t myss_mac_quick_access_show(
     const uint8_t *rgba,
     uint64_t len,
@@ -1484,51 +1615,9 @@ int32_t myss_mac_quick_access_show(
     uint64_t title_len
 ) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        myss_mac_quick_access_close();
-        NSScreen *screen = [NSScreen mainScreen];
-        NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-        NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(vis) - 248.0, NSMinY(vis) + 24.0, 232.0, 160.0)
-                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskNonactivatingPanel)
-                                                  backing:NSBackingStoreBuffered
-                                                    defer:NO];
-        p.title = win_copy_utf8(title_utf8, title_len);
-        p.level = NSFloatingWindowLevel;
-        p.floatingPanel = YES;
-        p.releasedWhenClosed = NO;
-
-        MyssQuickAccessController *ctrl = [[MyssQuickAccessController alloc] init];
-        ctrl.panel = p;
-        p.delegate = ctrl;
-
-        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 8, 216, 136)];
-        iv.image = win_thumbnail_from_rgba(rgba, len, w, h, 480u);
-        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
-        iv.accessibilityLabel = @"Quick access capture thumbnail";
-        [p.contentView addSubview:iv];
-
-        __weak MyssQuickAccessController *weakCtrl = ctrl;
-        ctrl.dismissTimer = [NSTimer scheduledTimerWithTimeInterval:3.5 repeats:NO block:^(__unused NSTimer *timer) {
-            @autoreleasepool {
-                MyssQuickAccessController *strongCtrl = weakCtrl;
-                if (strongCtrl == nil) return;
-                [strongCtrl cancelTimer];
-                NSPanel *panel = strongCtrl.panel;
-                if (panel != nil) {
-                    [panel orderOut:nil];
-                    [panel close];
-                } else if (g_quick_ctrl == strongCtrl) {
-                    g_quick_ctrl = nil;
-                    g_quick_panel = nil;
-                    myss_mac_reclaim_memory();
-                }
-            }
-        }];
-
-        g_quick_ctrl = ctrl;
-        g_quick_panel = p;
-        [p orderFrontRegardless];
-        return MYSS_MAC_OK;
+        NSImage *thumb = win_thumbnail_from_rgba(rgba, len, w, h, 480u);
+        NSString *title = win_copy_utf8(title_utf8, title_len);
+        return win_quick_access_show_image(thumb, title);
     }
 }
 
@@ -1564,8 +1653,14 @@ static MyssLazyPngProvider *g_lazy_provider = nil;
 @implementation MyssLazyPngProvider
 - (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
     (void)pasteboard;
-    if ([type isEqualToString:NSPasteboardTypePNG] && self.pngData != nil) {
-        [item setData:self.pngData forType:NSPasteboardTypePNG];
+    if ([type isEqualToString:NSPasteboardTypePNG]) {
+        NSData *data = self.pngData;
+        if (data == nil && self.filePath.length > 0) {
+            data = [NSData dataWithContentsOfFile:self.filePath options:NSDataReadingMappedIfSafe error:nil];
+        }
+        if (data != nil) {
+            [item setData:data forType:NSPasteboardTypePNG];
+        }
     } else if ([type isEqualToString:NSPasteboardTypeFileURL] && self.filePath.length > 0) {
         NSURL *u = [NSURL fileURLWithPath:self.filePath];
         [item setString:u.absoluteString forType:NSPasteboardTypeFileURL];
@@ -1608,8 +1703,13 @@ int32_t myss_mac_clipboard_write_smart(
         }
         if (mode == 3) {
             MyssLazyPngProvider *prov = [[MyssLazyPngProvider alloc] init];
-            prov.pngData = pngData;
-            prov.filePath = pathStr;
+            if (pathStr.length > 0 && [pngData writeToFile:pathStr atomically:YES]) {
+                prov.pngData = nil; /* Keep zero PNG bytes resident in RAM; stream on demand from disk */
+                prov.filePath = pathStr;
+            } else {
+                prov.pngData = pngData;
+                prov.filePath = pathStr;
+            }
             g_lazy_provider = prov;
             NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
             NSMutableArray<NSPasteboardType> *types = [NSMutableArray arrayWithObject:NSPasteboardTypePNG];
@@ -1773,6 +1873,10 @@ int32_t myss_mac_permission_status(int32_t kind) {
 @property (nonatomic, strong) NSButton *closeBtn;
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, assign) int32_t focusKind;
+@property (nonatomic, assign) int32_t lastScr;
+@property (nonatomic, assign) int32_t lastAx;
+@property (nonatomic, assign) int32_t lastMic;
+@property (nonatomic, assign) int32_t lastFocus;
 @property (nonatomic, copy) NSString *langTag;
 - (void)refreshStatus;
 - (void)stopPolling;
@@ -1899,6 +2003,13 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
     int32_t scr = myss_mac_permission_status(MYSS_PERM_SCREEN_RECORDING);
     int32_t ax  = myss_mac_permission_status(MYSS_PERM_ACCESSIBILITY);
     int32_t mic = myss_mac_permission_status(MYSS_PERM_MICROPHONE);
+    if (scr == self.lastScr && ax == self.lastAx && mic == self.lastMic && self.focusKind == self.lastFocus) {
+        return;
+    }
+    self.lastScr = scr;
+    self.lastAx = ax;
+    self.lastMic = mic;
+    self.lastFocus = self.focusKind;
 
     BOOL focusScr = (self.focusKind == MYSS_PERM_SCREEN_RECORDING) ||
                     (self.focusKind == MYSS_PERM_ALL && scr != MYSS_PERM_STATUS_GRANTED);
@@ -2072,6 +2183,10 @@ static MyssPermissionGuideController *win_build_permission_guide_controller(int3
 
     MyssPermissionGuideController *ctrl = [[MyssPermissionGuideController alloc] init];
     ctrl.focusKind = focusKind;
+    ctrl.lastScr = -1;
+    ctrl.lastAx = -1;
+    ctrl.lastMic = -1;
+    ctrl.lastFocus = -1;
     ctrl.langTag = langTag ?: @"zh-Hans";
 
     NSString *winTitle = isEn ? @"MySs Permission Guide" : (isHant ? @"MySs 權限引導" : @"MySs 权限引导");

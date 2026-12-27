@@ -34,6 +34,9 @@ pub const EVENT_OVERLAY_COPY: u32 = 21u32
 pub const EVENT_OVERLAY_SAVE: u32 = 22u32
 pub const EVENT_OVERLAY_PIN: u32 = 23u32
 pub const EVENT_OVERLAY_OCR: u32 = 24u32
+pub const EVENT_OVERLAY_COPIED_META: u32 = 25u32
+pub const EVENT_OVERLAY_SAVED_META: u32 = 26u32
+pub const EVENT_OVERLAY_OCR_DONE: u32 = 27u32
 pub const EVENT_PIN_COPY: u32 = 30u32
 pub const EVENT_PIN_SAVE: u32 = 31u32
 pub const EVENT_PIN_OCR: u32 = 32u32
@@ -356,6 +359,18 @@ pub extern service MacSys {
         mut out_token: u64,
         mut out_len: u64,
     ) -> i32 = "myss_mac_vision_ocr_rgba"
+    fn vision_worker_serve() -> i32 = "myss_mac_vision_worker_serve"
+    fn vision_worker_prewarm() = "myss_mac_vision_worker_prewarm"
+    fn vision_worker_shutdown() = "myss_mac_vision_worker_shutdown"
+    fn vision_ocr_persistent_rgba(
+        rgba: [u8],
+        w: u32,
+        h: u32,
+        accurate: i32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_vision_ocr_persistent_rgba"
+    fn ocr_clear_cached_image() = "myss_mac_vision_ocr_clear_cached_cgimage"
 
     fn http_post_json(
         url: [u8],
@@ -464,6 +479,7 @@ pub extern service MacSys {
 
     // Wave 3: Full UI Suite, SSE, TTS/NL, Extended AX, Smart Clipboard & Debug Audit
     fn ocr_window_show(rgba: [u8], w: u32, h: u32, boxes_f64: [f64], text_utf8: [u8]) -> i32 = "myss_mac_ocr_window_show"
+    fn ocr_window_show_cached(boxes_f64: [f64], text_utf8: [u8]) -> i32 = "myss_mac_ocr_window_show_cached"
     fn ocr_window_close() = "myss_mac_ocr_window_close"
     fn latex_window_show(latex_utf8: [u8], html_utf8: [u8]) -> i32 = "myss_mac_latex_window_show"
     fn latex_window_close() = "myss_mac_latex_window_close"
@@ -559,6 +575,11 @@ pub service MacHost {
     fn pin_close_all()
 
     fn vision_ocr(img: myss_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError }
+    fn vision_ocr_persistent(img: myss_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError }
+    fn vision_worker_serve() -> i32
+    fn vision_worker_prewarm()
+    fn vision_worker_shutdown()
+    fn ocr_clear_cached_image()
     fn http_post_json(url: str, auth_header: str, body: [u8], timeout_ms: u32) -> HttpResponse fails { MacError }
     fn http_get(url: str, auth_header: str, timeout_ms: u32) -> HttpResponse fails { MacError }
     fn sha256(data: [u8]) -> Vec<u8> fails { MacError }
@@ -594,6 +615,7 @@ pub service MacHost {
 
     // Full UI Window Suite, Streaming SSE, TTS/NL, Extended AX, Smart Clipboard & Audit
     fn ocr_window_show(img: myss_core.PixelBuffer, boxes: [myss_core.Rect], text: str) fails { MacError }
+    fn ocr_window_show_cached(boxes: [myss_core.Rect], text: str) fails { MacError }
     fn ocr_window_close()
     fn latex_window_show(latex: str, html: str) fails { MacError }
     fn latex_window_close()
@@ -1126,6 +1148,42 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         parse_vision_ocr_output(raw)
     }
 
+    fn vision_ocr_persistent(img: myss_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let acc_i32: i32 = if accurate { 1i32 } else { 0i32 }
+        let rc = MacSys.vision_ocr_persistent_rgba(img.data, img.width, img.height, acc_i32, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        if n == 0u64 {
+            return VisionOcrResult { lines: [], barcodes: [], raw: "" }
+        }
+        let bytes = copy_token_bytes(token, n)?
+        let raw = bytes_to_str(bytes)?
+        parse_vision_ocr_output(raw)
+    }
+
+    fn vision_worker_serve() -> i32 {
+        if !(std.os.target() is .MacOs) { return 0i32 }
+        MacSys.vision_worker_serve()
+    }
+
+    fn vision_worker_prewarm() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.vision_worker_prewarm()
+    }
+
+    fn vision_worker_shutdown() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.vision_worker_shutdown()
+    }
+
+    fn ocr_clear_cached_image() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.ocr_clear_cached_image()
+    }
+
     fn http_post_json(url: str, auth_header: str, body: [u8], timeout_ms: u32) -> HttpResponse fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let status: i32 = 0i32
@@ -1405,6 +1463,19 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
             flat.push(boxes[i].h)
         }
         let rc = MacSys.ocr_window_show(img.data, img.width, img.height, flat, text)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn ocr_window_show_cached(boxes: [myss_core.Rect], text: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let flat = Vec.with_capacity<f64>(boxes.len() * 4u64)
+        for i in 0..boxes.len() {
+            flat.push(boxes[i].x)
+            flat.push(boxes[i].y)
+            flat.push(boxes[i].w)
+            flat.push(boxes[i].h)
+        }
+        let rc = MacSys.ocr_window_show_cached(flat, text)
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
@@ -1741,6 +1812,13 @@ pub layer MacHost.Stub: MacHost {
     fn vision_ocr(_img: myss_core.PixelBuffer, _accurate: bool) -> VisionOcrResult fails { MacError } {
         VisionOcrResult { lines: [], barcodes: [], raw: "" }
     }
+    fn vision_ocr_persistent(_img: myss_core.PixelBuffer, _accurate: bool) -> VisionOcrResult fails { MacError } {
+        VisionOcrResult { lines: [], barcodes: [], raw: "" }
+    }
+    fn vision_worker_serve() -> i32 { 0i32 }
+    fn vision_worker_prewarm() {}
+    fn vision_worker_shutdown() {}
+    fn ocr_clear_cached_image() {}
 
     fn http_post_json(_url: str, _auth_header: str, _body: [u8], _timeout_ms: u32) -> HttpResponse fails { MacError } {
         HttpResponse { status: 200i32, body: [] }
@@ -1782,6 +1860,7 @@ pub layer MacHost.Stub: MacHost {
     fn rec_recovered_dir() -> str fails { MacError } { "/tmp/myss-recovered" }
 
     fn ocr_window_show(_img: myss_core.PixelBuffer, _boxes: [myss_core.Rect], _text: str) fails { MacError } {}
+    fn ocr_window_show_cached(_boxes: [myss_core.Rect], _text: str) fails { MacError } {}
     fn ocr_window_close() {}
     fn latex_window_show(_latex: str, _html: str) fails { MacError } {}
     fn latex_window_close() {}

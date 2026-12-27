@@ -62,6 +62,12 @@ int32_t myss_mac_ocr_window_show(
     const uint8_t *text_utf8,
     uint64_t text_len
 );
+int32_t myss_mac_ocr_window_show_cached(
+    const double *boxes_f64,
+    uint64_t boxes_f64_len,
+    const uint8_t *text_utf8,
+    uint64_t text_len
+);
 void myss_mac_ocr_window_close(void);
 
 int32_t myss_mac_latex_window_show(

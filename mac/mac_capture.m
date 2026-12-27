@@ -474,8 +474,32 @@ static bool myss_cgimage_to_straight_rgba(
 static pthread_mutex_t g_sc_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSNumber *, id> *g_sc_filter_cache = nil;
 static NSMutableDictionary<NSNumber *, NSValue *> *g_sc_size_cache = nil;
+static uint64_t g_sc_cache_evict_gen = 0u;
 static dispatch_once_t g_sc_obs_once;
 static id g_sc_screen_observer = nil;
+
+static void myss_sc_cache_schedule_idle_evict(void) {
+    pthread_mutex_lock(&g_sc_cache_mu);
+    uint64_t gen = ++g_sc_cache_evict_gen;
+    pthread_mutex_unlock(&g_sc_cache_mu);
+
+    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)30 * (int64_t)NSEC_PER_SEC);
+    dispatch_after(when, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            bool evicted = false;
+            pthread_mutex_lock(&g_sc_cache_mu);
+            if (g_sc_cache_evict_gen == gen && g_sc_filter_cache.count > 0) {
+                [g_sc_filter_cache removeAllObjects];
+                [g_sc_size_cache removeAllObjects];
+                evicted = true;
+            }
+            pthread_mutex_unlock(&g_sc_cache_mu);
+            if (evicted) {
+                myss_mac_reclaim_memory();
+            }
+        }
+    });
+}
 
 static void myss_sc_cache_ensure_observer(void) {
     dispatch_once(&g_sc_obs_once, ^{
@@ -671,6 +695,7 @@ int32_t myss_mac_capture_display_cgimage(
                     *out_cgimage = (void *)captured;
                     *out_scale = scale;
                     *out_cs = img_cs;
+                    myss_sc_cache_schedule_idle_evict();
                     return MYSS_MAC_OK;
                 }
                 if (from_cache) {
@@ -1181,39 +1206,76 @@ static void myss_apply_mosaic_roi(
     if (block_size < 2) block_size = 2;
     if (block_size > 128) block_size = 128;
 
-    size_t bpr = (size_t)w * 4u;
+    const int rw = x1 - x0;
+    const size_t bpr = (size_t)w * 4u;
+    const size_t roi_row_bytes = (size_t)rw * 4u;
+    const size_t bx_count = (size_t)((rw + block_size - 1) / block_size);
+
+    /* Row-major strip accumulation keeps L1 sequential; block_size <= 128 so 16384 * 255 fits uint32_t. */
+    uint32_t stack_sums[256u * 4u];
+    uint32_t *sums = stack_sums;
+    bool heap_sums = false;
+    if (bx_count > 256u) {
+        sums = (uint32_t *)malloc(bx_count * 4u * sizeof(uint32_t));
+        if (sums == NULL) return;
+        heap_sums = true;
+    }
+
     for (int by = y0; by < y1; by += block_size) {
         int ey = (by + block_size < y1) ? (by + block_size) : y1;
-        for (int bx = x0; bx < x1; bx += block_size) {
-            int ex = (bx + block_size < x1) ? (bx + block_size) : x1;
-            uint64_t sr = 0, sg = 0, sb = 0, sa = 0, cnt = 0;
-            for (int y = by; y < ey; y++) {
-                const uint8_t *row = buf + (size_t)y * bpr;
-                for (int x = bx; x < ex; x++) {
-                    size_t o = (size_t)x * 4u;
-                    sr += row[o];
-                    sg += row[o + 1u];
-                    sb += row[o + 2u];
-                    sa += row[o + 3u];
-                    cnt++;
+        uint32_t bh = (uint32_t)(ey - by);
+        memset(sums, 0, bx_count * 4u * sizeof(uint32_t));
+
+        for (int y = by; y < ey; y++) {
+            const uint8_t *row = buf + (size_t)y * bpr + (size_t)x0 * 4u;
+            size_t bi = 0u;
+            for (int rx = 0; rx < rw; rx += block_size, bi++) {
+                int bw = (rx + block_size < rw) ? block_size : (rw - rx);
+                const uint8_t *p = row + (size_t)rx * 4u;
+                uint32_t sr = 0u, sg = 0u, sb = 0u, sa = 0u;
+                int k = 0;
+                for (; k + 4 <= bw; k += 4, p += 16) {
+                    sr += (uint32_t)p[0] + p[4] + p[8]  + p[12];
+                    sg += (uint32_t)p[1] + p[5] + p[9]  + p[13];
+                    sb += (uint32_t)p[2] + p[6] + p[10] + p[14];
+                    sa += (uint32_t)p[3] + p[7] + p[11] + p[15];
                 }
-            }
-            if (cnt == 0u) continue;
-            uint8_t ar = (uint8_t)(sr / cnt);
-            uint8_t ag = (uint8_t)(sg / cnt);
-            uint8_t ab = (uint8_t)(sb / cnt);
-            uint8_t aa = (uint8_t)(sa / cnt);
-            for (int y = by; y < ey; y++) {
-                uint8_t *row = buf + (size_t)y * bpr;
-                for (int x = bx; x < ex; x++) {
-                    size_t o = (size_t)x * 4u;
-                    row[o] = ar;
-                    row[o + 1u] = ag;
-                    row[o + 2u] = ab;
-                    row[o + 3u] = aa;
+                for (; k < bw; k++, p += 4) {
+                    sr += p[0];
+                    sg += p[1];
+                    sb += p[2];
+                    sa += p[3];
                 }
+                uint32_t *acc = sums + bi * 4u;
+                acc[0] += sr;
+                acc[1] += sg;
+                acc[2] += sb;
+                acc[3] += sa;
             }
         }
+
+        uint8_t *first_row = buf + (size_t)by * bpr + (size_t)x0 * 4u;
+        size_t bi = 0u;
+        for (int rx = 0; rx < rw; rx += block_size, bi++) {
+            int bw = (rx + block_size < rw) ? block_size : (rw - rx);
+            uint32_t cnt = (uint32_t)bw * bh;
+            const uint32_t *acc = sums + bi * 4u;
+            uint8_t px[4] = {
+                (uint8_t)(acc[0] / cnt),
+                (uint8_t)(acc[1] / cnt),
+                (uint8_t)(acc[2] / cnt),
+                (uint8_t)(acc[3] / cnt),
+            };
+            memset_pattern4(first_row + (size_t)rx * 4u, px, (size_t)bw * 4u);
+        }
+
+        for (int y = by + 1; y < ey; y++) {
+            memcpy(buf + (size_t)y * bpr + (size_t)x0 * 4u, first_row, roi_row_bytes);
+        }
+    }
+
+    if (heap_sums) {
+        free(sums);
     }
 }
 
@@ -1244,13 +1306,15 @@ static void myss_apply_vimage_blur_roi(
     size_t rbytes = rbpr * rh;
     size_t bpr = (size_t)w * 4u;
 
-    uint8_t *tmp_a = (uint8_t *)malloc(rbytes);
-    uint8_t *tmp_b = (uint8_t *)malloc(rbytes);
-    if (tmp_a == NULL || tmp_b == NULL) {
-        free(tmp_a);
-        free(tmp_b);
+    myss_cap_buf_t buf_a = myss_cap_buf_alloc(rbytes, false);
+    myss_cap_buf_t buf_b = myss_cap_buf_alloc(rbytes, false);
+    if (buf_a.ptr == NULL || buf_b.ptr == NULL) {
+        myss_cap_buf_free(&buf_a);
+        myss_cap_buf_free(&buf_b);
         return;
     }
+    uint8_t *tmp_a = buf_a.ptr;
+    uint8_t *tmp_b = buf_b.ptr;
 
     for (size_t row = 0; row < rh; row++) {
         memcpy(tmp_a + row * rbpr, buf + ((size_t)y0 + row) * bpr + (size_t)x0 * 4u, rbpr);
@@ -1269,8 +1333,8 @@ static void myss_apply_vimage_blur_roi(
         }
     }
 
-    free(tmp_a);
-    free(tmp_b);
+    myss_cap_buf_free(&buf_a);
+    myss_cap_buf_free(&buf_b);
 }
 
 static void myss_draw_ct_text(
@@ -1344,7 +1408,12 @@ int32_t myss_mac_render_annotations_rgba(
         if (work == NULL) {
             return MYSS_MAC_ERR_FAILED;
         }
-        myss_premultiply_rgba_into(base_rgba, work, (size_t)w * (size_t)h);
+        size_t pixel_count = (size_t)w * (size_t)h;
+        if (myss_rgba_has_non_opaque_alpha(base_rgba, pixel_count)) {
+            myss_premultiply_rgba_into(base_rgba, work, pixel_count);
+        } else {
+            memcpy(work, base_rgba, total);
+        }
 
         CGColorSpaceRef cs = myss_create_colorspace(MYSS_CS_SRGB);
         if (cs == NULL) {

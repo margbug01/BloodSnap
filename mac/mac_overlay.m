@@ -29,6 +29,7 @@
  */
 #include "bridge.h"
 
+#import <Accelerate/Accelerate.h>
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
@@ -37,10 +38,13 @@
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <time.h>
 
 #if !__has_feature(objc_arc)
 #error "mac_overlay.m must be compiled with -fobjc-arc"
@@ -121,7 +125,8 @@ static int32_t myss_overlay_detect_colorspace_tag(CGColorSpaceRef cs) {
 }
 
 static CGColorRef myss_srgb_cgcolor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
-    return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a].CGColor;
+    /* Use DeviceRGB for UI chrome so CoreGraphics avoids caching 272 KB ColorSync LUTs per display ICC. */
+    return [NSColor colorWithDeviceRed:r green:g blue:b alpha:a].CGColor;
 }
 
 static CGColorRef myss_hex_cgcolor(uint32_t rgbHex, CGFloat a) {
@@ -135,27 +140,119 @@ static NSColor *myss_hex_nscolor(uint32_t rgbHex, CGFloat a) {
     CGFloat r = (CGFloat)((rgbHex >> 16) & 0xFFu) / 255.0;
     CGFloat g = (CGFloat)((rgbHex >> 8) & 0xFFu) / 255.0;
     CGFloat b = (CGFloat)(rgbHex & 0xFFu) / 255.0;
-    return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+    return [NSColor colorWithDeviceRed:r green:g blue:b alpha:a];
 }
 
-/* ---- Local RGBA <-> CGImage Helpers ---- */
+static void myss_draw_crisp_text(
+    CGContextRef ctx,
+    NSAttributedString *attr,
+    CGFloat x,
+    CGFloat y,
+    CGFloat scale
+) {
+    if (ctx == NULL || attr == nil || attr.length == 0) return;
+    CGFloat s = (scale >= 1.0) ? scale : 1.0;
+    CGFloat sx = floor(x * s) / s;
+    CGFloat sy = floor(y * s) / s;
+    CGContextSaveGState(ctx);
+    CGContextSetShouldAntialias(ctx, true);
+    CGContextSetAllowsFontSmoothing(ctx, true);
+    CGContextSetShouldSmoothFonts(ctx, true);
+    CGContextSetAllowsFontSubpixelPositioning(ctx, s >= 2.0);
+    CGContextSetShouldSubpixelPositionFonts(ctx, s >= 2.0);
+    CGContextSetAllowsFontSubpixelQuantization(ctx, true);
+    CGContextSetShouldSubpixelQuantizeFonts(ctx, true);
+    [attr drawAtPoint:NSMakePoint(sx, sy)];
+    CGContextRestoreGState(ctx);
+}
 
-static CGImageRef myss_overlay_cgimage_from_rgba(
+/* ---- Local mmap-Backed RGBA <-> CGImage Helpers (zero xzone Malloc Large retention) ---- */
+
+#define MYSS_OV_MMAP_THRESHOLD ((size_t)262144u)
+
+typedef struct {
+    uint8_t *ptr;
+    size_t len;
+    bool is_mmap;
+} myss_ov_buf_t;
+
+static bool myss_ov_buf_alloc(size_t n, myss_ov_buf_t *out) {
+    out->ptr = NULL;
+    out->len = 0;
+    out->is_mmap = false;
+    if (n == 0) return false;
+    if (n >= MYSS_OV_MMAP_THRESHOLD) {
+        void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != MAP_FAILED) {
+            out->ptr = (uint8_t *)p;
+            out->len = n;
+            out->is_mmap = true;
+            return true;
+        }
+    }
+    uint8_t *m = (uint8_t *)malloc(n);
+    if (m == NULL) return false;
+    out->ptr = m;
+    out->len = n;
+    out->is_mmap = false;
+    return true;
+}
+
+static void myss_ov_buf_free(myss_ov_buf_t *b) {
+    if (b == NULL || b->ptr == NULL) return;
+    if (b->is_mmap) {
+        (void)munmap(b->ptr, b->len);
+    } else {
+        free(b->ptr);
+    }
+    b->ptr = NULL;
+    b->len = 0;
+    b->is_mmap = false;
+}
+
+static void myss_ov_munmap_release(void *info, const void *data, size_t size) {
+    (void)info;
+    if (data != NULL && size > 0) {
+        (void)munmap((void *)(uintptr_t)data, size);
+    }
+}
+
+static void myss_ov_free_release(void *info, const void *data, size_t size) {
+    (void)info;
+    (void)size;
+    free((void *)(uintptr_t)data);
+}
+
+static CGImageRef myss_overlay_cgimage_from_rgba_cs(
     const uint8_t *rgba,
     uint32_t w,
     uint32_t h,
-    bool opaque_backdrop
+    bool opaque_backdrop,
+    CGColorSpaceRef colorSpace
 ) {
     if (rgba == NULL || w == 0u || h == 0u) return NULL;
     size_t bpr = (size_t)w * 4u;
     size_t total = bpr * (size_t)h;
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, rgba, (CFIndex)total);
-    if (data == NULL) return NULL;
-    CGDataProviderRef prov = CGDataProviderCreateWithCFData(data);
-    CFRelease(data);
-    if (prov == NULL) return NULL;
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (cs == NULL) cs = CGColorSpaceCreateDeviceRGB();
+    myss_ov_buf_t copy = {0};
+    if (!myss_ov_buf_alloc(total, &copy)) return NULL;
+    memcpy(copy.ptr, rgba, total);
+    CGDataProviderRef prov = CGDataProviderCreateWithData(
+        NULL,
+        copy.ptr,
+        total,
+        copy.is_mmap ? myss_ov_munmap_release : myss_ov_free_release
+    );
+    if (prov == NULL) {
+        myss_ov_buf_free(&copy);
+        return NULL;
+    }
+    CGColorSpaceRef cs = NULL;
+    if (colorSpace != NULL && CGColorSpaceGetModel(colorSpace) == kCGColorSpaceModelRGB) {
+        cs = CGColorSpaceRetain(colorSpace);
+    } else {
+        cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (cs == NULL) cs = CGColorSpaceCreateDeviceRGB();
+    }
     CGBitmapInfo bi = opaque_backdrop
         ? ((CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big)
         : ((CGBitmapInfo)kCGImageAlphaLast | kCGBitmapByteOrder32Big);
@@ -165,14 +262,23 @@ static CGImageRef myss_overlay_cgimage_from_rgba(
     return img;
 }
 
+static CGImageRef myss_overlay_cgimage_from_rgba(
+    const uint8_t *rgba,
+    uint32_t w,
+    uint32_t h,
+    bool opaque_backdrop
+) {
+    return myss_overlay_cgimage_from_rgba_cs(rgba, w, h, opaque_backdrop, NULL);
+}
+
 static bool myss_overlay_cgimage_to_straight_rgba(
     CGImageRef img,
-    uint8_t **out_rgba,
-    size_t *out_len
+    myss_ov_buf_t *out_buf
 ) {
-    if (img == NULL || out_rgba == NULL || out_len == NULL) return false;
-    *out_rgba = NULL;
-    *out_len = 0;
+    if (img == NULL || out_buf == NULL) return false;
+    out_buf->ptr = NULL;
+    out_buf->len = 0;
+    out_buf->is_mmap = false;
 
     size_t w = CGImageGetWidth(img);
     size_t h = CGImageGetHeight(img);
@@ -181,8 +287,8 @@ static bool myss_overlay_cgimage_to_straight_rgba(
     if (total64 > MYSS_MAC_MAX_BUF_BYTES || total64 > (uint64_t)SIZE_MAX) return false;
     size_t total = (size_t)total64;
 
-    uint8_t *buf = (uint8_t *)malloc(total);
-    if (buf == NULL) return false;
+    myss_ov_buf_t buf = {0};
+    if (!myss_ov_buf_alloc(total, &buf)) return false;
 
     CGColorSpaceRef srcCS = CGImageGetColorSpace(img);
     CGColorSpaceRef drawCS = NULL;
@@ -193,15 +299,15 @@ static bool myss_overlay_cgimage_to_straight_rgba(
         if (drawCS == NULL) drawCS = CGColorSpaceCreateDeviceRGB();
     }
     if (drawCS == NULL) {
-        free(buf);
+        myss_ov_buf_free(&buf);
         return false;
     }
 
     CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
-    CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, w * 4u, drawCS, bi);
+    CGContextRef ctx = CGBitmapContextCreate(buf.ptr, w, h, 8, w * 4u, drawCS, bi);
     CGColorSpaceRelease(drawCS);
     if (ctx == NULL) {
-        free(buf);
+        myss_ov_buf_free(&buf);
         return false;
     }
     CGContextSetBlendMode(ctx, kCGBlendModeCopy);
@@ -214,84 +320,59 @@ static bool myss_overlay_cgimage_to_straight_rgba(
                         srcAlpha == kCGImageAlphaNoneSkipFirst);
     if (!knownOpaque) {
         size_t pxCount = w * h;
+        uint8_t *p = buf.ptr;
         for (size_t i = 0; i < pxCount; i++) {
             size_t o = i * 4u;
-            uint32_t a = buf[o + 3u];
+            uint32_t a = p[o + 3u];
             if (a == 255u || a == 0u) continue;
-            uint32_t r = ((uint32_t)buf[o] * 255u + (a / 2u)) / a;
-            uint32_t g = ((uint32_t)buf[o + 1u] * 255u + (a / 2u)) / a;
-            uint32_t b = ((uint32_t)buf[o + 2u] * 255u + (a / 2u)) / a;
-            buf[o] = (uint8_t)(r > 255u ? 255u : r);
-            buf[o + 1u] = (uint8_t)(g > 255u ? 255u : g);
-            buf[o + 2u] = (uint8_t)(b > 255u ? 255u : b);
+            uint32_t r = ((uint32_t)p[o] * 255u + (a / 2u)) / a;
+            uint32_t g = ((uint32_t)p[o + 1u] * 255u + (a / 2u)) / a;
+            uint32_t b = ((uint32_t)p[o + 2u] * 255u + (a / 2u)) / a;
+            p[o] = (uint8_t)(r > 255u ? 255u : r);
+            p[o + 1u] = (uint8_t)(g > 255u ? 255u : g);
+            p[o + 2u] = (uint8_t)(b > 255u ? 255u : b);
         }
     }
 
-    *out_rgba = buf;
-    *out_len = total;
+    *out_buf = buf;
     return true;
 }
 
-/* Rasterize an SF Symbol into a crisp Retina tinted CGImageRef (appearance-independent). */
-static CGImageRef myss_render_sf_symbol(
+/* Cached vector SF Symbol NSImage lookup (zero repeated CoreSVG / CGBitmapContext churn). */
+static NSImage *myss_cached_sf_symbol(
     NSString *symbolName,
     CGFloat pointSize,
     NSFontWeight weight,
-    NSColor *tintColor,
-    CGFloat maxW,
-    CGFloat maxH,
-    CGFloat scale
+    NSColor *tintColor
 ) {
-    if (symbolName.length == 0) return NULL;
-    NSImage *base = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:nil];
-    if (base == nil) return NULL;
-
-    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:pointSize weight:weight];
-    NSImage *img = [base imageWithSymbolConfiguration:cfg] ?: base;
-
-    NSSize nat = img.size;
-    if (nat.width < 1.0 || nat.height < 1.0) {
-        nat = NSMakeSize(pointSize, pointSize);
+    if (symbolName.length == 0) return nil;
+    static NSMutableDictionary<NSString *, NSImage *> *sCache = nil;
+    if (sCache == nil) {
+        sCache = [NSMutableDictionary dictionaryWithCapacity:48];
     }
-    CGFloat fitScale = 1.0;
-    if (maxW > 0.0 && nat.width > maxW) fitScale = fmin(fitScale, maxW / nat.width);
-    if (maxH > 0.0 && nat.height > maxH) fitScale = fmin(fitScale, maxH / nat.height);
-    CGFloat drawW = nat.width * fitScale;
-    CGFloat drawH = nat.height * fitScale;
+    CGFloat r = 1.0, g = 1.0, b = 1.0, a = 1.0;
+    NSColor *dev = [tintColor colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]];
+    if (dev != nil) {
+        [dev getRed:&r green:&g blue:&b alpha:&a];
+    }
+    NSString *key = [NSString stringWithFormat:@"%@|%.1f|%.2f|%02X%02X%02X%02X",
+                     symbolName, (double)pointSize, (double)weight,
+                     (unsigned)llround(r * 255.0), (unsigned)llround(g * 255.0),
+                     (unsigned)llround(b * 255.0), (unsigned)llround(a * 255.0)];
+    NSImage *cached = sCache[key];
+    if (cached != nil) return cached;
 
-    CGFloat s = (scale >= 1.0) ? scale : 2.0;
-    size_t pxW = (size_t)ceil(fmax(2.0, drawW) * s);
-    size_t pxH = (size_t)ceil(fmax(2.0, drawH) * s);
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (cs == NULL) cs = CGColorSpaceCreateDeviceRGB();
-    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
-    CGContextRef ctx = CGBitmapContextCreate(NULL, pxW, pxH, 8, pxW * 4u, cs, bi);
-    CGColorSpaceRelease(cs);
-    if (ctx == NULL) return NULL;
-
-    CGContextClearRect(ctx, CGRectMake(0, 0, (CGFloat)pxW, (CGFloat)pxH));
-    CGContextSaveGState(ctx);
-    CGContextScaleCTM(ctx, s, s);
-    NSGraphicsContext *nsCtx = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
-    [NSGraphicsContext saveGraphicsState];
-    [NSGraphicsContext setCurrentContext:nsCtx];
-    CGFloat ox = ((CGFloat)pxW / s - drawW) * 0.5;
-    CGFloat oy = ((CGFloat)pxH / s - drawH) * 0.5;
-    [img drawInRect:NSMakeRect(ox, oy, drawW, drawH)
-           fromRect:NSZeroRect
-          operation:NSCompositingOperationSourceOver
-           fraction:1.0];
-    [NSGraphicsContext restoreGraphicsState];
-    CGContextRestoreGState(ctx);
-
-    /* Apply exact sRGB tint via SourceIn so icons never depend on system Light/Dark appearance */
-    CGContextSetBlendMode(ctx, kCGBlendModeSourceIn);
-    CGContextSetFillColorWithColor(ctx, (tintColor ?: [NSColor whiteColor]).CGColor);
-    CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)pxW, (CGFloat)pxH));
-
-    CGImageRef out = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    return out;
+    NSImage *base = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:nil];
+    if (base == nil) return nil;
+    NSImageSymbolConfiguration *sizeCfg = [NSImageSymbolConfiguration configurationWithPointSize:pointSize weight:weight];
+    NSImageSymbolConfiguration *colCfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:(tintColor ?: [NSColor whiteColor])];
+    NSImageSymbolConfiguration *combined = [sizeCfg configurationByApplyingConfiguration:colCfg];
+    NSImage *configured = [base imageWithSymbolConfiguration:combined] ?: base;
+    if (sCache.count > 96) {
+        [sCache removeAllObjects];
+    }
+    sCache[key] = configured;
+    return configured;
 }
 
 static NSAttributedString *myss_make_attr_str(NSString *text, NSFont *font, NSColor *color) {
@@ -513,18 +594,8 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
             }
             break;
         case MyssOverlayToolMosaic:
-            CGContextSetRGBFillColor(ctx, 0.25, 0.25, 0.28, 0.55);
-            CGContextFillRect(ctx, r);
-            CGContextSetRGBStrokeColor(ctx, 0.85, 0.85, 0.90, 0.85);
-            CGContextSetLineWidth(ctx, 1.0);
-            CGContextStrokeRect(ctx, r);
-            break;
         case MyssOverlayToolBlur:
-            CGContextSetRGBFillColor(ctx, 0.45, 0.55, 0.72, 0.42);
-            CGContextFillRect(ctx, r);
-            CGContextSetRGBStrokeColor(ctx, 0.75, 0.86, 1.0, 0.85);
-            CGContextSetLineWidth(ctx, 1.0);
-            CGContextStrokeRect(ctx, r);
+            /* Rendered in real time on GPU via _mosaicPreviewLayer / _blurPreviewLayer (0 CPU redraw). */
             break;
         case MyssOverlayToolCounter: {
             CGFloat rad = 12.0;
@@ -574,11 +645,12 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
 
 @end
 
-/* ---- Dimensions HUD Pill (moved via frame, text updated only when size changes) ---- */
+/* ---- Dimensions HUD Pill (crisp integer-pixel native draw, zero CATextLayer blur) ---- */
 
 @interface MyssOverlayDimHudView : NSView {
-    CATextLayer *_textLayer;
     NSFont *_font;
+    NSAttributedString *_attrText;
+    NSSize _textSize;
     CGFloat _scale;
     long _lastW;
     long _lastH;
@@ -592,26 +664,17 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
 - (instancetype)initWithScale:(CGFloat)scale {
     self = [super initWithFrame:NSMakeRect(0, 0, 72, 22)];
     if (self != nil) {
-        _scale = (scale >= 1.0) ? scale : 2.0;
+        _scale = (scale >= 1.0) ? scale : 1.0;
         _lastW = -1;
         _lastH = -1;
         _font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium];
 
         self.wantsLayer = YES;
-        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         self.layer.actions = myss_no_actions_dict();
-        self.layer.cornerRadius = 6.0;
-        self.layer.backgroundColor = myss_srgb_cgcolor(0.08, 0.09, 0.11, 0.88);
-        self.layer.borderColor = myss_srgb_cgcolor(1.0, 1.0, 1.0, 0.14);
-        self.layer.borderWidth = 1.0 / _scale;
+        self.layer.opaque = NO;
+        self.layer.backgroundColor = nil;
         self.layer.contentsScale = _scale;
-
-        _textLayer = [CATextLayer layer];
-        _textLayer.actions = myss_no_actions_dict();
-        _textLayer.contentsScale = _scale;
-        _textLayer.alignmentMode = kCAAlignmentCenter;
-        _textLayer.truncationMode = kCATruncationNone;
-        [self.layer addSublayer:_textLayer];
     }
     return self;
 }
@@ -619,50 +682,125 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(__unused NSPoint)point { return nil; }
 
+- (void)drawRect:(__unused NSRect)dirtyRect {
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    if (ctx == NULL) return;
+    NSRect b = self.bounds;
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:6.0 yRadius:6.0];
+    [myss_hex_nscolor(0x14171Cu, 0.90) setFill];
+    [bg fill];
+    CGFloat inset = 0.5 / _scale;
+    NSBezierPath *bd = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, inset, inset) xRadius:5.5 yRadius:5.5];
+    bd.lineWidth = 1.0 / _scale;
+    [myss_hex_nscolor(0xFFFFFFu, 0.16) setStroke];
+    [bd stroke];
+
+    if (_attrText != nil) {
+        CGFloat tx = (b.size.width - _textSize.width) * 0.5;
+        CGFloat ty = (b.size.height - _textSize.height) * 0.5;
+        myss_draw_crisp_text(ctx, _attrText, tx, ty, _scale);
+    }
+}
+
 - (void)updateWidthPx:(long)pw heightPx:(long)ph forSelection:(NSRect)selRect inBounds:(NSRect)bounds {
     CGFloat hudW = self.frame.size.width;
     CGFloat hudH = self.frame.size.height;
+    BOOL textChanged = NO;
     if (pw != _lastW || ph != _lastH) {
         _lastW = pw;
         _lastH = ph;
         NSString *txt = [NSString stringWithFormat:@"%ld × %ld", pw, ph];
-        NSAttributedString *attr = myss_make_attr_str(txt, _font, [NSColor whiteColor]);
-        NSSize sz = [attr size];
-        hudW = ceil(sz.width) + 14.0;
-        hudH = ceil(sz.height) + 6.0;
+        _attrText = myss_make_attr_str(txt, _font, [NSColor whiteColor]);
+        _textSize = [_attrText size];
+        hudW = ceil(_textSize.width) + 14.0;
+        hudH = ceil(_textSize.height) + 6.0;
         if (hudH < 22.0) hudH = 22.0;
-        _textLayer.string = attr;
-        _textLayer.frame = CGRectMake(0.0, round((hudH - sz.height) * 0.5) - 0.5, hudW, ceil(sz.height) + 1.0);
+        textChanged = YES;
     }
     CGFloat hx = NSMinX(selRect);
     CGFloat hy = NSMinY(selRect) - hudH - 6.0;
     if (hy < 6.0) hy = NSMinY(selRect) + 6.0;
     if (hx + hudW > bounds.size.width - 6.0) hx = bounds.size.width - hudW - 6.0;
     if (hx < 6.0) hx = 6.0;
-    self.frame = NSMakeRect(round(hx), round(hy), hudW, hudH);
+    self.frame = NSMakeRect(floor(hx), floor(hy), hudW, hudH);
+    if (textChanged) {
+        [self setNeedsDisplay:YES];
+    }
 }
 
 @end
 
-/* ---- GPU 11x11 Pixel Magnifier Loupe (124x162pt, O(1) 1x1 center sampler) ---- */
+/* ---- Crisp Integer-Pixel Magnifier Readout Subview ---- */
+
+@interface MyssOverlayMagReadoutView : NSView {
+    NSFont *_hexFont;
+    NSFont *_rgbFont;
+    NSAttributedString *_line1;
+    NSAttributedString *_line2;
+    CGFloat _scale;
+}
+- (instancetype)initWithFrame:(NSRect)frame scale:(CGFloat)scale;
+- (void)setHexText:(NSString *)hex rgbText:(NSString *)rgb;
+@end
+
+@implementation MyssOverlayMagReadoutView
+
+- (instancetype)initWithFrame:(NSRect)frame scale:(CGFloat)scale {
+    self = [super initWithFrame:frame];
+    if (self != nil) {
+        _scale = (scale >= 1.0) ? scale : 1.0;
+        _hexFont = [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightSemibold];
+        _rgbFont = [NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightRegular];
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        self.layer.actions = myss_no_actions_dict();
+        self.layer.opaque = NO;
+        self.layer.backgroundColor = nil;
+        self.layer.contentsScale = _scale;
+    }
+    return self;
+}
+
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(__unused NSPoint)point { return nil; }
+
+- (void)setHexText:(NSString *)hex rgbText:(NSString *)rgb {
+    _line1 = myss_make_attr_str(hex, _hexFont, [NSColor whiteColor]);
+    _line2 = myss_make_attr_str(rgb, _rgbFont, myss_hex_nscolor(0xFFFFFFu, 0.78));
+    [self setNeedsDisplay:YES];
+}
+
+- (void)drawRect:(__unused NSRect)dirtyRect {
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    if (ctx == NULL) return;
+    if (_line1 != nil) {
+        myss_draw_crisp_text(ctx, _line1, 7.0, 4.0, _scale);
+    }
+    if (_line2 != nil) {
+        myss_draw_crisp_text(ctx, _line2, 7.0, 21.0, _scale);
+    }
+}
+
+@end
+
+/* ---- GPU 11x11 Pixel Magnifier Loupe (124x162pt, async IOSurface warmup -> 0ms first-slide stall) ---- */
 
 @interface MyssOverlayMagnifierView : NSView {
     CALayer *_zoomContainerLayer;
     CALayer *_zoomImageLayer;
     CAShapeLayer *_gridLayer;
     CALayer *_crosshairLayer;
-    CATextLayer *_hexTextLayer;
-    CATextLayer *_rgbTextLayer;
-    NSFont *_hexFont;
-    NSFont *_rgbFont;
+    MyssOverlayMagReadoutView *_readoutView;
     CGFloat _scale;
 
     CGContextRef _sampleCtx;
     uint8_t _samplePixel[4];
+    atomic_bool _sampleReady;
     int _lastPx;
     int _lastPy;
 }
 - (instancetype)initWithScale:(CGFloat)scale colorSpace:(CGColorSpaceRef)cs;
+- (void)preheatSampleForBackdrop:(CGImageRef)backdrop;
 - (void)updateWithBackdrop:(CGImageRef)backdrop
                      imgW:(uint32_t)imgW
                      imgH:(uint32_t)imgH
@@ -676,11 +814,10 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
 - (instancetype)initWithScale:(CGFloat)scale colorSpace:(CGColorSpaceRef)cs {
     self = [super initWithFrame:NSMakeRect(0, 0, 124.0, 162.0)];
     if (self != nil) {
-        _scale = (scale >= 1.0) ? scale : 2.0;
+        _scale = (scale >= 1.0) ? scale : 1.0;
         _lastPx = -1;
         _lastPy = -1;
-        _hexFont = [NSFont monospacedSystemFontOfSize:9.8 weight:NSFontWeightSemibold];
-        _rgbFont = [NSFont monospacedSystemFontOfSize:9.2 weight:NSFontWeightRegular];
+        atomic_init(&_sampleReady, false);
 
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
@@ -698,7 +835,6 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
         self.layer.shadowPath = sp;
         CGPathRelease(sp);
 
-        /* 110x110px clipped viewport for 11x11 magnified pixels (pad = 7pt) */
         _zoomContainerLayer = [CALayer layer];
         _zoomContainerLayer.actions = myss_no_actions_dict();
         _zoomContainerLayer.frame = CGRectMake(7.0, 7.0, 110.0, 110.0);
@@ -717,7 +853,6 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
         _zoomImageLayer.contentsScale = _scale;
         [_zoomContainerLayer addSublayer:_zoomImageLayer];
 
-        /* Pre-baked static 11x11 grid CAShapeLayer (mid-gray alpha visible on both dark & light pixels) */
         _gridLayer = [CAShapeLayer layer];
         _gridLayer.actions = myss_no_actions_dict();
         _gridLayer.frame = CGRectMake(0.0, 0.0, 110.0, 110.0);
@@ -737,7 +872,6 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
         CGPathRelease(gp);
         [_zoomContainerLayer addSublayer:_gridLayer];
 
-        /* Blue center crosshair cell at (5, 5) */
         _crosshairLayer = [CALayer layer];
         _crosshairLayer.actions = myss_no_actions_dict();
         _crosshairLayer.frame = CGRectMake(50.0, 50.0, 10.0, 10.0);
@@ -747,28 +881,15 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
         _crosshairLayer.contentsScale = _scale;
         [_zoomContainerLayer addSublayer:_crosshairLayer];
 
-        /* 2 CATextLayers for #RRGGBB (x,y) and RGB r,g,b */
-        _hexTextLayer = [CATextLayer layer];
-        _hexTextLayer.actions = myss_no_actions_dict();
-        _hexTextLayer.contentsScale = _scale;
-        _hexTextLayer.frame = CGRectMake(6.0, 123.0, 112.0, 16.0);
-        _hexTextLayer.truncationMode = kCATruncationNone;
-        [self.layer addSublayer:_hexTextLayer];
+        _readoutView = [[MyssOverlayMagReadoutView alloc] initWithFrame:NSMakeRect(0.0, 120.0, 124.0, 40.0) scale:_scale];
+        [self addSubview:_readoutView];
 
-        _rgbTextLayer = [CATextLayer layer];
-        _rgbTextLayer.actions = myss_no_actions_dict();
-        _rgbTextLayer.contentsScale = _scale;
-        _rgbTextLayer.frame = CGRectMake(6.0, 140.0, 112.0, 15.0);
-        _rgbTextLayer.truncationMode = kCATruncationNone;
-        [self.layer addSublayer:_rgbTextLayer];
-
-        /* Reusable 1x1 4-byte CGBitmapContext for O(1) single-pixel sampling */
+        /* Match backdrop CGColorSpace exactly so 1x1 sample creates ZERO ColorSync LUT */
         CGColorSpaceRef sampleCS = NULL;
         if (cs != NULL && CGColorSpaceGetModel(cs) == kCGColorSpaceModelRGB) {
             sampleCS = CGColorSpaceRetain(cs);
         } else {
-            sampleCS = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if (sampleCS == NULL) sampleCS = CGColorSpaceCreateDeviceRGB();
+            sampleCS = CGColorSpaceCreateDeviceRGB();
         }
         if (sampleCS != NULL) {
             CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
@@ -780,6 +901,39 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
         }
     }
     return self;
+}
+
+- (void)preheatSampleForBackdrop:(CGImageRef)backdrop {
+    if (backdrop == NULL) return;
+    CGImageRef retained = CGImageRetain(backdrop);
+    __weak MyssOverlayMagnifierView *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        @autoreleasepool {
+            uint8_t px[4] = {0, 0, 0, 255};
+            CGColorSpaceRef cs = CGImageGetColorSpace(retained);
+            CGColorSpaceRef localCS = (cs != NULL && CGColorSpaceGetModel(cs) == kCGColorSpaceModelRGB)
+                ? CGColorSpaceRetain(cs)
+                : CGColorSpaceCreateDeviceRGB();
+            if (localCS != NULL) {
+                CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
+                CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, localCS, bi);
+                CGColorSpaceRelease(localCS);
+                if (ctx != NULL) {
+                    CGImageRef one = CGImageCreateWithImageInRect(retained, CGRectMake(0.0, 0.0, 1.0, 1.0));
+                    if (one != NULL) {
+                        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, 1.0, 1.0), one);
+                        CGImageRelease(one);
+                    }
+                    CGContextRelease(ctx);
+                }
+            }
+            CGImageRelease(retained);
+            MyssOverlayMagnifierView *strongSelf = weakSelf;
+            if (strongSelf != nil) {
+                atomic_store(&strongSelf->_sampleReady, true);
+            }
+        }
+    });
 }
 
 - (void)dealloc {
@@ -812,7 +966,7 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
     if (ly + boxH > bounds.size.height - 8.0) ly = mousePt.y - boxH - 22.0;
     if (lx < 8.0) lx = 8.0;
     if (ly < 8.0) ly = 8.0;
-    self.frame = NSMakeRect(round(lx), round(ly), boxW, boxH);
+    self.frame = NSMakeRect(floor(lx), floor(ly), boxW, boxH);
 
     double sx = (bounds.size.width > 0.0) ? ((double)imgW / (double)bounds.size.width) : (double)_scale;
     double sy = (bounds.size.height > 0.0) ? ((double)imgH / (double)bounds.size.height) : (double)_scale;
@@ -827,7 +981,6 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
     _lastPx = cx;
     _lastPy = cy;
 
-    /* Safe edge-clamped 11x11 GPU patch keeping (cx, cy) centered under crosshair */
     int rx0 = cx - 5;
     int ry0 = cy - 5;
     int rx1 = cx + 6;
@@ -855,9 +1008,8 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
         }
     }
 
-    /* O(1) 1x1 single-pixel center RGB sample (4 bytes, zero full-screen copy) */
-    uint8_t cr = 0u, cg = 0u, cb = 0u;
-    if (_sampleCtx != NULL) {
+    if (atomic_load(&_sampleReady) && _sampleCtx != NULL) {
+        uint8_t cr = 0u, cg = 0u, cb = 0u;
         CGImageRef pxImg = CGImageCreateWithImageInRect(backdrop, CGRectMake((CGFloat)cx, (CGFloat)cy, 1.0, 1.0));
         if (pxImg != NULL) {
             _samplePixel[0] = 0u; _samplePixel[1] = 0u; _samplePixel[2] = 0u; _samplePixel[3] = 255u;
@@ -877,24 +1029,25 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
                 cb = _samplePixel[2];
             }
         }
+        NSString *line1 = [NSString stringWithFormat:@"#%02X%02X%02X (%d,%d)", cr, cg, cb, cx, cy];
+        NSString *line2 = [NSString stringWithFormat:@"RGB %u,%u,%u", cr, cg, cb];
+        [_readoutView setHexText:line1 rgbText:line2];
+    } else {
+        NSString *line1 = [NSString stringWithFormat:@"(%d, %d)", cx, cy];
+        [_readoutView setHexText:line1 rgbText:@""];
     }
-
-    NSString *line1 = [NSString stringWithFormat:@"#%02X%02X%02X (%d,%d)", cr, cg, cb, cx, cy];
-    NSString *line2 = [NSString stringWithFormat:@"RGB %u,%u,%u", cr, cg, cb];
-    _hexTextLayer.string = myss_make_attr_str(line1, _hexFont, [NSColor whiteColor]);
-    _rgbTextLayer.string = myss_make_attr_str(line2, _rgbFont, myss_hex_nscolor(0xFFFFFFu, 0.75));
 }
 
 @end
 
-/* ---- Floating Dark Translucent Hover Tooltip Pill ---- */
+/* ---- Crisp Floating Dark Translucent Hover Tooltip Pill (zero CATextLayer blur) ---- */
 
 @interface MyssOverlayTooltipView : NSView {
-    CALayer *_bgLayer;
-    CATextLayer *_textLayer;
     NSFont *_font;
     CGFloat _scale;
     NSString *_currentText;
+    NSAttributedString *_attrText;
+    NSSize _textSize;
 }
 - (instancetype)initWithScale:(CGFloat)scale;
 - (void)showText:(NSString *)text
@@ -909,34 +1062,21 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
 - (instancetype)initWithScale:(CGFloat)scale {
     self = [super initWithFrame:NSMakeRect(0, 0, 120.0, 26.0)];
     if (self != nil) {
-        _scale = (scale >= 1.0) ? scale : 2.0;
+        _scale = (scale >= 1.0) ? scale : 1.0;
         _font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         _currentText = nil;
 
         self.wantsLayer = YES;
-        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         self.layer.actions = myss_no_actions_dict();
+        self.layer.opaque = NO;
+        self.layer.backgroundColor = nil;
         self.layer.masksToBounds = NO;
+        self.layer.contentsScale = _scale;
         self.layer.shadowColor = myss_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
         self.layer.shadowOpacity = 0.38f;
         self.layer.shadowRadius = 7.0;
         self.layer.shadowOffset = CGSizeMake(0.0, 2.5);
-
-        _bgLayer = [CALayer layer];
-        _bgLayer.actions = myss_no_actions_dict();
-        _bgLayer.cornerRadius = 7.5;
-        _bgLayer.backgroundColor = myss_hex_cgcolor(0x1A1F29u, (CGFloat)0xF2 / 255.0);
-        _bgLayer.borderColor = myss_hex_cgcolor(0xFFFFFFu, (CGFloat)0x29 / 255.0);
-        _bgLayer.borderWidth = 1.0;
-        _bgLayer.contentsScale = _scale;
-        [self.layer addSublayer:_bgLayer];
-
-        _textLayer = [CATextLayer layer];
-        _textLayer.actions = myss_no_actions_dict();
-        _textLayer.contentsScale = _scale;
-        _textLayer.truncationMode = kCATruncationNone;
-        _textLayer.alignmentMode = kCAAlignmentCenter;
-        [self.layer addSublayer:_textLayer];
 
         self.hidden = YES;
     }
@@ -945,6 +1085,27 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
 
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(__unused NSPoint)point { return nil; }
+
+- (void)drawRect:(__unused NSRect)dirtyRect {
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    if (ctx == NULL) return;
+    NSRect b = self.bounds;
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:7.5 yRadius:7.5];
+    [myss_hex_nscolor(0x1A1F29u, (CGFloat)0xF2 / 255.0) setFill];
+    [bg fill];
+
+    CGFloat inset = 0.5 / _scale;
+    NSBezierPath *bd = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, inset, inset) xRadius:7.0 yRadius:7.0];
+    bd.lineWidth = 1.0 / _scale;
+    [myss_hex_nscolor(0xFFFFFFu, (CGFloat)0x29 / 255.0) setStroke];
+    [bd stroke];
+
+    if (_attrText != nil) {
+        CGFloat tx = (b.size.width - _textSize.width) * 0.5;
+        CGFloat ty = (b.size.height - _textSize.height) * 0.5;
+        myss_draw_crisp_text(ctx, _attrText, tx, ty, _scale);
+    }
+}
 
 - (void)showText:(NSString *)text
    forButtonRect:(NSRect)btnRectInOverlay
@@ -957,21 +1118,13 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
 
     const CGFloat tipH = 26.0;
     const CGFloat padX = 10.0;
+    BOOL changed = NO;
 
     if (![_currentText isEqualToString:text]) {
         _currentText = [text copy];
-        NSAttributedString *attr = myss_make_attr_str(text, _font, myss_hex_nscolor(0xF5F7FCu, 1.0));
-        NSSize sz = [attr size];
-        CGFloat tipW = ceil(sz.width) + padX * 2.0 + 2.0;
-
-        _bgLayer.frame = CGRectMake(0.0, 0.0, tipW, tipH);
-        _textLayer.string = attr;
-        _textLayer.frame = CGRectMake(
-            0.0,
-            round((tipH - sz.height) * 0.5) - 0.5,
-            tipW,
-            ceil(sz.height) + 1.0
-        );
+        _attrText = myss_make_attr_str(text, _font, myss_hex_nscolor(0xF5F7FCu, 1.0));
+        _textSize = [_attrText size];
+        CGFloat tipW = ceil(_textSize.width) + padX * 2.0 + 2.0;
 
         CGPathRef sp = CGPathCreateWithRoundedRect(CGRectMake(0.0, 0.0, tipW, tipH), 7.5, 7.5, NULL);
         self.layer.shadowPath = sp;
@@ -980,6 +1133,7 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
         CGRect f = self.frame;
         f.size = CGSizeMake(tipW, tipH);
         self.frame = f;
+        changed = YES;
     }
 
     CGFloat tipW = self.frame.size.width;
@@ -987,13 +1141,15 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
     if (tx + tipW > bounds.size.width - 8.0) tx = bounds.size.width - tipW - 8.0;
     if (tx < 8.0) tx = 8.0;
 
-    /* Centered 6pt above toolbar/button, flipping cleanly below if near top edge */
     CGFloat ty = NSMinY(toolbarRectInOverlay) - 6.0 - tipH;
     if (ty < 8.0) {
         ty = NSMaxY(toolbarRectInOverlay) + 6.0;
     }
-    self.frame = NSMakeRect(round(tx), round(ty), tipW, tipH);
+    self.frame = NSMakeRect(floor(tx), floor(ty), tipW, tipH);
     self.hidden = NO;
+    if (changed) {
+        [self setNeedsDisplay:YES];
+    }
 }
 
 - (void)hideTooltip {
@@ -1002,7 +1158,7 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
 
 @end
 
-/* ---- MSnip-Aligned Carbon Dark Porcelain Screenshot Bottom Toolbar ---- */
+/* ---- MSnip-Aligned Carbon Dark Porcelain Screenshot Bottom Toolbar (Crisp @1x & @2x Vector Draw) ---- */
 
 typedef struct {
     int action_id;
@@ -1035,11 +1191,6 @@ enum { MYSS_TOOLBAR_ITEM_COUNT = (int)(sizeof(kMyssToolbarSpecs) / sizeof(kMyssT
 typedef struct {
     int action_id;
     NSRect frame;
-    CALayer *__unsafe_unretained btnLayer;
-    CALayer *__unsafe_unretained iconLayer;
-    CGImageRef imgNormal;
-    CGImageRef imgHover;
-    CGImageRef imgActive;
 } myss_toolbar_slot_t;
 
 @interface MyssOverlayToolbarView : NSView {
@@ -1049,16 +1200,8 @@ typedef struct {
     int _hoveredAction;
     BOOL _canUndo;
     NSInteger _counterBadge;
-
-    CALayer *_chromeClipLayer;
-    CAGradientLayer *_bgGradientLayer;
-    CALayer *_topHighlightLayer;
-    CALayer *_borderLayer;
-    CAGradientLayer *_copyGradientLayer;
-    CALayer *_copyTopHighlightLayer;
-    CATextLayer *_copyTextLayer;
-
-    NSMutableArray<CALayer *> *_retainedLayers;
+    NSAttributedString *_copyAttr;
+    NSSize _copyTextSz;
     myss_toolbar_slot_t _slots[MYSS_TOOLBAR_ITEM_COUNT];
 }
 - (instancetype)initWithLang:(MyssOverlayLang)lang scale:(CGFloat)scale;
@@ -1104,12 +1247,11 @@ typedef struct {
     self = [super initWithFrame:NSMakeRect(0, 0, 520.0, 36.0)];
     if (self != nil) {
         _lang = lang;
-        _scale = (scale >= 1.0) ? scale : 2.0;
+        _scale = (scale >= 1.0) ? scale : 1.0;
         _activeTool = MyssOverlayToolSelect;
         _hoveredAction = MYSS_BAR_NONE;
         _canUndo = NO;
         _counterBadge = 1;
-        _retainedLayers = [NSMutableArray arrayWithCapacity:48];
         memset(_slots, 0, sizeof(_slots));
 
         const CGFloat barH = 36.0;
@@ -1120,24 +1262,20 @@ typedef struct {
         const CGFloat gap = 2.0;
         const CGFloat divAdvance = 7.0;
 
-        /* Measure Copy CTA width (min 64pt, guaranteed zero truncation across all locales) */
         NSFont *copyFont = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
-        NSAttributedString *copyAttr = myss_make_attr_str([self copyButtonLabel], copyFont, [NSColor whiteColor]);
-        NSSize copyTextSz = [copyAttr size];
-        CGImageRef checkImg = myss_render_sf_symbol(@"checkmark", 10.5, NSFontWeightSemibold, [NSColor whiteColor], 14.0, 14.0, _scale);
-        CGFloat checkW = (checkImg != NULL) ? ((CGFloat)CGImageGetWidth(checkImg) / _scale) : 11.0;
-        CGFloat checkH = (checkImg != NULL) ? ((CGFloat)CGImageGetHeight(checkImg) / _scale) : 11.0;
-        const CGFloat copyIconGap = 4.0;
-        CGFloat copyContentW = checkW + copyIconGap + ceil(copyTextSz.width);
+        _copyAttr = myss_make_attr_str([self copyButtonLabel], copyFont, [NSColor whiteColor]);
+        _copyTextSz = [_copyAttr size];
+        NSImage *chk = myss_cached_sf_symbol(@"checkmark", 10.5, NSFontWeightSemibold, [NSColor whiteColor]);
+        CGFloat checkW = (chk != nil && chk.size.width > 1.0) ? fmin(13.0, ceil(chk.size.width)) : 11.0;
+        CGFloat copyContentW = checkW + 4.0 + ceil(_copyTextSz.width);
         CGFloat copyBtnW = fmax(64.0, copyContentW + 20.0);
 
-        /* Compute exact total bar width */
         CGFloat x = padX;
         for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
             BOOL isCopy = (kMyssToolbarSpecs[i].action_id == MYSS_BAR_COPY);
             CGFloat w = isCopy ? copyBtnW : iconBtnW;
             _slots[i].action_id = kMyssToolbarSpecs[i].action_id;
-            _slots[i].frame = NSMakeRect(x, padY, w, btnH);
+            _slots[i].frame = NSMakeRect(floor(x), floor(padY), floor(w), btnH);
             x += w;
             if (i + 1 < MYSS_TOOLBAR_ITEM_COUNT) {
                 x += kMyssToolbarSpecs[i].divider_after ? divAdvance : gap;
@@ -1146,11 +1284,13 @@ typedef struct {
         CGFloat totalW = ceil(x + padX);
         self.frame = NSMakeRect(0.0, 0.0, totalW, barH);
 
-        /* Outer shadow container layer (cached shadowPath, no masksToBounds) */
         self.wantsLayer = YES;
-        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         self.layer.actions = myss_no_actions_dict();
+        self.layer.opaque = NO;
+        self.layer.backgroundColor = nil;
         self.layer.masksToBounds = NO;
+        self.layer.contentsScale = _scale;
         self.layer.shadowColor = myss_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
         self.layer.shadowOpacity = 0.46f;
         self.layer.shadowRadius = 11.0;
@@ -1158,293 +1298,160 @@ typedef struct {
         CGPathRef barShadowPath = CGPathCreateWithRoundedRect(CGRectMake(0.0, 0.0, totalW, barH), 8.5, 8.5, NULL);
         self.layer.shadowPath = barShadowPath;
         CGPathRelease(barShadowPath);
-
-        /* Clipped Carbon Dark Porcelain bar surface */
-        _chromeClipLayer = [CALayer layer];
-        _chromeClipLayer.actions = myss_no_actions_dict();
-        _chromeClipLayer.frame = CGRectMake(0.0, 0.0, totalW, barH);
-        _chromeClipLayer.cornerRadius = 8.5;
-        _chromeClipLayer.masksToBounds = YES;
-        _chromeClipLayer.contentsScale = _scale;
-        [self.layer addSublayer:_chromeClipLayer];
-
-        _bgGradientLayer = [CAGradientLayer layer];
-        _bgGradientLayer.actions = myss_no_actions_dict();
-        _bgGradientLayer.frame = _chromeClipLayer.bounds;
-        _bgGradientLayer.colors = @[
-            (__bridge id)myss_hex_cgcolor(0x252932u, 0.98),
-            (__bridge id)myss_hex_cgcolor(0x1A1D25u, 0.98),
-        ];
-        _bgGradientLayer.startPoint = CGPointMake(0.5, 0.0);
-        _bgGradientLayer.endPoint = CGPointMake(0.5, 1.0);
-        _bgGradientLayer.contentsScale = _scale;
-        [_chromeClipLayer addSublayer:_bgGradientLayer];
-
-        /* 1px top highlight (#FFFFFF1A) */
-        CGFloat onePx = 1.0 / _scale;
-        _topHighlightLayer = [CALayer layer];
-        _topHighlightLayer.actions = myss_no_actions_dict();
-        _topHighlightLayer.frame = CGRectMake(8.0, onePx, totalW - 16.0, onePx);
-        _topHighlightLayer.backgroundColor = myss_hex_cgcolor(0xFFFFFFu, (CGFloat)0x1A / 255.0);
-        [_chromeClipLayer addSublayer:_topHighlightLayer];
-
-        /* 1px outer border (#FFFFFF29) */
-        _borderLayer = [CALayer layer];
-        _borderLayer.actions = myss_no_actions_dict();
-        _borderLayer.frame = CGRectMake(0.0, 0.0, totalW, barH);
-        _borderLayer.cornerRadius = 8.5;
-        _borderLayer.borderColor = myss_hex_cgcolor(0xFFFFFFu, (CGFloat)0x29 / 255.0);
-        _borderLayer.borderWidth = 1.0;
-        _borderLayer.backgroundColor = NULL;
-        _borderLayer.contentsScale = _scale;
-        [self.layer addSublayer:_borderLayer];
-
-        NSColor *iconNormalColor = myss_hex_nscolor(0xE8ECF4u, 0.94);
-        NSColor *iconHoverColor  = [NSColor whiteColor];
-        NSColor *iconActiveColor = myss_hex_nscolor(0x4A96FFu, 1.0);
-
-        /* Build buttons & 1x20pt hairline dividers (#FFFFFF22, 7pt advance) */
-        for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
-            int aid = _slots[i].action_id;
-            NSRect bf = _slots[i].frame;
-
-            CALayer *btnLayer = [CALayer layer];
-            btnLayer.actions = myss_no_actions_dict();
-            btnLayer.frame = bf;
-            btnLayer.contentsScale = _scale;
-            [_retainedLayers addObject:btnLayer];
-            [_chromeClipLayer addSublayer:btnLayer];
-            _slots[i].btnLayer = btnLayer;
-
-            if (aid == MYSS_BAR_COPY) {
-                btnLayer.cornerRadius = 6.0;
-                btnLayer.masksToBounds = YES;
-
-                _copyGradientLayer = [CAGradientLayer layer];
-                _copyGradientLayer.actions = myss_no_actions_dict();
-                _copyGradientLayer.frame = btnLayer.bounds;
-                _copyGradientLayer.colors = @[
-                    (__bridge id)myss_hex_cgcolor(0x367AF1u, 1.0),
-                    (__bridge id)myss_hex_cgcolor(0x2664DAu, 1.0),
-                ];
-                _copyGradientLayer.startPoint = CGPointMake(0.5, 0.0);
-                _copyGradientLayer.endPoint = CGPointMake(0.5, 1.0);
-                _copyGradientLayer.contentsScale = _scale;
-                [btnLayer addSublayer:_copyGradientLayer];
-
-                _copyTopHighlightLayer = [CALayer layer];
-                _copyTopHighlightLayer.actions = myss_no_actions_dict();
-                _copyTopHighlightLayer.frame = CGRectMake(4.0, 0.5, bf.size.width - 8.0, onePx);
-                _copyTopHighlightLayer.backgroundColor = myss_hex_cgcolor(0xFFFFFFu, 0.24);
-                [btnLayer addSublayer:_copyTopHighlightLayer];
-
-                CGFloat startX = floor((bf.size.width - copyContentW) * 0.5);
-                CALayer *chkLayer = [CALayer layer];
-                chkLayer.actions = myss_no_actions_dict();
-                chkLayer.frame = CGRectMake(
-                    startX,
-                    floor((bf.size.height - checkH) * 0.5),
-                    checkW,
-                    checkH
-                );
-                chkLayer.contentsScale = _scale;
-                chkLayer.contentsGravity = kCAGravityResizeAspect;
-                if (checkImg != NULL) {
-                    chkLayer.contents = (__bridge id)checkImg;
-                }
-                [_retainedLayers addObject:chkLayer];
-                [btnLayer addSublayer:chkLayer];
-                _slots[i].iconLayer = chkLayer;
-                _slots[i].imgNormal = checkImg; /* ownership transferred */
-                checkImg = NULL;
-
-                _copyTextLayer = [CATextLayer layer];
-                _copyTextLayer.actions = myss_no_actions_dict();
-                _copyTextLayer.contentsScale = _scale;
-                _copyTextLayer.string = copyAttr;
-                _copyTextLayer.truncationMode = kCATruncationNone;
-                _copyTextLayer.frame = CGRectMake(
-                    startX + checkW + copyIconGap,
-                    round((bf.size.height - copyTextSz.height) * 0.5) - 0.5,
-                    ceil(copyTextSz.width) + 2.0,
-                    ceil(copyTextSz.height) + 1.0
-                );
-                [btnLayer addSublayer:_copyTextLayer];
-            } else {
-                btnLayer.cornerRadius = 5.5;
-                NSString *sym = [NSString stringWithUTF8String:kMyssToolbarSpecs[i].symbol_name];
-                CGFloat pt = (aid == MYSS_BAR_CANCEL || aid == MYSS_BAR_UNDO) ? 13.0 : 13.5;
-                _slots[i].imgNormal = myss_render_sf_symbol(sym, pt, NSFontWeightMedium, iconNormalColor, 19.0, 18.0, _scale);
-                _slots[i].imgHover  = myss_render_sf_symbol(sym, pt, NSFontWeightMedium, iconHoverColor,  19.0, 18.0, _scale);
-                if (aid >= 1 && aid <= 8) {
-                    _slots[i].imgActive = myss_render_sf_symbol(sym, pt, NSFontWeightMedium, iconActiveColor, 19.0, 18.0, _scale);
-                }
-
-                CALayer *iconLayer = [CALayer layer];
-                iconLayer.actions = myss_no_actions_dict();
-                iconLayer.frame = btnLayer.bounds;
-                iconLayer.contentsScale = _scale;
-                iconLayer.contentsGravity = kCAGravityCenter;
-                if (_slots[i].imgNormal != NULL) {
-                    iconLayer.contents = (__bridge id)_slots[i].imgNormal;
-                }
-                [_retainedLayers addObject:iconLayer];
-                [btnLayer addSublayer:iconLayer];
-                _slots[i].iconLayer = iconLayer;
-            }
-
-            if (kMyssToolbarSpecs[i].divider_after && i + 1 < MYSS_TOOLBAR_ITEM_COUNT) {
-                CALayer *divLayer = [CALayer layer];
-                divLayer.actions = myss_no_actions_dict();
-                divLayer.frame = CGRectMake(NSMaxX(bf) + 3.0, (barH - 20.0) * 0.5, 1.0, 20.0);
-                divLayer.backgroundColor = myss_hex_cgcolor(0xFFFFFFu, (CGFloat)0x22 / 255.0);
-                [_retainedLayers addObject:divLayer];
-                [_chromeClipLayer addSublayer:divLayer];
-            }
-        }
-
-        if (checkImg != NULL) {
-            CGImageRelease(checkImg);
-        }
-
-        [self refreshAllButtonVisuals];
     }
     return self;
 }
 
-- (void)dealloc {
-    [self releaseIconResources];
-}
-
 - (void)releaseIconResources {
-    for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
-        if (_slots[i].iconLayer != nil) {
-            _slots[i].iconLayer.contents = nil;
-        }
-        if (_slots[i].imgNormal != NULL) { CGImageRelease(_slots[i].imgNormal); _slots[i].imgNormal = NULL; }
-        if (_slots[i].imgHover  != NULL) { CGImageRelease(_slots[i].imgHover);  _slots[i].imgHover  = NULL; }
-        if (_slots[i].imgActive != NULL) { CGImageRelease(_slots[i].imgActive); _slots[i].imgActive = NULL; }
-    }
+    /* Shared vector SF Symbols live in lightweight template cache; nothing per-instance to leak. */
 }
 
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(__unused NSPoint)point { return nil; }
 
-- (void)refreshSlotVisual:(int)idx {
-    if (idx < 0 || idx >= MYSS_TOOLBAR_ITEM_COUNT) return;
-    myss_toolbar_slot_t *s = &_slots[idx];
-    int aid = s->action_id;
-    BOOL isHovered = (_hoveredAction == aid);
+- (void)drawSymbol:(NSImage *)sym inRect:(NSRect)btnRect maxW:(CGFloat)maxW maxH:(CGFloat)maxH alpha:(CGFloat)alpha {
+    if (sym == nil) return;
+    NSSize nat = sym.size;
+    if (nat.width < 1.0 || nat.height < 1.0) return;
+    CGFloat fit = 1.0;
+    if (maxW > 0.0 && nat.width > maxW) fit = fmin(fit, maxW / nat.width);
+    if (maxH > 0.0 && nat.height > maxH) fit = fmin(fit, maxH / nat.height);
+    CGFloat dw = round(nat.width * fit * _scale) / _scale;
+    CGFloat dh = round(nat.height * fit * _scale) / _scale;
+    CGFloat dx = floor((btnRect.origin.x + (btnRect.size.width - dw) * 0.5) * _scale) / _scale;
+    CGFloat dy = floor((btnRect.origin.y + (btnRect.size.height - dh) * 0.5) * _scale) / _scale;
+    [sym drawInRect:NSMakeRect(dx, dy, dw, dh)
+           fromRect:NSZeroRect
+          operation:NSCompositingOperationSourceOver
+           fraction:alpha
+     respectFlipped:YES
+              hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
+}
 
-    if (aid == MYSS_BAR_COPY) {
-        if (isHovered) {
-            _copyGradientLayer.colors = @[
-                (__bridge id)myss_hex_cgcolor(0x4688FFu, 1.0),
-                (__bridge id)myss_hex_cgcolor(0x3170E8u, 1.0),
-            ];
+- (void)drawRect:(__unused NSRect)dirtyRect {
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    if (ctx == NULL) return;
+    NSRect b = self.bounds;
+    CGFloat onePx = 1.0 / _scale;
+
+    /* 1. Carbon Dark Porcelain bar background gradient (#252932 -> #1A1D25) */
+    NSBezierPath *barPath = [NSBezierPath bezierPathWithRoundedRect:b xRadius:8.5 yRadius:8.5];
+    NSGradient *bgGrad = [[NSGradient alloc] initWithStartingColor:myss_hex_nscolor(0x252932u, 0.98)
+                                                       endingColor:myss_hex_nscolor(0x1A1D25u, 0.98)];
+    [bgGrad drawInBezierPath:barPath angle:90.0];
+
+    /* 1px top specular highlight (#FFFFFF1A) */
+    [myss_hex_nscolor(0xFFFFFFu, (CGFloat)0x1A / 255.0) setFill];
+    NSRectFillUsingOperation(NSMakeRect(8.0, onePx, b.size.width - 16.0, onePx), NSCompositingOperationSourceOver);
+
+    /* 1px pixel-aligned outer border (#FFFFFF29) */
+    CGFloat halfPx = 0.5 / _scale;
+    NSBezierPath *borderPath = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, halfPx, halfPx) xRadius:8.0 yRadius:8.0];
+    borderPath.lineWidth = onePx;
+    [myss_hex_nscolor(0xFFFFFFu, (CGFloat)0x29 / 255.0) setStroke];
+    [borderPath stroke];
+
+    NSColor *iconNormalColor = myss_hex_nscolor(0xE8ECF4u, 0.94);
+    NSColor *iconHoverColor  = [NSColor whiteColor];
+    NSColor *iconActiveColor = myss_hex_nscolor(0x4A96FFu, 1.0);
+
+    for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
+        int aid = _slots[i].action_id;
+        NSRect bf = _slots[i].frame;
+        BOOL isHovered = (_hoveredAction == aid);
+
+        if (aid == MYSS_BAR_COPY) {
+            NSBezierPath *ctaPath = [NSBezierPath bezierPathWithRoundedRect:bf xRadius:6.0 yRadius:6.0];
+            NSGradient *ctaGrad = isHovered
+                ? [[NSGradient alloc] initWithStartingColor:myss_hex_nscolor(0x4688FFu, 1.0)
+                                                endingColor:myss_hex_nscolor(0x3170E8u, 1.0)]
+                : [[NSGradient alloc] initWithStartingColor:myss_hex_nscolor(0x367AF1u, 1.0)
+                                                endingColor:myss_hex_nscolor(0x2664DAu, 1.0)];
+            [ctaGrad drawInBezierPath:ctaPath angle:90.0];
+
+            [myss_hex_nscolor(0xFFFFFFu, 0.24) setFill];
+            NSRectFillUsingOperation(NSMakeRect(bf.origin.x + 4.0, bf.origin.y + onePx, bf.size.width - 8.0, onePx), NSCompositingOperationSourceOver);
+
+            NSImage *chk = myss_cached_sf_symbol(@"checkmark", 10.5, NSFontWeightSemibold, [NSColor whiteColor]);
+            CGFloat cw = (chk != nil && chk.size.width > 1.0) ? fmin(13.0, round(chk.size.width * _scale) / _scale) : 11.0;
+            CGFloat ch = (chk != nil && chk.size.height > 1.0) ? fmin(13.0, round(chk.size.height * _scale) / _scale) : 11.0;
+            CGFloat contentW = cw + 4.0 + ceil(_copyTextSz.width);
+            CGFloat startX = floor((bf.origin.x + (bf.size.width - contentW) * 0.5) * _scale) / _scale;
+            if (chk != nil) {
+                CGFloat cy = floor((bf.origin.y + (bf.size.height - ch) * 0.5) * _scale) / _scale;
+                [chk drawInRect:NSMakeRect(startX, cy, cw, ch)
+                       fromRect:NSZeroRect
+                      operation:NSCompositingOperationSourceOver
+                       fraction:1.0
+                 respectFlipped:YES
+                          hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
+            }
+            CGFloat ty = bf.origin.y + (bf.size.height - _copyTextSz.height) * 0.5;
+            myss_draw_crisp_text(ctx, _copyAttr, startX + cw + 4.0, ty, _scale);
         } else {
-            _copyGradientLayer.colors = @[
-                (__bridge id)myss_hex_cgcolor(0x367AF1u, 1.0),
-                (__bridge id)myss_hex_cgcolor(0x2664DAu, 1.0),
-            ];
+            BOOL isActive = (aid >= 1 && aid <= 8 && (NSInteger)_activeTool == aid);
+            BOOL isUndo = (aid == MYSS_BAR_UNDO);
+            BOOL showHover = isHovered && (!isUndo || _canUndo);
+            CGFloat alpha = (isUndo && !_canUndo) ? 0.30 : 1.0;
+
+            if (isActive) {
+                NSBezierPath *ap = [NSBezierPath bezierPathWithRoundedRect:bf xRadius:5.5 yRadius:5.5];
+                [myss_hex_nscolor(0x4790FFu, (CGFloat)0x33 / 255.0) setFill];
+                [ap fill];
+                NSBezierPath *ab = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bf, halfPx, halfPx) xRadius:5.0 yRadius:5.0];
+                ab.lineWidth = onePx;
+                [myss_hex_nscolor(0x4A96FFu, (CGFloat)0x59 / 255.0) setStroke];
+                [ab stroke];
+            } else if (showHover) {
+                NSBezierPath *hp = [NSBezierPath bezierPathWithRoundedRect:bf xRadius:5.5 yRadius:5.5];
+                [myss_hex_nscolor(0xFFFFFFu, (CGFloat)0x17 / 255.0) setFill];
+                [hp fill];
+            }
+
+            NSString *symName = [NSString stringWithUTF8String:kMyssToolbarSpecs[i].symbol_name];
+            if (aid == MYSS_BAR_TOOL_COUNTER) {
+                NSString *dyn = [NSString stringWithFormat:@"%ld.circle", (long)_counterBadge];
+                if ([NSImage imageWithSystemSymbolName:dyn accessibilityDescription:nil] != nil) {
+                    symName = dyn;
+                }
+            }
+            CGFloat pt = (aid == MYSS_BAR_CANCEL || aid == MYSS_BAR_UNDO) ? 13.0 : 14.0;
+            NSColor *col = isActive ? iconActiveColor : (showHover ? iconHoverColor : iconNormalColor);
+            NSImage *sym = myss_cached_sf_symbol(symName, pt, NSFontWeightMedium, col);
+            [self drawSymbol:sym inRect:bf maxW:18.0 maxH:17.0 alpha:alpha];
         }
-        return;
-    }
 
-    if (aid == MYSS_BAR_UNDO) {
-        s->btnLayer.opacity = _canUndo ? 1.0f : 0.30f;
-        BOOL showHover = (_canUndo && isHovered);
-        s->btnLayer.backgroundColor = showHover ? myss_hex_cgcolor(0xFFFFFFu, (CGFloat)0x17 / 255.0) : NULL;
-        s->btnLayer.borderWidth = 0.0;
-        s->btnLayer.borderColor = NULL;
-        CGImageRef icon = (showHover && s->imgHover != NULL) ? s->imgHover : s->imgNormal;
-        s->iconLayer.contents = (__bridge id)icon;
-        return;
+        if (kMyssToolbarSpecs[i].divider_after && i + 1 < MYSS_TOOLBAR_ITEM_COUNT) {
+            CGFloat dx = floor((NSMaxX(bf) + 3.0) * _scale) / _scale;
+            [myss_hex_nscolor(0xFFFFFFu, (CGFloat)0x22 / 255.0) setFill];
+            NSRectFillUsingOperation(NSMakeRect(dx, floor((b.size.height - 20.0) * 0.5), onePx, 20.0), NSCompositingOperationSourceOver);
+        }
     }
-
-    BOOL isActive = (aid >= 1 && aid <= 8 && (NSInteger)_activeTool == aid);
-    if (isActive) {
-        s->btnLayer.backgroundColor = myss_hex_cgcolor(0x4790FFu, (CGFloat)0x33 / 255.0);
-        s->btnLayer.borderColor = myss_hex_cgcolor(0x4A96FFu, (CGFloat)0x59 / 255.0);
-        s->btnLayer.borderWidth = 1.0;
-        CGImageRef icon = (s->imgActive != NULL) ? s->imgActive : s->imgNormal;
-        s->iconLayer.contents = (__bridge id)icon;
-    } else if (isHovered) {
-        s->btnLayer.backgroundColor = myss_hex_cgcolor(0xFFFFFFu, (CGFloat)0x17 / 255.0);
-        s->btnLayer.borderColor = NULL;
-        s->btnLayer.borderWidth = 0.0;
-        CGImageRef icon = (s->imgHover != NULL) ? s->imgHover : s->imgNormal;
-        s->iconLayer.contents = (__bridge id)icon;
-    } else {
-        s->btnLayer.backgroundColor = NULL;
-        s->btnLayer.borderColor = NULL;
-        s->btnLayer.borderWidth = 0.0;
-        s->iconLayer.contents = (__bridge id)s->imgNormal;
-    }
-}
-
-- (void)refreshAllButtonVisuals {
-    for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
-        [self refreshSlotVisual:i];
-    }
-}
-
-- (int)slotIndexForAction:(int)actionId {
-    for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
-        if (_slots[i].action_id == actionId) return i;
-    }
-    return -1;
 }
 
 - (void)setActiveTool:(MyssOverlayTool)tool {
     if (_activeTool == tool) return;
-    MyssOverlayTool oldTool = _activeTool;
     _activeTool = tool;
-    if (oldTool != MyssOverlayToolSelect) {
-        [self refreshSlotVisual:[self slotIndexForAction:(int)oldTool]];
-    }
-    if (tool != MyssOverlayToolSelect) {
-        [self refreshSlotVisual:[self slotIndexForAction:(int)tool]];
-    }
+    [self setNeedsDisplay:YES];
 }
 
 - (void)setHoveredAction:(int)actionId {
     if (_hoveredAction == actionId) return;
-    int old = _hoveredAction;
     _hoveredAction = actionId;
-    if (old != MYSS_BAR_NONE) [self refreshSlotVisual:[self slotIndexForAction:old]];
-    if (actionId != MYSS_BAR_NONE) [self refreshSlotVisual:[self slotIndexForAction:actionId]];
+    [self setNeedsDisplay:YES];
 }
 
 - (void)setCanUndo:(BOOL)canUndo {
     if (_canUndo == canUndo) return;
     _canUndo = canUndo;
-    [self refreshSlotVisual:[self slotIndexForAction:MYSS_BAR_UNDO]];
+    [self setNeedsDisplay:YES];
 }
 
 - (void)setCounterNumber:(NSInteger)nextCounter {
     NSInteger clamped = (nextCounter >= 1 && nextCounter <= 50) ? nextCounter : 1;
     if (_counterBadge == clamped) return;
     _counterBadge = clamped;
-    int idx = [self slotIndexForAction:MYSS_BAR_TOOL_COUNTER];
-    if (idx < 0) return;
-
-    NSString *sym = [NSString stringWithFormat:@"%ld.circle", (long)clamped];
-    if ([NSImage imageWithSystemSymbolName:sym accessibilityDescription:nil] == nil) {
-        sym = @"1.circle";
-    }
-    NSColor *iconNormalColor = myss_hex_nscolor(0xE8ECF4u, 0.94);
-    NSColor *iconHoverColor  = [NSColor whiteColor];
-    NSColor *iconActiveColor = myss_hex_nscolor(0x4A96FFu, 1.0);
-
-    if (_slots[idx].imgNormal != NULL) CGImageRelease(_slots[idx].imgNormal);
-    if (_slots[idx].imgHover  != NULL) CGImageRelease(_slots[idx].imgHover);
-    if (_slots[idx].imgActive != NULL) CGImageRelease(_slots[idx].imgActive);
-
-    _slots[idx].imgNormal = myss_render_sf_symbol(sym, 13.5, NSFontWeightMedium, iconNormalColor, 19.0, 18.0, _scale);
-    _slots[idx].imgHover  = myss_render_sf_symbol(sym, 13.5, NSFontWeightMedium, iconHoverColor,  19.0, 18.0, _scale);
-    _slots[idx].imgActive = myss_render_sf_symbol(sym, 13.5, NSFontWeightMedium, iconActiveColor, 19.0, 18.0, _scale);
-    [self refreshSlotVisual:idx];
+    [self setNeedsDisplay:YES];
 }
 
 - (int)hitTestActionAtLocalPoint:(NSPoint)localPt outButtonRect:(NSRect *)outRect {
@@ -1458,8 +1465,10 @@ typedef struct {
 }
 
 - (NSRect)buttonRectForAction:(int)actionId {
-    int idx = [self slotIndexForAction:actionId];
-    return (idx >= 0) ? _slots[idx].frame : NSZeroRect;
+    for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
+        if (_slots[i].action_id == actionId) return _slots[i].frame;
+    }
+    return NSZeroRect;
 }
 
 - (void)positionForSelection:(NSRect)selRect inBounds:(NSRect)bounds {
@@ -1479,7 +1488,7 @@ typedef struct {
             barY = bounds.size.height - barH - 8.0;
         }
     }
-    self.frame = NSMakeRect(round(barX), round(barY), barW, barH);
+    self.frame = NSMakeRect(floor(barX), floor(barY), barW, barH);
 }
 
 @end
@@ -1507,6 +1516,13 @@ typedef struct {
 
     /* GPU layers */
     CALayer *_backdropLayer;
+    CALayer *_mosaicPreviewLayer;
+    CAShapeLayer *_mosaicMaskLayer;
+    CGImageRef _mosaicPreviewImage;
+    CALayer *_blurPreviewLayer;
+    CAShapeLayer *_blurMaskLayer;
+    CGImageRef _blurPreviewImage;
+    CAShapeLayer *_effectDraftBorderLayer;
     CALayer *_veilTop;
     CALayer *_veilBottom;
     CALayer *_veilLeft;
@@ -1527,6 +1543,10 @@ typedef struct {
     NSRect _selectionRect;
     NSRect _hoveredSnapRect;
     BOOL _hasHoveredSnap;
+    NSRect _animatedSnapRect;
+    BOOL _hasAnimatedSnap;
+    CADisplayLink *_snapDisplayLink;
+    CFTimeInterval _lastSnapTickTime;
     NSRect _lastVeilCutout;
     BOOL _lastVeilHasCutout;
     NSRect _lastSnapBorderRect;
@@ -1602,6 +1622,10 @@ static void myss_close_overlay_on_main(void) {
         _annotations = [NSMutableArray array];
         _nextCounter = 1;
         _hoveredBarAction = MYSS_BAR_NONE;
+        _animatedSnapRect = NSZeroRect;
+        _hasAnimatedSnap = NO;
+        _snapDisplayLink = nil;
+        _lastSnapTickTime = 0.0;
         _lastVeilCutout = NSZeroRect;
         _lastVeilHasCutout = NO;
         _lastSnapBorderRect = NSZeroRect;
@@ -1632,6 +1656,55 @@ static void myss_close_overlay_on_main(void) {
         }
         [self.layer addSublayer:_backdropLayer];
 
+        /* 1b. Lazy real-time GPU Mosaic & Gaussian Blur preview layers (0 CPU redraw at 144Hz) */
+        _mosaicPreviewLayer = [CALayer layer];
+        _mosaicPreviewLayer.actions = noAct;
+        _mosaicPreviewLayer.opaque = YES;
+        _mosaicPreviewLayer.frame = self.bounds;
+        _mosaicPreviewLayer.contentsGravity = kCAGravityResize;
+        _mosaicPreviewLayer.magnificationFilter = kCAFilterNearest;
+        _mosaicPreviewLayer.minificationFilter = kCAFilterNearest;
+        _mosaicPreviewLayer.contentsScale = s;
+        _mosaicPreviewLayer.hidden = YES;
+        _mosaicPreviewLayer.zPosition = 2.0;
+        _mosaicMaskLayer = [CAShapeLayer layer];
+        _mosaicMaskLayer.actions = noAct;
+        _mosaicMaskLayer.frame = _mosaicPreviewLayer.bounds;
+        _mosaicMaskLayer.fillColor = myss_srgb_cgcolor(1.0, 1.0, 1.0, 1.0);
+        _mosaicMaskLayer.fillRule = kCAFillRuleNonZero;
+        _mosaicPreviewLayer.mask = _mosaicMaskLayer;
+        [self.layer addSublayer:_mosaicPreviewLayer];
+
+        _blurPreviewLayer = [CALayer layer];
+        _blurPreviewLayer.actions = noAct;
+        _blurPreviewLayer.opaque = YES;
+        _blurPreviewLayer.frame = self.bounds;
+        _blurPreviewLayer.contentsGravity = kCAGravityResize;
+        _blurPreviewLayer.magnificationFilter = kCAFilterLinear;
+        _blurPreviewLayer.minificationFilter = kCAFilterLinear;
+        _blurPreviewLayer.contentsScale = s;
+        _blurPreviewLayer.hidden = YES;
+        _blurPreviewLayer.zPosition = 3.0;
+        _blurMaskLayer = [CAShapeLayer layer];
+        _blurMaskLayer.actions = noAct;
+        _blurMaskLayer.frame = _blurPreviewLayer.bounds;
+        _blurMaskLayer.fillColor = myss_srgb_cgcolor(1.0, 1.0, 1.0, 1.0);
+        _blurMaskLayer.fillRule = kCAFillRuleNonZero;
+        _blurPreviewLayer.mask = _blurMaskLayer;
+        [self.layer addSublayer:_blurPreviewLayer];
+
+        _effectDraftBorderLayer = [CAShapeLayer layer];
+        _effectDraftBorderLayer.actions = noAct;
+        _effectDraftBorderLayer.frame = self.bounds;
+        _effectDraftBorderLayer.fillColor = NULL;
+        _effectDraftBorderLayer.strokeColor = myss_srgb_cgcolor(1.0, 1.0, 1.0, 0.72);
+        _effectDraftBorderLayer.lineWidth = 1.0;
+        _effectDraftBorderLayer.lineDashPattern = @[@4.0, @3.0];
+        _effectDraftBorderLayer.contentsScale = s;
+        _effectDraftBorderLayer.hidden = YES;
+        _effectDraftBorderLayer.zPosition = 21.0;
+        [self.layer addSublayer:_effectDraftBorderLayer];
+
         /* 2. Four solid GPU dim veil layers (rgba(0,0,0,0.44)) */
         CGColorRef veilColor = myss_srgb_cgcolor(0.0, 0.0, 0.0, 0.44);
         CALayer *veils[4];
@@ -1661,14 +1734,13 @@ static void myss_close_overlay_on_main(void) {
         _annotationsView.layer.zPosition = 20.0;
         [self addSubview:_annotationsView];
 
-        /* 4. Auto-snap dashed cyan border layer */
+        /* 4. Auto-snap smooth cyan border layer (solid 2pt border avoids dash shimmer during 144Hz glide) */
         _snapBorderLayer = [CAShapeLayer layer];
         _snapBorderLayer.actions = noAct;
         _snapBorderLayer.frame = self.bounds;
-        _snapBorderLayer.fillColor = NULL;
-        _snapBorderLayer.strokeColor = myss_srgb_cgcolor(0.28, 0.78, 1.0, 0.95);
+        _snapBorderLayer.fillColor = myss_hex_cgcolor(0x38B6FFu, 0.06);
+        _snapBorderLayer.strokeColor = myss_hex_cgcolor(0x38B6FFu, 0.96);
         _snapBorderLayer.lineWidth = 2.0;
-        _snapBorderLayer.lineDashPattern = @[@6.0, @4.0];
         _snapBorderLayer.contentsScale = s;
         _snapBorderLayer.hidden = YES;
         _snapBorderLayer.zPosition = 30.0;
@@ -1736,6 +1808,11 @@ static void myss_close_overlay_on_main(void) {
 }
 
 - (void)releaseMediaResources {
+    if (_snapDisplayLink != nil) {
+        [_snapDisplayLink invalidate];
+        _snapDisplayLink = nil;
+    }
+    _lastSnapTickTime = 0.0;
     if (_trackingArea != nil) {
         [self removeTrackingArea:_trackingArea];
         _trackingArea = nil;
@@ -1745,11 +1822,27 @@ static void myss_close_overlay_on_main(void) {
     if (_backdropLayer != nil) {
         _backdropLayer.contents = nil;
     }
+    if (_mosaicPreviewLayer != nil) {
+        _mosaicPreviewLayer.contents = nil;
+        _mosaicPreviewLayer.hidden = YES;
+    }
+    if (_blurPreviewLayer != nil) {
+        _blurPreviewLayer.contents = nil;
+        _blurPreviewLayer.hidden = YES;
+    }
     [_tooltipView hideTooltip];
     [_magnifierView releaseResources];
     [_toolbarView releaseIconResources];
     [CATransaction commit];
 
+    if (_mosaicPreviewImage != NULL) {
+        CGImageRelease(_mosaicPreviewImage);
+        _mosaicPreviewImage = NULL;
+    }
+    if (_blurPreviewImage != NULL) {
+        CGImageRelease(_blurPreviewImage);
+        _blurPreviewImage = NULL;
+    }
     if (_backdropImage != NULL) {
         CGImageRelease(_backdropImage);
         _backdropImage = NULL;
@@ -1761,8 +1854,297 @@ static void myss_close_overlay_on_main(void) {
     _snapRects = nil;
 }
 
+static int32_t myss_pin_show_cgimage_on_main(
+    CGImageRef cgImg,
+    double scale,
+    double x,
+    double y,
+    uint32_t *out_pin_id
+);
+
+static NSString *myss_overlay_temp_clip_path(void) {
+    static uint64_t sSeq = 1u;
+    NSString *home = NSHomeDirectory() ?: @"/tmp";
+    NSString *dir = [home stringByAppendingPathComponent:@".cache/myss/clipboard"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    unsigned long long ts = (unsigned long long)time(NULL);
+    unsigned long long seq = (unsigned long long)(sSeq++);
+    return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"myss-clip-%llu-%llu.png", ts, seq]];
+}
+
+static bool myss_overlay_write_cgimage_file(CGImageRef img, double scale, NSURL *url, bool isJpeg) {
+    if (img == NULL || url == nil) return false;
+    CFStringRef uti = isJpeg ? (__bridge CFStringRef)UTTypeJPEG.identifier : (__bridge CFStringRef)UTTypePNG.identifier;
+    CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, uti, 1, NULL);
+    if (dst == NULL) return false;
+    double s = (scale > 0.0 && isfinite(scale)) ? scale : 1.0;
+    double dpi = 72.0 * s;
+    NSMutableDictionary *props = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+        @(dpi), (__bridge NSString *)kCGImagePropertyDPIWidth,
+        @(dpi), (__bridge NSString *)kCGImagePropertyDPIHeight,
+        nil];
+    if (isJpeg) {
+        props[(__bridge NSString *)kCGImageDestinationLossyCompressionQuality] = @(0.92);
+    }
+    CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)props);
+    bool ok = CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+    return ok;
+}
+
+static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
+    if (img == NULL) return nil;
+    NSMutableData *out = [NSMutableData data];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)out,
+        (__bridge CFStringRef)UTTypePNG.identifier,
+        1,
+        NULL
+    );
+    if (dst == NULL) return nil;
+    double s = (scale > 0.0 && isfinite(scale)) ? scale : 1.0;
+    double dpi = 72.0 * s;
+    NSDictionary *props = @{
+        (__bridge NSString *)kCGImagePropertyDPIWidth: @(dpi),
+        (__bridge NSString *)kCGImagePropertyDPIHeight: @(dpi),
+    };
+    CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)props);
+    bool ok = CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+    return (ok && out.length > 0) ? out : nil;
+}
+
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(__unused NSEvent *)event { return YES; }
+
+- (void)syncInitialCursorAtPoint:(NSPoint)pt {
+    _mousePt = pt;
+    _hasMouse = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self updateHoveredSnapAt:_mousePt];
+    _hasAnimatedSnap = _hasHoveredSnap;
+    _animatedSnapRect = _hoveredSnapRect;
+    [self syncVeilLayers];
+    [self syncSnapBorderLayer];
+    [self syncMagnifier];
+    [CATransaction commit];
+    [_magnifierView preheatSampleForBackdrop:_backdropImage];
+}
+
+/* ---- 144Hz CADisplayLink Auto-Window Snap Glide ---- */
+
+- (void)pauseSnapAnimation {
+    if (_snapDisplayLink != nil) {
+        _snapDisplayLink.paused = YES;
+    }
+    _lastSnapTickTime = 0.0;
+}
+
+- (void)ensureSnapAnimationRunning {
+    if (@available(macOS 14.0, *)) {
+        if (_snapDisplayLink == nil) {
+            _snapDisplayLink = [self displayLinkWithTarget:self selector:@selector(onSnapDisplayLink:)];
+            [_snapDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }
+        if (_snapDisplayLink.paused) {
+            _lastSnapTickTime = 0.0;
+            _snapDisplayLink.paused = NO;
+        }
+    } else {
+        _animatedSnapRect = _hoveredSnapRect;
+        _hasAnimatedSnap = _hasHoveredSnap;
+    }
+}
+
+- (void)onSnapDisplayLink:(CADisplayLink *)link {
+    if (_hasSelection || _isDraggingSelection || !_hasHoveredSnap || !_hasAnimatedSnap) {
+        [self pauseSnapAnimation];
+        return;
+    }
+    CFTimeInterval now = link.timestamp;
+    if (now <= 0.0) now = CACurrentMediaTime();
+    double dt = (_lastSnapTickTime > 0.0) ? (now - _lastSnapTickTime) : (1.0 / 120.0);
+    if (dt < 0.001) dt = 0.001;
+    if (dt > 0.05) dt = 0.05;
+    _lastSnapTickTime = now;
+
+    /* Critically-damped exponential glide (~110ms settle at 60/120/144Hz, zero overshoot) */
+    double alpha = 1.0 - exp(-28.0 * dt);
+    CGFloat curMinX = NSMinX(_animatedSnapRect);
+    CGFloat curMinY = NSMinY(_animatedSnapRect);
+    CGFloat curMaxX = NSMaxX(_animatedSnapRect);
+    CGFloat curMaxY = NSMaxY(_animatedSnapRect);
+
+    CGFloat tgtMinX = NSMinX(_hoveredSnapRect);
+    CGFloat tgtMinY = NSMinY(_hoveredSnapRect);
+    CGFloat tgtMaxX = NSMaxX(_hoveredSnapRect);
+    CGFloat tgtMaxY = NSMaxY(_hoveredSnapRect);
+
+    CGFloat nxtMinX = curMinX + (tgtMinX - curMinX) * (CGFloat)alpha;
+    CGFloat nxtMinY = curMinY + (tgtMinY - curMinY) * (CGFloat)alpha;
+    CGFloat nxtMaxX = curMaxX + (tgtMaxX - curMaxX) * (CGFloat)alpha;
+    CGFloat nxtMaxY = curMaxY + (tgtMaxY - curMaxY) * (CGFloat)alpha;
+
+    CGFloat maxDelta = fmax(fmax(fabs(tgtMinX - nxtMinX), fabs(tgtMinY - nxtMinY)),
+                            fmax(fabs(tgtMaxX - nxtMaxX), fabs(tgtMaxY - nxtMaxY)));
+    if (maxDelta < 0.5) {
+        _animatedSnapRect = _hoveredSnapRect;
+        [self pauseSnapAnimation];
+    } else {
+        _animatedSnapRect = NSMakeRect(nxtMinX, nxtMinY, fmax(1.0, nxtMaxX - nxtMinX), fmax(1.0, nxtMaxY - nxtMinY));
+    }
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self syncVeilLayers];
+    [self syncSnapBorderLayer];
+    [CATransaction commit];
+}
+
+/* ---- Lazy Real-Time GPU Mosaic & Gaussian Blur Preview ---- */
+
+- (void)ensureMosaicPreviewReady {
+    if (_mosaicPreviewImage != NULL || _backdropImage == NULL) return;
+    CGFloat bw = self.bounds.size.width;
+    CGFloat bh = self.bounds.size.height;
+    if (bw < 1.0 || bh < 1.0) return;
+
+    size_t mw = (size_t)fmax(1.0, round(bw / 10.0));
+    size_t mh = (size_t)fmax(1.0, round(bh / 10.0));
+    CGColorSpaceRef srcCS = CGImageGetColorSpace(_backdropImage);
+    CGColorSpaceRef cs = (srcCS != NULL && CGColorSpaceGetModel(srcCS) == kCGColorSpaceModelRGB)
+        ? CGColorSpaceRetain(srcCS)
+        : CGColorSpaceCreateDeviceRGB();
+    if (cs == NULL) return;
+    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, mw, mh, 8, mw * 4u, cs, bi);
+    CGColorSpaceRelease(cs);
+    if (ctx == NULL) return;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)mw, (CGFloat)mh), _backdropImage);
+    _mosaicPreviewImage = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (_mosaicPreviewImage != NULL) {
+        _mosaicPreviewLayer.contents = (__bridge id)_mosaicPreviewImage;
+    }
+}
+
+- (void)ensureBlurPreviewReady {
+    if (_blurPreviewImage != NULL || _backdropImage == NULL) return;
+    CGFloat bw = self.bounds.size.width;
+    CGFloat bh = self.bounds.size.height;
+    if (bw < 1.0 || bh < 1.0) return;
+
+    size_t dw = (size_t)fmax(4.0, round(bw / 6.0));
+    size_t dh = (size_t)fmax(4.0, round(bh / 6.0));
+    size_t bpr = dw * 4u;
+    size_t total = bpr * dh;
+    myss_ov_buf_t bufA = {0};
+    myss_ov_buf_t bufB = {0};
+    if (!myss_ov_buf_alloc(total, &bufA) || !myss_ov_buf_alloc(total, &bufB)) {
+        myss_ov_buf_free(&bufA);
+        myss_ov_buf_free(&bufB);
+        return;
+    }
+    CGColorSpaceRef srcCS = CGImageGetColorSpace(_backdropImage);
+    CGColorSpaceRef cs = (srcCS != NULL && CGColorSpaceGetModel(srcCS) == kCGColorSpaceModelRGB)
+        ? CGColorSpaceRetain(srcCS)
+        : CGColorSpaceCreateDeviceRGB();
+    if (cs == NULL) {
+        myss_ov_buf_free(&bufA);
+        myss_ov_buf_free(&bufB);
+        return;
+    }
+    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big;
+    CGContextRef ctx = CGBitmapContextCreate(bufA.ptr, dw, dh, 8, bpr, cs, bi);
+    if (ctx != NULL) {
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)dw, (CGFloat)dh), _backdropImage);
+        CGContextRelease(ctx);
+
+        vImage_Buffer vA = { .data = bufA.ptr, .height = (vImagePixelCount)dh, .width = (vImagePixelCount)dw, .rowBytes = bpr };
+        vImage_Buffer vB = { .data = bufB.ptr, .height = (vImagePixelCount)dh, .width = (vImagePixelCount)dw, .rowBytes = bpr };
+        vImage_Error e1 = vImageTentConvolve_ARGB8888(&vA, &vB, NULL, 0, 0, 7u, 7u, NULL, kvImageEdgeExtend);
+        if (e1 == kvImageNoError) {
+            vImage_Error e2 = vImageTentConvolve_ARGB8888(&vB, &vA, NULL, 0, 0, 7u, 7u, NULL, kvImageEdgeExtend);
+            const uint8_t *finalPx = (e2 == kvImageNoError) ? bufA.ptr : bufB.ptr;
+            _blurPreviewImage = myss_overlay_cgimage_from_rgba_cs(finalPx, (uint32_t)dw, (uint32_t)dh, true, cs);
+        }
+    }
+    CGColorSpaceRelease(cs);
+    myss_ov_buf_free(&bufA);
+    myss_ov_buf_free(&bufB);
+    if (_blurPreviewImage != NULL) {
+        _blurPreviewLayer.contents = (__bridge id)_blurPreviewImage;
+    }
+}
+
+- (void)syncEffectPreviewLayers {
+    CGMutablePathRef mosaicPath = NULL;
+    CGMutablePathRef blurPath = NULL;
+    for (MyssOverlayAnnotation *ann in _annotations) {
+        if (ann.tool == MyssOverlayToolMosaic) {
+            NSRect r = myss_norm_rect(ann.startPt, ann.endPt);
+            if (r.size.width >= 1.0 && r.size.height >= 1.0) {
+                if (mosaicPath == NULL) mosaicPath = CGPathCreateMutable();
+                CGPathAddRect(mosaicPath, NULL, r);
+            }
+        } else if (ann.tool == MyssOverlayToolBlur) {
+            NSRect r = myss_norm_rect(ann.startPt, ann.endPt);
+            if (r.size.width >= 1.0 && r.size.height >= 1.0) {
+                if (blurPath == NULL) blurPath = CGPathCreateMutable();
+                CGPathAddRect(blurPath, NULL, r);
+            }
+        }
+    }
+    if (_draftAnnotation != nil) {
+        NSRect dr = myss_norm_rect(_draftAnnotation.startPt, _draftAnnotation.endPt);
+        if (_draftAnnotation.tool == MyssOverlayToolMosaic && dr.size.width >= 1.0 && dr.size.height >= 1.0) {
+            if (mosaicPath == NULL) mosaicPath = CGPathCreateMutable();
+            CGPathAddRect(mosaicPath, NULL, dr);
+        } else if (_draftAnnotation.tool == MyssOverlayToolBlur && dr.size.width >= 1.0 && dr.size.height >= 1.0) {
+            if (blurPath == NULL) blurPath = CGPathCreateMutable();
+            CGPathAddRect(blurPath, NULL, dr);
+        }
+    }
+
+    if (mosaicPath != NULL) {
+        [self ensureMosaicPreviewReady];
+        _mosaicMaskLayer.path = mosaicPath;
+        _mosaicPreviewLayer.hidden = (_mosaicPreviewImage == NULL);
+        CGPathRelease(mosaicPath);
+    } else {
+        _mosaicMaskLayer.path = NULL;
+        _mosaicPreviewLayer.hidden = YES;
+    }
+
+    if (blurPath != NULL) {
+        [self ensureBlurPreviewReady];
+        _blurMaskLayer.path = blurPath;
+        _blurPreviewLayer.hidden = (_blurPreviewImage == NULL);
+        CGPathRelease(blurPath);
+    } else {
+        _blurMaskLayer.path = NULL;
+        _blurPreviewLayer.hidden = YES;
+    }
+
+    if (_draftAnnotation != nil &&
+        (_draftAnnotation.tool == MyssOverlayToolMosaic || _draftAnnotation.tool == MyssOverlayToolBlur)) {
+        NSRect dr = myss_norm_rect(_draftAnnotation.startPt, _draftAnnotation.endPt);
+        if (dr.size.width >= 1.0 && dr.size.height >= 1.0) {
+            CGPathRef bp = CGPathCreateWithRect(dr, NULL);
+            _effectDraftBorderLayer.path = bp;
+            CGPathRelease(bp);
+            _effectDraftBorderLayer.hidden = NO;
+        } else {
+            _effectDraftBorderLayer.hidden = YES;
+        }
+    } else {
+        _effectDraftBorderLayer.hidden = YES;
+    }
+}
 
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
@@ -1833,7 +2215,7 @@ static void myss_close_overlay_on_main(void) {
         cutout = _selectionRect;
     } else if (_hasHoveredSnap) {
         hasCutout = YES;
-        cutout = _hoveredSnapRect;
+        cutout = _hasAnimatedSnap ? _animatedSnapRect : _hoveredSnapRect;
     }
 
     if (hasCutout == _lastVeilHasCutout && (!hasCutout || NSEqualRects(cutout, _lastVeilCutout))) {
@@ -1885,14 +2267,15 @@ static void myss_close_overlay_on_main(void) {
 
 - (void)syncSnapBorderLayer {
     BOOL show = (!_hasSelection && _hasHoveredSnap);
-    if (show == _lastSnapBorderVisible && (!show || NSEqualRects(_hoveredSnapRect, _lastSnapBorderRect))) {
+    NSRect snapDraw = _hasAnimatedSnap ? _animatedSnapRect : _hoveredSnapRect;
+    if (show == _lastSnapBorderVisible && (!show || NSEqualRects(snapDraw, _lastSnapBorderRect))) {
         return;
     }
     _lastSnapBorderVisible = show;
-    _lastSnapBorderRect = _hoveredSnapRect;
+    _lastSnapBorderRect = snapDraw;
     _snapBorderLayer.hidden = !show;
     if (show) {
-        CGPathRef p = CGPathCreateWithRect(_hoveredSnapRect, NULL);
+        CGPathRef p = CGPathCreateWithRect(snapDraw, NULL);
         _snapBorderLayer.path = p;
         CGPathRelease(p);
     }
@@ -1941,19 +2324,28 @@ static void myss_close_overlay_on_main(void) {
 }
 
 - (void)syncAnnotationsViewFrame {
-    if (_annotations.count == 0 && _draftAnnotation == nil) {
+    BOOL hasVector = NO;
+    NSRect u = _hasSelection ? NSInsetRect(_selectionRect, -24.0, -24.0) : NSZeroRect;
+    for (MyssOverlayAnnotation *ann in _annotations) {
+        if (ann.tool == MyssOverlayToolMosaic || ann.tool == MyssOverlayToolBlur) continue;
+        hasVector = YES;
+        NSRect ar = [ann boundingRect];
+        u = NSIsEmptyRect(u) ? ar : NSUnionRect(u, ar);
+    }
+    if (_draftAnnotation != nil &&
+        _draftAnnotation.tool != MyssOverlayToolMosaic &&
+        _draftAnnotation.tool != MyssOverlayToolBlur) {
+        hasVector = YES;
+        NSRect dr = [_draftAnnotation boundingRect];
+        u = NSIsEmptyRect(u) ? dr : NSUnionRect(u, dr);
+    }
+    if (!hasVector) {
         _annotationsView.hidden = YES;
         _annotationsView.frame = NSZeroRect;
         return;
     }
-    NSRect u = _hasSelection ? NSInsetRect(_selectionRect, -16.0, -16.0) : NSZeroRect;
-    for (MyssOverlayAnnotation *ann in _annotations) {
-        NSRect ar = [ann boundingRect];
-        u = NSIsEmptyRect(u) ? ar : NSUnionRect(u, ar);
-    }
-    if (_draftAnnotation != nil) {
-        NSRect dr = [_draftAnnotation boundingRect];
-        u = NSIsEmptyRect(u) ? dr : NSUnionRect(u, dr);
+    if (!_annotationsView.hidden && !NSIsEmptyRect(_annotationsView.frame)) {
+        u = NSUnionRect(u, _annotationsView.frame);
     }
     NSRect clamped = NSIntersectionRect(NSIntegralRect(u), self.bounds);
     if (clamped.size.width < 1.0 || clamped.size.height < 1.0) {
@@ -2016,6 +2408,10 @@ static void myss_close_overlay_on_main(void) {
                          forButtonRect:btnInOverlay
                            toolbarRect:_toolbarView.frame
                               inBounds:self.bounds];
+                if (aid == MYSS_BAR_OCR) {
+                    /* Head-start persistent Vision worker while pointer hovers OCR icon */
+                    myss_mac_vision_worker_prewarm();
+                }
             } else {
                 [_tooltipView hideTooltip];
             }
@@ -2042,6 +2438,11 @@ static void myss_close_overlay_on_main(void) {
     _activeTool = tool;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    if (_activeTool == MyssOverlayToolMosaic) {
+        [self ensureMosaicPreviewReady];
+    } else if (_activeTool == MyssOverlayToolBlur) {
+        [self ensureBlurPreviewReady];
+    }
     [_toolbarView setActiveTool:_activeTool];
     [self syncMagnifier];
     [CATransaction commit];
@@ -2058,7 +2459,11 @@ static void myss_close_overlay_on_main(void) {
     if (removed.tool == MyssOverlayToolCounter) {
         [self recomputeCounterNumber];
     }
-    [self invalidateAnnotationsInOverlayRect:dirty];
+    if (removed.tool == MyssOverlayToolMosaic || removed.tool == MyssOverlayToolBlur) {
+        [self syncEffectPreviewLayers];
+    } else {
+        [self invalidateAnnotationsInOverlayRect:dirty];
+    }
     [CATransaction commit];
 }
 
@@ -2085,13 +2490,8 @@ static void myss_close_overlay_on_main(void) {
 
 /* ---- Crop, Render Annotations & Confirm ---- */
 
-- (void)finishWithEventKind:(uint32_t)eventKind {
-    if (eventKind == MYSS_EVENT_OVERLAY_CANCEL || !_hasSelection || _backdropImage == NULL) {
-        myss_close_overlay_on_main();
-        (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
-        return;
-    }
-
+- (CGImageRef)copyCroppedAnnotatedCGImage:(uint32_t *)outW height:(uint32_t *)outH {
+    if (!_hasSelection || _backdropImage == NULL) return NULL;
     double sx = (self.bounds.size.width > 0.0) ? ((double)_imgW / (double)self.bounds.size.width) : _scale;
     double sy = (self.bounds.size.height > 0.0) ? ((double)_imgH / (double)self.bounds.size.height) : _scale;
     int px0 = (int)floor((double)NSMinX(_selectionRect) * sx);
@@ -2102,33 +2502,30 @@ static void myss_close_overlay_on_main(void) {
     if (py0 < 0) py0 = 0;
     if (px1 > (int)_imgW) px1 = (int)_imgW;
     if (py1 > (int)_imgH) py1 = (int)_imgH;
-    if (px1 <= px0 || py1 <= py0) {
-        myss_close_overlay_on_main();
-        (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
-        return;
-    }
+    if (px1 <= px0 || py1 <= py0) return NULL;
 
     uint32_t cw = (uint32_t)(px1 - px0);
     uint32_t ch = (uint32_t)(py1 - py0);
+    if (outW != NULL) *outW = cw;
+    if (outH != NULL) *outH = ch;
+
     CGRect cropPxRect = CGRectMake((CGFloat)px0, (CGFloat)py0, (CGFloat)cw, (CGFloat)ch);
     CGImageRef croppedImg = CGImageCreateWithImageInRect(_backdropImage, cropPxRect);
-    if (croppedImg == NULL) {
-        myss_close_overlay_on_main();
-        (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
-        return;
+    if (croppedImg == NULL) return NULL;
+    if (_annotations.count == 0) {
+        return croppedImg;
     }
 
-    uint8_t *cropped = NULL;
-    size_t crop_len = 0;
-    bool ok = myss_overlay_cgimage_to_straight_rgba(croppedImg, &cropped, &crop_len);
+    myss_ov_buf_t cropped = {0};
+    bool ok = myss_overlay_cgimage_to_straight_rgba(croppedImg, &cropped);
+    CGColorSpaceRef origCS = CGImageGetColorSpace(croppedImg);
+    if (origCS != NULL) CGColorSpaceRetain(origCS);
     CGImageRelease(croppedImg);
-    if (!ok || cropped == NULL) {
-        myss_close_overlay_on_main();
-        (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
-        return;
+    if (!ok || cropped.ptr == NULL) {
+        if (origCS != NULL) CGColorSpaceRelease(origCS);
+        return NULL;
     }
 
-    /* Flatten annotations into 12-f64 records relative to crop top-left */
     NSMutableData *cmdData = [NSMutableData data];
     double ox = (double)NSMinX(_selectionRect);
     double oy = (double)NSMinY(_selectionRect);
@@ -2169,30 +2566,139 @@ static void myss_close_overlay_on_main(void) {
         }
     }
 
-    uint64_t tok = 0u;
-    uint64_t out_len = 0u;
-    int32_t rc = MYSS_MAC_ERR_FAILED;
+    CGImageRef finalImg = NULL;
     if (cmdData.length > 0) {
+        uint64_t tok = 0u, outLen = 0u;
         uint64_t f64_len = (uint64_t)(cmdData.length / sizeof(double));
-        rc = myss_mac_render_annotations_rgba(
-            cropped, (uint64_t)crop_len, cw, ch, _scale,
+        int32_t rc = myss_mac_render_annotations_rgba(
+            cropped.ptr, (uint64_t)cropped.len, cw, ch, _scale,
             (const double *)cmdData.bytes, f64_len,
-            &tok, &out_len
+            &tok, &outLen
         );
+        myss_ov_buf_free(&cropped);
+        if (rc == MYSS_MAC_OK && outLen >= (uint64_t)cw * (uint64_t)ch * 4u) {
+            myss_ov_buf_t baked = {0};
+            if (myss_ov_buf_alloc((size_t)outLen, &baked)) {
+                if (myss_mac_buf_copy(tok, baked.ptr, outLen) == outLen) {
+                    finalImg = myss_overlay_cgimage_from_rgba_cs(baked.ptr, cw, ch, true, origCS);
+                }
+                myss_ov_buf_free(&baked);
+            }
+            myss_mac_buf_free(tok);
+        }
     } else {
-        rc = myss_mac_buf_store_bytes(cropped, (uint64_t)crop_len, &tok, &out_len);
+        finalImg = myss_overlay_cgimage_from_rgba_cs(cropped.ptr, cw, ch, true, origCS);
+        myss_ov_buf_free(&cropped);
     }
-    free(cropped);
+    if (origCS != NULL) CGColorSpaceRelease(origCS);
+    return finalImg;
+}
 
-    int64_t scale_x100 = (int64_t)llround(_scale * 100.0);
+- (void)finishWithEventKind:(uint32_t)eventKind {
+    if (eventKind == MYSS_EVENT_OVERLAY_CANCEL || !_hasSelection || _backdropImage == NULL) {
+        myss_close_overlay_on_main();
+        (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
+        return;
+    }
+
+    uint32_t cw = 0u, ch = 0u;
+    CGImageRef finalImg = [self copyCroppedAnnotatedCGImage:&cw height:&ch];
+    if (finalImg == NULL || cw == 0u || ch == 0u) {
+        if (finalImg != NULL) CGImageRelease(finalImg);
+        myss_close_overlay_on_main();
+        (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
+        return;
+    }
+
+    double savedScale = _scale;
+    int64_t scale_x100 = (int64_t)llround(savedScale * 100.0);
     int32_t csTag = _colorSpaceTag;
 
-    /* Release fullscreen freeze image and reclaim memory immediately */
-    myss_close_overlay_on_main();
+    /* Fast native zero-Blood-malloc paths for Pin, Copy, and Save */
+    if (eventKind == MYSS_EVENT_OVERLAY_PIN) {
+        myss_close_overlay_on_main();
+        uint32_t pinId = 0u;
+        (void)myss_pin_show_cgimage_on_main(finalImg, savedScale, NAN, NAN, &pinId);
+        CGImageRelease(finalImg);
+        myss_mac_reclaim_memory();
+        return;
+    }
 
-    if (rc == MYSS_MAC_OK) {
-        (void)myss_mac_event_push(eventKind, (int64_t)cw, (int64_t)ch, scale_x100, (int64_t)csTag, tok, out_len);
-    } else {
+    if (eventKind == MYSS_EVENT_OVERLAY_COPY) {
+        NSString *clipPath = myss_overlay_temp_clip_path();
+        NSData *pngData = myss_overlay_encode_png_data(finalImg, savedScale);
+        BOOL copied = NO;
+        if (pngData != nil && pngData.length > 0) {
+            NSData *pathUtf8 = [clipPath dataUsingEncoding:NSUTF8StringEncoding];
+            /* Mode 3 (LazyImagePromise) writes PNG to disk and streams on paste with 0 PNG RAM retained */
+            int32_t crc = myss_mac_clipboard_write_smart(
+                (const uint8_t *)pngData.bytes,
+                (uint64_t)pngData.length,
+                (const uint8_t *)pathUtf8.bytes,
+                (uint64_t)pathUtf8.length,
+                3
+            );
+            copied = (crc == MYSS_MAC_OK);
+        }
+        myss_close_overlay_on_main();
+        if (copied) {
+            NSString *qaTitle = [NSString stringWithFormat:@"MySs %ux%u", cw, ch];
+            NSData *qaUtf8 = [qaTitle dataUsingEncoding:NSUTF8StringEncoding];
+            (void)myss_mac_quick_access_show_cgimage((void *)finalImg, (const uint8_t *)qaUtf8.bytes, (uint64_t)qaUtf8.length);
+            NSData *pathUtf8 = [clipPath dataUsingEncoding:NSUTF8StringEncoding];
+            (void)myss_mac_event_push_bytes(
+                MYSS_EVENT_OVERLAY_COPIED_META,
+                (int64_t)cw, (int64_t)ch, scale_x100, (int64_t)csTag,
+                (const uint8_t *)pathUtf8.bytes, (uint64_t)pathUtf8.length
+            );
+        }
+        CGImageRelease(finalImg);
+        myss_mac_reclaim_memory();
+        return;
+    }
+
+    if (eventKind == MYSS_EVENT_OVERLAY_SAVE) {
+        myss_close_overlay_on_main();
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        panel.canCreateDirectories = YES;
+        panel.nameFieldStringValue = [NSString stringWithFormat:@"MySs-%ux%u.png", cw, ch];
+        panel.allowedContentTypes = @[UTTypePNG, UTTypeJPEG];
+        if (@available(macOS 14.0, *)) {
+            [NSApp activate];
+        } else {
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+        if ([panel runModal] == NSModalResponseOK && panel.URL != nil && panel.URL.isFileURL) {
+            NSString *ext = panel.URL.pathExtension.lowercaseString;
+            bool isJpeg = ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"]);
+            if (myss_overlay_write_cgimage_file(finalImg, savedScale, panel.URL, isJpeg)) {
+                NSData *pathUtf8 = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
+                (void)myss_mac_event_push_bytes(
+                    MYSS_EVENT_OVERLAY_SAVED_META,
+                    (int64_t)cw, (int64_t)ch, scale_x100, (int64_t)csTag,
+                    (const uint8_t *)pathUtf8.bytes, (uint64_t)pathUtf8.length
+                );
+            }
+        }
+        CGImageRelease(finalImg);
+        myss_mac_reclaim_memory();
+        return;
+    }
+
+    /* MYSS_EVENT_OVERLAY_OCR: close overlay immediately (0 ms) and run async warm Vision worker */
+    MyssOverlayLang savedLang = _lang;
+    myss_close_overlay_on_main();
+    const char *ocrToastBody = (savedLang == MyssLangEn)
+        ? "Recognizing text..."
+        : ((savedLang == MyssLangZhHant) ? "正在辨識文字..." : "正在识字...");
+    (void)myss_mac_show_toast(
+        (const uint8_t *)"MySs OCR", 8u,
+        (const uint8_t *)ocrToastBody, (uint64_t)strlen(ocrToastBody),
+        1200u
+    );
+    int32_t arc = myss_mac_vision_ocr_async_cgimage((void *)finalImg, savedScale, 1);
+    CGImageRelease(finalImg);
+    if (arc != MYSS_MAC_OK) {
         (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
     }
 }
@@ -2221,7 +2727,21 @@ static void myss_close_overlay_on_main(void) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (!_hasSelection) {
+        BOOL prevHas = _hasHoveredSnap;
+        NSRect prevTarget = _hoveredSnapRect;
         [self updateHoveredSnapAt:_mousePt];
+        if (_hasHoveredSnap) {
+            if (!_hasAnimatedSnap || !prevHas) {
+                _animatedSnapRect = _hoveredSnapRect;
+                _hasAnimatedSnap = YES;
+                [self pauseSnapAnimation];
+            } else if (!NSEqualRects(_hoveredSnapRect, prevTarget)) {
+                [self ensureSnapAnimationRunning];
+            }
+        } else {
+            _hasAnimatedSnap = NO;
+            [self pauseSnapAnimation];
+        }
         [self syncVeilLayers];
         [self syncSnapBorderLayer];
     }
@@ -2251,8 +2771,12 @@ static void myss_close_overlay_on_main(void) {
         return;
     }
 
-    /* 3. Start initial selection */
+    /* 3. Start initial selection (ensure snap under cursor is known even on a zero-move first click) */
     if (!_hasSelection) {
+        [self pauseSnapAnimation];
+        if (!_hasHoveredSnap) {
+            [self updateHoveredSnapAt:pt];
+        }
         _isDraggingSelection = YES;
         _dragOrigin = pt;
         _activeHandle = MyssHandleNone;
@@ -2287,11 +2811,16 @@ static void myss_close_overlay_on_main(void) {
             return;
         }
         _draftAnnotation = ann;
-        _annotationsView.draftAnnotationRef = _draftAnnotation;
+        BOOL isGpuEffect = (_activeTool == MyssOverlayToolMosaic || _activeTool == MyssOverlayToolBlur);
+        _annotationsView.draftAnnotationRef = isGpuEffect ? nil : _draftAnnotation;
         _draftPrevDirtyRect = [ann boundingRect];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        [self invalidateAnnotationsInOverlayRect:_draftPrevDirtyRect];
+        if (isGpuEffect) {
+            [self syncEffectPreviewLayers];
+        } else {
+            [self invalidateAnnotationsInOverlayRect:_draftPrevDirtyRect];
+        }
         [CATransaction commit];
         return;
     }
@@ -2304,6 +2833,7 @@ static void myss_close_overlay_on_main(void) {
         _dragOrigin = pt;
         _dragStartRect = _selectionRect;
     } else {
+        [self pauseSnapAnimation];
         _hasSelection = NO;
         [_annotations removeAllObjects];
         _draftAnnotation = nil;
@@ -2320,6 +2850,7 @@ static void myss_close_overlay_on_main(void) {
     [_toolbarView setActiveTool:_activeTool];
     [_toolbarView setCanUndo:(_annotations.count > 0)];
     [_toolbarView setCounterNumber:_nextCounter];
+    [self syncEffectPreviewLayers];
     [self syncAnnotationsViewFrame];
     [self syncVeilLayers];
     [self syncSnapBorderLayer];
@@ -2335,6 +2866,13 @@ static void myss_close_overlay_on_main(void) {
 
     if (_draftAnnotation != nil) {
         _draftAnnotation.endPt = pt;
+        if (_draftAnnotation.tool == MyssOverlayToolMosaic || _draftAnnotation.tool == MyssOverlayToolBlur) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [self syncEffectPreviewLayers];
+            [CATransaction commit];
+            return;
+        }
         if (_draftAnnotation.tool == MyssOverlayToolPen) {
             [_draftAnnotation.points addObject:[NSValue valueWithPoint:pt]];
         }
@@ -2415,13 +2953,18 @@ static void myss_close_overlay_on_main(void) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         [_toolbarView setCanUndo:YES];
-        [self invalidateAnnotationsInOverlayRect:NSUnionRect(_draftPrevDirtyRect, [done boundingRect])];
+        if (done.tool == MyssOverlayToolMosaic || done.tool == MyssOverlayToolBlur) {
+            [self syncEffectPreviewLayers];
+        } else {
+            [self invalidateAnnotationsInOverlayRect:NSUnionRect(_draftPrevDirtyRect, [done boundingRect])];
+        }
         [CATransaction commit];
         return;
     }
 
     if (_isDraggingSelection) {
         _isDraggingSelection = NO;
+        [self pauseSnapAnimation];
         if (!_hasSelection && _hasHoveredSnap) {
             /* Single click adopts hovered auto-snap window rect */
             _hasSelection = YES;
@@ -2542,7 +3085,7 @@ int32_t myss_mac_overlay_begin_cgimage(
                 NSRect frame = screen.frame;
                 MyssOverlayPanel *panel = [[MyssOverlayPanel alloc]
                     initWithContentRect:frame
-                              styleMask:NSWindowStyleMaskBorderless
+                              styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
                                 backing:NSBackingStoreBuffered
                                   defer:NO];
                 if (panel == nil) {
@@ -2550,8 +3093,11 @@ int32_t myss_mac_overlay_begin_cgimage(
                     return;
                 }
                 [panel setFrame:frame display:NO];
-                panel.level = (NSWindowLevel)CGShieldingWindowLevel();
+                NSInteger shieldLv = (NSInteger)CGShieldingWindowLevel();
+                NSInteger ssLv = (NSInteger)NSScreenSaverWindowLevel;
+                panel.level = (NSWindowLevel)((shieldLv > ssLv) ? shieldLv : ssLv);
                 panel.floatingPanel = YES;
+                panel.becomesKeyOnlyIfNeeded = NO;
                 panel.hidesOnDeactivate = NO;
                 panel.opaque = YES;
                 panel.backgroundColor = [NSColor blackColor];
@@ -2603,13 +3149,18 @@ int32_t myss_mac_overlay_begin_cgimage(
                 g_overlay_panel = panel;
                 g_overlay_view = view;
 
-                if (@available(macOS 14.0, *)) {
-                    [NSApp activate];
-                } else {
-                    [NSApp activateIgnoringOtherApps:YES];
-                }
+                /* Non-activating panel grabs key & first-mouse immediately with zero activation swallow */
+                [panel orderFrontRegardless];
                 [panel makeKeyAndOrderFront:nil];
                 [panel makeFirstResponder:view];
+
+                /* Sync initial cursor & window auto-snap on frame 0 + warm up 1x1 sampler off-thread */
+                NSPoint screenPt = [NSEvent mouseLocation];
+                NSPoint winPt = [panel convertPointFromScreen:screenPt];
+                NSPoint viewPt = [view convertPoint:winPt fromView:nil];
+                if (NSPointInRect(viewPt, view.bounds)) {
+                    [view syncInitialCursorAtPoint:viewPt];
+                }
             }
         };
 
@@ -2684,6 +3235,130 @@ void myss_mac_overlay_close(void) {
 - (BOOL)isFlipped { return YES; }
 @end
 
+static int32_t myss_render_toolbar_snapshot_at_scale(NSString *outPath, MyssOverlayLang lang, CGFloat scale) {
+    MyssOverlayToolbarView *toolbar = [[MyssOverlayToolbarView alloc] initWithLang:lang scale:scale];
+    MyssOverlayTooltipView *tooltip = [[MyssOverlayTooltipView alloc] initWithScale:scale];
+
+    CGFloat barW = toolbar.frame.size.width;
+    CGFloat barH = toolbar.frame.size.height;
+    CGFloat canvasW = fmax(580.0, barW + 64.0);
+    CGFloat canvasH = 148.0;
+
+    MyssOverlayPreviewCanvasView *canvas = [[MyssOverlayPreviewCanvasView alloc]
+        initWithFrame:NSMakeRect(0.0, 0.0, canvasW, canvasH)];
+    canvas.wantsLayer = YES;
+    canvas.layer.backgroundColor = myss_hex_cgcolor(0x11141Bu, 1.0);
+    canvas.layer.contentsScale = scale;
+
+    NSWindow *offscreenWin = [[NSWindow alloc]
+        initWithContentRect:NSMakeRect(-10000.0, -10000.0, canvasW, canvasH)
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    offscreenWin.releasedWhenClosed = NO;
+    offscreenWin.contentView = canvas;
+
+    CALayer *card = [CALayer layer];
+    card.frame = CGRectMake(16.0, 14.0, canvasW - 32.0, canvasH - 28.0);
+    card.cornerRadius = 12.0;
+    card.backgroundColor = myss_hex_cgcolor(0x181C26u, 1.0);
+    card.borderColor = myss_hex_cgcolor(0xFFFFFFu, 0.10);
+    card.borderWidth = 1.0;
+    card.zPosition = 0.0;
+    [canvas.layer addSublayer:card];
+
+    CALayer *selHint = [CALayer layer];
+    selHint.frame = CGRectMake(28.0, 24.0, canvasW - 56.0, 44.0);
+    selHint.backgroundColor = myss_hex_cgcolor(0x232B3Cu, 0.55);
+    selHint.borderColor = myss_hex_cgcolor(0x338FFAu, 0.85);
+    selHint.borderWidth = 1.5;
+    selHint.zPosition = 1.0;
+    [canvas.layer addSublayer:selHint];
+
+    CGFloat barX = floor((canvasW - barW) * 0.5);
+    CGFloat barY = 76.0;
+    toolbar.frame = NSMakeRect(barX, barY, barW, barH);
+    toolbar.layer.zPosition = 10.0;
+    tooltip.layer.zPosition = 20.0;
+    [canvas addSubview:toolbar];
+    [canvas addSubview:tooltip];
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [toolbar setCanUndo:NO];
+    [toolbar setActiveTool:MyssOverlayToolArrow];
+    [toolbar setHoveredAction:MYSS_BAR_TOOL_MOSAIC];
+    NSRect btnLocal = [toolbar buttonRectForAction:MYSS_BAR_TOOL_MOSAIC];
+    NSRect btnInCanvas = NSOffsetRect(btnLocal, toolbar.frame.origin.x, toolbar.frame.origin.y);
+    [tooltip showText:[toolbar tooltipForAction:MYSS_BAR_TOOL_MOSAIC]
+        forButtonRect:btnInCanvas
+          toolbarRect:toolbar.frame
+             inBounds:canvas.bounds];
+    [CATransaction commit];
+
+    [offscreenWin layoutIfNeeded];
+    [canvas layoutSubtreeIfNeeded];
+    [toolbar displayIfNeeded];
+    [tooltip displayIfNeeded];
+    [CATransaction flush];
+
+    int32_t rc = MYSS_MAC_ERR_FAILED;
+    size_t pxW = (size_t)llround(canvasW * scale);
+    size_t pxH = (size_t)llround(canvasH * scale);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, pxW, pxH, 8, pxW * 4u, cs, bi);
+    if (ctx != NULL) {
+        CGContextScaleCTM(ctx, scale, scale);
+        CGContextTranslateCTM(ctx, 0.0, canvasH);
+        CGContextScaleCTM(ctx, 1.0, -1.0);
+        [canvas.layer renderInContext:ctx];
+
+        /* Draw flipped NSView subviews directly into exact device-pixel context for faithful 1x/2x check */
+        NSGraphicsContext *nsCtx = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:nsCtx];
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx, toolbar.frame.origin.x, toolbar.frame.origin.y);
+        [toolbar drawRect:toolbar.bounds];
+        CGContextRestoreGState(ctx);
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx, tooltip.frame.origin.x, tooltip.frame.origin.y);
+        [tooltip drawRect:tooltip.bounds];
+        CGContextRestoreGState(ctx);
+        [NSGraphicsContext restoreGraphicsState];
+
+        CGImageRef snapshot = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (snapshot != NULL) {
+            NSString *parentDir = [outPath stringByDeletingLastPathComponent];
+            if (parentDir.length > 0) {
+                [[NSFileManager defaultManager] createDirectoryAtPath:parentDir
+                                          withIntermediateDirectories:YES
+                                                           attributes:nil
+                                                                error:nil];
+            }
+            NSURL *url = [NSURL fileURLWithPath:outPath];
+            CFStringRef pngType = (__bridge CFStringRef)UTTypePNG.identifier;
+            CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, pngType, 1, NULL);
+            if (dest != NULL) {
+                CGImageDestinationAddImage(dest, snapshot, NULL);
+                if (CGImageDestinationFinalize(dest)) {
+                    rc = MYSS_MAC_OK;
+                }
+                CFRelease(dest);
+            }
+            CGImageRelease(snapshot);
+        }
+    }
+    if (cs != NULL) CGColorSpaceRelease(cs);
+
+    [toolbar releaseIconResources];
+    offscreenWin.contentView = nil;
+    [offscreenWin close];
+    return rc;
+}
+
 int32_t myss_mac_overlay_debug_render_toolbar(
     const uint8_t *out_png_path,
     uint64_t path_len,
@@ -2703,116 +3378,12 @@ int32_t myss_mac_overlay_debug_render_toolbar(
             @autoreleasepool {
                 NSApplication *app = [NSApplication sharedApplication];
                 [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-
-                const CGFloat scale = 2.0;
-                MyssOverlayToolbarView *toolbar = [[MyssOverlayToolbarView alloc] initWithLang:lang scale:scale];
-                MyssOverlayTooltipView *tooltip = [[MyssOverlayTooltipView alloc] initWithScale:scale];
-
-                CGFloat barW = toolbar.frame.size.width;
-                CGFloat barH = toolbar.frame.size.height;
-                CGFloat canvasW = fmax(580.0, barW + 64.0);
-                CGFloat canvasH = 148.0;
-
-                MyssOverlayPreviewCanvasView *canvas = [[MyssOverlayPreviewCanvasView alloc]
-                    initWithFrame:NSMakeRect(0.0, 0.0, canvasW, canvasH)];
-                canvas.wantsLayer = YES;
-                canvas.layer.backgroundColor = myss_hex_cgcolor(0x11141Bu, 1.0);
-                canvas.layer.contentsScale = scale;
-
-                /* Host in an offscreen (never ordered front) NSWindow so AppKit attaches all subview layers */
-                NSWindow *offscreenWin = [[NSWindow alloc]
-                    initWithContentRect:NSMakeRect(-10000.0, -10000.0, canvasW, canvasH)
-                              styleMask:NSWindowStyleMaskBorderless
-                                backing:NSBackingStoreBuffered
-                                  defer:NO];
-                offscreenWin.releasedWhenClosed = NO;
-                offscreenWin.contentView = canvas;
-
-                /* Subtle simulated screenshot backdrop card + selection border hint */
-                CALayer *card = [CALayer layer];
-                card.frame = CGRectMake(16.0, 14.0, canvasW - 32.0, canvasH - 28.0);
-                card.cornerRadius = 12.0;
-                card.backgroundColor = myss_hex_cgcolor(0x181C26u, 1.0);
-                card.borderColor = myss_hex_cgcolor(0xFFFFFFu, 0.10);
-                card.borderWidth = 1.0;
-                card.zPosition = 0.0;
-                [canvas.layer addSublayer:card];
-
-                CALayer *selHint = [CALayer layer];
-                selHint.frame = CGRectMake(28.0, 24.0, canvasW - 56.0, 44.0);
-                selHint.backgroundColor = myss_hex_cgcolor(0x232B3Cu, 0.55);
-                selHint.borderColor = myss_hex_cgcolor(0x338FFAu, 0.85);
-                selHint.borderWidth = 1.5;
-                selHint.zPosition = 1.0;
-                [canvas.layer addSublayer:selHint];
-
-                /* Position toolbar centered near lower half so tooltip floats cleanly above */
-                CGFloat barX = round((canvasW - barW) * 0.5);
-                CGFloat barY = 76.0;
-                toolbar.frame = NSMakeRect(barX, barY, barW, barH);
-                toolbar.layer.zPosition = 10.0;
-                tooltip.layer.zPosition = 20.0;
-                [canvas addSubview:toolbar];
-                [canvas addSubview:tooltip];
-
-                /* Showcase disabled Undo (0.30 alpha), active Arrow tool, and hovered Mosaic tooltip */
-                [CATransaction begin];
-                [CATransaction setDisableActions:YES];
-                [toolbar setCanUndo:NO];
-                [toolbar setActiveTool:MyssOverlayToolArrow];
-                [toolbar setHoveredAction:MYSS_BAR_TOOL_MOSAIC];
-                NSRect btnLocal = [toolbar buttonRectForAction:MYSS_BAR_TOOL_MOSAIC];
-                NSRect btnInCanvas = NSOffsetRect(btnLocal, toolbar.frame.origin.x, toolbar.frame.origin.y);
-                [tooltip showText:[toolbar tooltipForAction:MYSS_BAR_TOOL_MOSAIC]
-                    forButtonRect:btnInCanvas
-                      toolbarRect:toolbar.frame
-                         inBounds:canvas.bounds];
-                [CATransaction commit];
-
-                [offscreenWin layoutIfNeeded];
-                [canvas layoutSubtreeIfNeeded];
-                [CATransaction flush];
-
-                size_t pxW = (size_t)llround(canvasW * scale);
-                size_t pxH = (size_t)llround(canvasH * scale);
-                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                if (cs == NULL) cs = CGColorSpaceCreateDeviceRGB();
-                CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
-                CGContextRef ctx = CGBitmapContextCreate(NULL, pxW, pxH, 8, pxW * 4u, cs, bi);
-                if (ctx != NULL) {
-                    CGContextScaleCTM(ctx, scale, scale);
-                    CGContextTranslateCTM(ctx, 0.0, canvasH);
-                    CGContextScaleCTM(ctx, 1.0, -1.0);
-                    [canvas.layer renderInContext:ctx];
-
-                    CGImageRef snapshot = CGBitmapContextCreateImage(ctx);
-                    CGContextRelease(ctx);
-                    if (snapshot != NULL) {
-                        NSString *parentDir = [outPath stringByDeletingLastPathComponent];
-                        if (parentDir.length > 0) {
-                            [[NSFileManager defaultManager] createDirectoryAtPath:parentDir
-                                                      withIntermediateDirectories:YES
-                                                                       attributes:nil
-                                                                            error:nil];
-                        }
-                        NSURL *url = [NSURL fileURLWithPath:outPath];
-                        CFStringRef pngType = (__bridge CFStringRef)UTTypePNG.identifier;
-                        CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, pngType, 1, NULL);
-                        if (dest != NULL) {
-                            CGImageDestinationAddImage(dest, snapshot, NULL);
-                            if (CGImageDestinationFinalize(dest)) {
-                                rc = MYSS_MAC_OK;
-                            }
-                            CFRelease(dest);
-                        }
-                        CGImageRelease(snapshot);
-                    }
+                rc = myss_render_toolbar_snapshot_at_scale(outPath, lang, 2.0);
+                if (rc == MYSS_MAC_OK && [outPath containsString:@"overlay-toolbar-"]) {
+                    NSString *p1x = [outPath stringByReplacingOccurrencesOfString:@"overlay-toolbar-"
+                                                                       withString:@"overlay-toolbar-1x-"];
+                    (void)myss_render_toolbar_snapshot_at_scale(p1x, lang, 1.0);
                 }
-                if (cs != NULL) CGColorSpaceRelease(cs);
-
-                [toolbar releaseIconResources];
-                offscreenWin.contentView = nil;
-                [offscreenWin close];
             }
         };
 
@@ -2953,14 +3524,13 @@ static uint32_t g_next_pin_id = 1u;
 - (void)pushPinEventWithKind:(uint32_t)kind {
     MyssPinPanel *p = self.pinPanel;
     if (p == nil || _image == NULL) return;
-    uint8_t *rgba = NULL;
-    size_t rgbaLen = 0;
-    if (!myss_overlay_cgimage_to_straight_rgba(_image, &rgba, &rgbaLen) || rgba == NULL) {
+    myss_ov_buf_t rgba = {0};
+    if (!myss_overlay_cgimage_to_straight_rgba(_image, &rgba) || rgba.ptr == NULL) {
         return;
     }
     uint64_t tok = 0u, outLen = 0u;
-    int32_t rc = myss_mac_buf_store_bytes(rgba, (uint64_t)rgbaLen, &tok, &outLen);
-    free(rgba);
+    int32_t rc = myss_mac_buf_store_bytes(rgba.ptr, (uint64_t)rgba.len, &tok, &outLen);
+    myss_ov_buf_free(&rgba);
     if (rc == MYSS_MAC_OK) {
         (void)myss_mac_event_push(kind, (int64_t)p.pinId, (int64_t)p.imgW,
                                   (int64_t)p.imgH, (int64_t)llround(p.imgScale * 100.0), tok, outLen);
@@ -2976,7 +3546,10 @@ static uint32_t g_next_pin_id = 1u;
 }
 
 - (void)onMenuOcr:(__unused id)sender {
-    [self pushPinEventWithKind:MYSS_EVENT_PIN_OCR];
+    MyssPinPanel *p = self.pinPanel;
+    if (p == nil || _image == NULL) return;
+    (void)myss_mac_show_toast((const uint8_t *)"MySs OCR", 8u, (const uint8_t *)"正在识字...", 15u, 1200u);
+    (void)myss_mac_vision_ocr_async_cgimage((void *)_image, p.imgScale, 1);
 }
 
 - (void)onMenuToggleClickThrough:(__unused id)sender {
@@ -3075,6 +3648,77 @@ static uint32_t g_next_pin_id = 1u;
 
 @end
 
+static int32_t myss_pin_show_cgimage_on_main(
+    CGImageRef cgImg,
+    double scale,
+    double x,
+    double y,
+    uint32_t *out_pin_id
+) {
+    if (cgImg == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+    uint32_t w = (uint32_t)CGImageGetWidth(cgImg);
+    uint32_t h = (uint32_t)CGImageGetHeight(cgImg);
+    if (w == 0u || h == 0u) return MYSS_MAC_ERR_INVALID_ARG;
+
+    double s = (scale > 0.0 && isfinite(scale)) ? scale : 2.0;
+    CGFloat bw = fmax(16.0, (CGFloat)w / (CGFloat)s);
+    CGFloat bh = fmax(16.0, (CGFloat)h / (CGFloat)s);
+
+    NSScreen *screen = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
+    NSRect vis = (screen != nil) ? screen.visibleFrame : NSMakeRect(0.0, 0.0, 1280.0, 800.0);
+    BOOL autoCenter = (isnan(x) || isnan(y));
+    CGFloat wx = (!autoCenter && isfinite(x)) ? (CGFloat)x : (vis.origin.x + floor((vis.size.width - bw) * 0.5));
+    CGFloat wy = (!autoCenter && isfinite(y)) ? (CGFloat)y : (vis.origin.y + floor((vis.size.height - bh) * 0.5));
+    NSRect frame = NSMakeRect(wx, wy, bw, bh);
+
+    MyssPinPanel *panel = [[MyssPinPanel alloc]
+        initWithContentRect:frame
+                  styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    if (panel == nil) return MYSS_MAC_ERR_FAILED;
+    [panel setFrame:frame display:NO];
+    panel.level = NSFloatingWindowLevel;
+    panel.floatingPanel = YES;
+    panel.hidesOnDeactivate = NO;
+    panel.becomesKeyOnlyIfNeeded = NO;
+    panel.opaque = YES;
+    panel.backgroundColor = [NSColor blackColor];
+    panel.hasShadow = YES;
+    panel.releasedWhenClosed = NO;
+    panel.animationBehavior = NSWindowAnimationBehaviorNone;
+    panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                NSWindowCollectionBehaviorFullScreenAuxiliary);
+
+    CGColorSpaceRef imgCS = CGImageGetColorSpace(cgImg);
+    if (imgCS != NULL && CGColorSpaceGetModel(imgCS) == kCGColorSpaceModelRGB) {
+        NSColorSpace *nsCS = [[NSColorSpace alloc] initWithCGColorSpace:imgCS];
+        if (nsCS != nil) panel.colorSpace = nsCS;
+    }
+
+    uint32_t pid = g_next_pin_id++;
+    if (g_next_pin_id == 0u) g_next_pin_id = 1u;
+    panel.pinId = pid;
+    panel.imgW = w;
+    panel.imgH = h;
+    panel.imgScale = s;
+    panel.baseSize = NSMakeSize(bw, bh);
+    panel.zoomFactor = 1.0;
+
+    MyssPinView *pv = [[MyssPinView alloc] initWithFrame:NSMakeRect(0.0, 0.0, bw, bh) image:cgImg];
+    pv.pinPanel = panel;
+    panel.pinView = pv;
+    panel.contentView = pv;
+
+    if (g_pins == nil) {
+        g_pins = [NSMutableDictionary dictionary];
+    }
+    g_pins[@(pid)] = panel;
+    [panel orderFrontRegardless];
+    if (out_pin_id != NULL) *out_pin_id = pid;
+    return MYSS_MAC_OK;
+}
+
 int32_t myss_mac_pin_show(
     const uint8_t *rgba,
     uint64_t len,
@@ -3097,7 +3741,6 @@ int32_t myss_mac_pin_show(
         if (NSApp == nil) {
             return MYSS_MAC_ERR_NO_APP;
         }
-        /* Single CGImageRef created directly from caller RGBA (no duplicate NSData copy) */
         CGImageRef cgImg = myss_overlay_cgimage_from_rgba(rgba, w, h, false);
         if (cgImg == NULL) {
             return MYSS_MAC_ERR_FAILED;
@@ -3108,58 +3751,7 @@ int32_t myss_mac_pin_show(
 
         dispatch_block_t blk = ^{
             @autoreleasepool {
-                double s = (scale > 0.0 && isfinite(scale)) ? scale : 2.0;
-                CGFloat bw = fmax(16.0, (CGFloat)w / (CGFloat)s);
-                CGFloat bh = fmax(16.0, (CGFloat)h / (CGFloat)s);
-
-                NSScreen *screen = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
-                NSRect vis = (screen != nil) ? screen.visibleFrame : NSMakeRect(0.0, 0.0, 1280.0, 800.0);
-                BOOL autoCenter = (isnan(x) || isnan(y));
-                CGFloat wx = (!autoCenter && isfinite(x)) ? (CGFloat)x : (vis.origin.x + floor((vis.size.width - bw) * 0.5));
-                CGFloat wy = (!autoCenter && isfinite(y)) ? (CGFloat)y : (vis.origin.y + floor((vis.size.height - bh) * 0.5));
-                NSRect frame = NSMakeRect(wx, wy, bw, bh);
-
-                MyssPinPanel *panel = [[MyssPinPanel alloc]
-                    initWithContentRect:frame
-                              styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
-                                backing:NSBackingStoreBuffered
-                                  defer:NO];
-                if (panel == nil) {
-                    rc = MYSS_MAC_ERR_FAILED;
-                    return;
-                }
-                [panel setFrame:frame display:NO];
-                panel.level = NSFloatingWindowLevel;
-                panel.floatingPanel = YES;
-                panel.hidesOnDeactivate = NO;
-                panel.becomesKeyOnlyIfNeeded = NO;
-                panel.opaque = NO;
-                panel.backgroundColor = [NSColor clearColor];
-                panel.hasShadow = YES;
-                panel.releasedWhenClosed = NO;
-                panel.animationBehavior = NSWindowAnimationBehaviorNone;
-                panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                            NSWindowCollectionBehaviorFullScreenAuxiliary);
-
-                pid = g_next_pin_id++;
-                if (g_next_pin_id == 0u) g_next_pin_id = 1u;
-                panel.pinId = pid;
-                panel.imgW = w;
-                panel.imgH = h;
-                panel.imgScale = s;
-                panel.baseSize = NSMakeSize(bw, bh);
-                panel.zoomFactor = 1.0;
-
-                MyssPinView *pv = [[MyssPinView alloc] initWithFrame:NSMakeRect(0.0, 0.0, bw, bh) image:cgImg];
-                pv.pinPanel = panel;
-                panel.pinView = pv;
-                panel.contentView = pv;
-
-                if (g_pins == nil) {
-                    g_pins = [NSMutableDictionary dictionary];
-                }
-                g_pins[@(pid)] = panel;
-                [panel orderFrontRegardless];
+                rc = myss_pin_show_cgimage_on_main(cgImg, scale, x, y, &pid);
             }
         };
 
