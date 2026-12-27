@@ -1,0 +1,173 @@
+/// Canonical domain data types shared across `myss_core`, `myss_mac`, and `myss`.
+/// Coordinates use top-left origin in logical points unless suffixed `_px` for physical pixels.
+namespace myss_core
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub w: f64
+    pub h: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct IntRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Straight (non-premultiplied) 8-bit RGBA color.
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// Display color space tag preserved across capture, sampling, and export.
+@derive(Copy, Eq, Show)
+pub enum ColorSpaceKind {
+    Srgb,
+    DisplayP3,
+    Unknown,
+}
+
+/// Owned 8-bit RGBA8 pixel buffer (tightly packed or custom row stride).
+@derive(Eq)
+pub struct PixelBuffer {
+    pub width: u32
+    pub height: u32
+    pub bytes_per_row: u32
+    pub color_space: ColorSpaceKind
+    pub scale: f64
+    pub data: Vec<u8>
+}
+
+/// All 12 MSnip annotation tools plus pointer/select mode.
+@derive(Copy, Eq, Show)
+pub enum ToolKind {
+    Select,
+    Rect,
+    Ellipse,
+    Arrow,
+    Line,
+    Pen,
+    Marker,
+    Text,
+    Counter,
+    Mosaic,
+    Blur,
+    Spotlight,
+    Crop,
+}
+
+/// Eight resize handles plus move/none for selection & annotation manipulation.
+@derive(Copy, Eq, Show)
+pub enum HandleKind {
+    None,
+    Body,
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+/// Capture invocation modes.
+@derive(Copy, Eq, Show)
+pub enum CaptureMode {
+    Area,
+    Fullscreen,
+    Window,
+    LongShot,
+    RecordGif,
+    RecordMp4,
+    Ocr,
+    Translate,
+}
+
+pub fn point(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+pub fn size(w: f64, h: f64) -> Size {
+    Size { w, h }
+}
+
+pub fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { x, y, w, h }
+}
+
+pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    Rgba { r, g, b, a }
+}
+
+pub fn pixel_buffer_blank(width: u32, height: u32, fill: Rgba, scale: f64) -> PixelBuffer {
+    let bpr = width * 4u32
+    let total = bpr.to_u64() * height.to_u64()
+    let data = Vec.with_capacity<u8>(total)
+    let pixels = width.to_u64() * height.to_u64()
+    for _ in 0..pixels {
+        data.push(fill.r)
+        data.push(fill.g)
+        data.push(fill.b)
+        data.push(fill.a)
+    }
+    PixelBuffer {
+        width,
+        height,
+        bytes_per_row: bpr,
+        color_space: .Srgb,
+        scale,
+        data,
+    }
+}
+
+pub fn pixel_at(buf: PixelBuffer, x: u32, y: u32) -> Option<Rgba> {
+    if x >= buf.width || y >= buf.height {
+        return .None
+    }
+    let off = y.to_u64() * buf.bytes_per_row.to_u64() + x.to_u64() * 4u64
+    if off + 3u64 >= buf.data.len() {
+        return .None
+    }
+    .Some(Rgba {
+        r: buf.data[off],
+        g: buf.data[off + 1u64],
+        b: buf.data[off + 2u64],
+        a: buf.data[off + 3u64],
+    })
+}
+
+pub fn set_pixel(mut buf: PixelBuffer, x: u32, y: u32, c: Rgba) -> bool {
+    if x >= buf.width || y >= buf.height {
+        return false
+    }
+    let off = y.to_u64() * buf.bytes_per_row.to_u64() + x.to_u64() * 4u64
+    if off + 3u64 >= buf.data.len() {
+        return false
+    }
+    buf.data[off] = c.r
+    buf.data[off + 1u64] = c.g
+    buf.data[off + 2u64] = c.b
+    buf.data[off + 3u64] = c.a
+    true
+}

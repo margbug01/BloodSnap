@@ -1,0 +1,7 @@
+.blood/
+dist/
+target/
+*.o
+*.dylib
+*.a
+.DS_Store

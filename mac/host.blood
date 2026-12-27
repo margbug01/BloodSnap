@@ -1,0 +1,38 @@
+/// Native macOS host service and C-ABI bindings (`namespace myss_mac`).
+namespace myss_mac
+
+@target(os: "macos")
+pub extern service MacSys {
+    fn abi_version() -> u32 = "myss_mac_abi_version"
+    fn main_screen_scale() -> f64 = "myss_mac_main_screen_scale"
+    fn has_screen_capture_permission() -> i32 = "myss_mac_has_screen_capture_permission"
+}
+
+pub service MacHost {
+    fn abi_version() -> u32
+    fn main_screen_scale() -> f64
+    fn has_screen_capture_permission() -> bool
+}
+
+pub layer MacHost.Live: MacHost needs { MacSys } {
+    fn abi_version() -> u32 {
+        if !(std.os.target() is .MacOs) { return 0u32 }
+        MacSys.abi_version()
+    }
+
+    fn main_screen_scale() -> f64 {
+        if !(std.os.target() is .MacOs) { return 2.0 }
+        MacSys.main_screen_scale()
+    }
+
+    fn has_screen_capture_permission() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MacSys.has_screen_capture_permission() != 0i32
+    }
+}
+
+pub layer MacHost.Stub: MacHost {
+    fn abi_version() -> u32 { 1u32 }
+    fn main_screen_scale() -> f64 { 2.0 }
+    fn has_screen_capture_permission() -> bool { true }
+}

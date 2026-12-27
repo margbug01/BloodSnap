@@ -1,0 +1,18 @@
+/// MySs entry point: pure Blood macOS screenshot, annotation, long-shot, OCR & translation tool.
+namespace myss
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, myss_mac.MacSys, myss_mac.MacHost.Live } {
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0u64] == "--version" {
+            let ver = myss_mac.MacHost.abi_version()
+            let scale = myss_mac.MacHost.main_screen_scale()
+            std.sys.Stdio.write_out("MySs 0.1.0 (pure Blood, macOS ABI v$ver, scale $scale)\n")?
+            return 0u8
+        }
+        let buf = myss_core.pixel_buffer_blank(2u32, 2u32, myss_core.rgba(255u8, 0u8, 0u8, 255u8), 2.0)
+        let n = buf.data.len()
+        std.sys.Stdio.write_out("MySs ready (core buffer $n bytes)\n")?
+        0u8
+    }
+}

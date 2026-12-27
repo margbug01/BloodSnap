@@ -1,0 +1,11 @@
+/// MySs main macOS application executable (`namespace myss`, entry `myss.main`).
+Package {
+    name: "myss"
+    version: "0.1.0"
+    src: "."
+    entry: "myss.main"
+    deps: [
+        Dep { name: "myss_core" }
+        Dep { name: "myss_mac", allow_ffi: true }
+    ]
+}

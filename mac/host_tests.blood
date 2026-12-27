@@ -1,0 +1,17 @@
+namespace myss_mac
+
+test "MacHost.Stub returns expected defaults" {
+    provide { MacHost.Stub } {
+        assert MacHost.abi_version() == 1u32
+        assert MacHost.main_screen_scale() == 2.0
+        assert MacHost.has_screen_capture_permission()
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live probes native macOS ABI" {
+    provide { MacSys, MacHost.Live } {
+        assert MacHost.abi_version() == 1u32
+        assert MacHost.main_screen_scale() >= 1.0
+    }
+}

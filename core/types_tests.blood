@@ -1,0 +1,10 @@
+namespace myss_core
+
+test "pixel_buffer_blank and read/write round trip" {
+    let buf = pixel_buffer_blank(4u32, 3u32, rgba(10u8, 20u8, 30u8, 255u8), 2.0)
+    assert buf.data.len() == 48u64
+    assert pixel_at(buf, 2u32, 1u32) == .Some(rgba(10u8, 20u8, 30u8, 255u8))
+    assert pixel_at(buf, 4u32, 0u32) == .None
+    assert set_pixel(mut buf, 1u32, 2u32, rgba(200u8, 150u8, 100u8, 128u8))
+    assert pixel_at(buf, 1u32, 2u32) == .Some(rgba(200u8, 150u8, 100u8, 128u8))
+}
