@@ -38,6 +38,44 @@ pub const EVENT_PIN_COPY: u32 = 30u32
 pub const EVENT_PIN_SAVE: u32 = 31u32
 pub const EVENT_PIN_OCR: u32 = 32u32
 pub const EVENT_PIN_CLOSED: u32 = 33u32
+pub const EVENT_MENU_RECORD_MP4: u32 = 7u32
+pub const EVENT_MENU_RECORD_GIF: u32 = 8u32
+pub const EVENT_MENU_TRANSLATE: u32 = 9u32
+pub const EVENT_MENU_COLLAGE: u32 = 11u32
+pub const EVENT_MENU_SHELF: u32 = 12u32
+pub const EVENT_MENU_HISTORY: u32 = 13u32
+pub const EVENT_MENU_SETTINGS: u32 = 14u32
+pub const EVENT_MENU_CHECK_UPDATE: u32 = 15u32
+pub const EVENT_LONGSHOT_AUTO: u32 = 40u32
+pub const EVENT_LONGSHOT_MANUAL: u32 = 41u32
+pub const EVENT_LONGSHOT_UNDO: u32 = 42u32
+pub const EVENT_LONGSHOT_STOP: u32 = 43u32
+pub const EVENT_LONGSHOT_COPY: u32 = 44u32
+pub const EVENT_LONGSHOT_SAVE: u32 = 45u32
+pub const EVENT_REC_STOP: u32 = 50u32
+pub const EVENT_REC_PAUSE_TOGGLE: u32 = 51u32
+pub const EVENT_REC_CANCEL: u32 = 52u32
+pub const EVENT_REC_TRIM_EXPORT: u32 = 53u32
+pub const EVENT_REC_TRIM_CLOSED: u32 = 54u32
+pub const EVENT_SSE_CHUNK: u32 = 60u32
+pub const EVENT_SSE_DONE: u32 = 61u32
+pub const EVENT_SSE_ERROR: u32 = 62u32
+pub const EVENT_TRANSLATE_SUBMIT: u32 = 70u32
+pub const EVENT_TRANSLATE_SPEAK: u32 = 71u32
+pub const EVENT_TRANSLATE_CLOSED: u32 = 72u32
+pub const EVENT_SELECTION_ACTION: u32 = 75u32
+pub const EVENT_OCR_COPY_TEXT: u32 = 80u32
+pub const EVENT_OCR_TRANSLATE: u32 = 81u32
+pub const EVENT_OCR_CLOSED: u32 = 82u32
+pub const EVENT_SETTINGS_SAVED: u32 = 85u32
+pub const EVENT_SETTINGS_CLOSED: u32 = 86u32
+pub const EVENT_COLLAGE_EXPORT: u32 = 90u32
+pub const EVENT_COLLAGE_CLOSED: u32 = 91u32
+pub const EVENT_SHELF_ITEM_COPY: u32 = 95u32
+pub const EVENT_SHELF_ITEM_DELETE: u32 = 96u32
+pub const EVENT_SHELF_CLOSED: u32 = 97u32
+pub const EVENT_HISTORY_SELECT: u32 = 100u32
+pub const EVENT_HISTORY_CLOSED: u32 = 101u32
 
 /// Annotation command kind codes for 12-`f64` flat records in `render_annotations`.
 pub const CMD_RECT: f64 = 1.0
@@ -108,6 +146,64 @@ pub struct VisionOcrResult {
     pub lines: Vec<OcrLine>
     pub barcodes: Vec<BarcodeHit>
     pub raw: str
+}
+
+@derive(Eq)
+pub struct LongShotFrame {
+    pub seq: u64
+    pub image: myss_core.PixelBuffer
+}
+
+@derive(Eq, Show)
+pub struct RecLiveOptions {
+    pub display_id: u32
+    pub bounds: myss_core.Rect
+    pub is_gif: bool
+    pub fps: u32
+    pub capture_sys_audio: bool
+    pub capture_mic: bool
+    pub out_path: str
+}
+
+@derive(Eq, Show)
+pub struct RecStopSummary {
+    pub frames: u32
+    pub duration_sec: f64
+    pub final_path: str
+}
+
+@derive(Eq, Show)
+pub struct RecExportSpec {
+    pub src_path: str
+    pub dst_path: str
+    pub trim_start_sec: f64
+    pub trim_end_sec: f64
+    pub speed_mult: f64
+    pub crop: myss_core.IntRect
+    pub to_gif: bool
+}
+
+@derive(Eq, Show)
+pub struct AxSelectionResult {
+    pub is_secure: bool
+    pub is_editable: bool
+    pub front_pid: i32
+    pub text: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct FrontmostAppInfo {
+    pub pid: i32
+    pub bundle_id: str
+}
+
+@derive(Eq)
+pub struct SsePostSpec {
+    pub stream_id: u64
+    pub url: str
+    pub auth_header: str
+    pub body: Vec<u8>
+    pub timeout_ms: u32
 }
 
 @target(os: "macos")
@@ -274,6 +370,126 @@ pub extern service MacSys {
 
     fn dict_lookup(word: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_dict_lookup"
     fn ax_selected_text(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_ax_selected_text"
+
+    // Wave 2: LongShot SCStream + Synthetic Scroll + Live Preview
+    fn longshot_stream_start(display_id: u32, x: f64, y: f64, w: f64, h: f64, fps: u32) -> i32 = "myss_mac_longshot_stream_start"
+    fn longshot_stream_poll_frame(
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_seq: u64,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_longshot_stream_poll_frame"
+    fn longshot_stream_stop() = "myss_mac_longshot_stream_stop"
+    fn post_synthetic_scroll(screen_x: f64, screen_y: f64, delta_y: i32, delta_x: i32, scroll_count: u32) -> i32 = "myss_mac_post_synthetic_scroll"
+    fn seconds_since_user_input() -> f64 = "myss_mac_seconds_since_user_input"
+    fn longshot_preview_show(anchor_x: f64, anchor_y: f64) -> i32 = "myss_mac_longshot_preview_show"
+    fn longshot_preview_update(rgba: [u8], w: u32, h: u32, status: [u8]) -> i32 = "myss_mac_longshot_preview_update"
+    fn longshot_preview_close() = "myss_mac_longshot_preview_close"
+
+    // Wave 2: Screen Recording (MP4 / SparseGIF / Trim / HUD)
+    fn rec_start_live(
+        display_id: u32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        is_gif: i32,
+        fps: u32,
+        capture_sys_audio: i32,
+        capture_mic: i32,
+        out_path: [u8],
+    ) -> i32 = "myss_mac_rec_start_live"
+    fn rec_pause_toggle() -> i32 = "myss_mac_rec_pause_toggle"
+    fn rec_stop_live(
+        mut out_frames: u32,
+        mut out_duration_sec: f64,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_rec_stop_live"
+    fn rec_encode_mp4_frames(
+        frames_rgba: [u8],
+        width: u32,
+        height: u32,
+        frame_count: u32,
+        fps: u32,
+        out_path: [u8],
+    ) -> i32 = "myss_mac_rec_encode_mp4_frames"
+    fn rec_encode_sparse_gif(
+        frames_rgba: [u8],
+        width: u32,
+        height: u32,
+        frame_count: u32,
+        delay_cs: u32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_rec_encode_sparse_gif"
+    fn rec_export_clip(
+        src_path: [u8],
+        dst_path: [u8],
+        trim_start_sec: f64,
+        trim_end_sec: f64,
+        speed_mult: f64,
+        crop_x: i32,
+        crop_y: i32,
+        crop_w: i32,
+        crop_h: i32,
+        to_gif: i32,
+    ) -> i32 = "myss_mac_rec_export_clip"
+    fn rec_hud_show(x: f64, y: f64, w: f64, h: f64, countdown_sec: u32) -> i32 = "myss_mac_rec_hud_show"
+    fn rec_hud_close() = "myss_mac_rec_hud_close"
+    fn rec_trim_show(media_path: [u8]) -> i32 = "myss_mac_rec_trim_show"
+    fn rec_trim_close() = "myss_mac_rec_trim_close"
+    fn rec_recovered_dir(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_rec_recovered_dir"
+
+    // Wave 3: Full UI Suite, SSE, TTS/NL, Extended AX, Smart Clipboard & Debug Audit
+    fn ocr_window_show(rgba: [u8], w: u32, h: u32, boxes_f64: [f64], text_utf8: [u8]) -> i32 = "myss_mac_ocr_window_show"
+    fn ocr_window_close() = "myss_mac_ocr_window_close"
+    fn latex_window_show(latex_utf8: [u8], html_utf8: [u8]) -> i32 = "myss_mac_latex_window_show"
+    fn latex_window_close() = "myss_mac_latex_window_close"
+    fn translate_window_show(source_utf8: [u8], result_utf8: [u8]) -> i32 = "myss_mac_translate_window_show"
+    fn translate_window_update(result_utf8: [u8], status_utf8: [u8]) -> i32 = "myss_mac_translate_window_update"
+    fn translate_window_close() = "myss_mac_translate_window_close"
+    fn http_stream_post_start(
+        stream_id: u64,
+        url: [u8],
+        auth_header: [u8],
+        body: [u8],
+        timeout_ms: u32,
+    ) -> i32 = "myss_mac_http_stream_post_start"
+    fn http_stream_cancel(stream_id: u64) = "myss_mac_http_stream_cancel"
+    fn tts_speak(text_utf8: [u8], lang_bcp47: [u8]) -> i32 = "myss_mac_tts_speak"
+    fn tts_stop() = "myss_mac_tts_stop"
+    fn nl_detect_language(text_utf8: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_nl_detect_language"
+    fn selection_bubble_show(x: f64, y: f64, editable: i32) -> i32 = "myss_mac_selection_bubble_show"
+    fn selection_bubble_close() = "myss_mac_selection_bubble_close"
+    fn ax_read_selection_ex(
+        mut out_is_secure: i32,
+        mut out_is_editable: i32,
+        mut out_front_pid: i32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_ax_read_selection_ex"
+    fn input_replace_paste_to_pid(pid: i32, utf8: [u8]) -> i32 = "myss_mac_input_replace_paste_to_pid"
+    fn frontmost_app_info(mut out_pid: i32, mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_frontmost_app_info"
+    fn collage_window_show(preview_rgba: [u8], w: u32, h: u32) -> i32 = "myss_mac_collage_window_show"
+    fn collage_window_close() = "myss_mac_collage_window_close"
+    fn shelf_show() -> i32 = "myss_mac_shelf_show"
+    fn shelf_add_item(item_id: u64, title_utf8: [u8], path_utf8: [u8]) -> i32 = "myss_mac_shelf_add_item"
+    fn shelf_close() = "myss_mac_shelf_close"
+    fn settings_window_show(config_json: [u8]) -> i32 = "myss_mac_settings_window_show"
+    fn settings_window_close() = "myss_mac_settings_window_close"
+    fn history_window_show(summary_utf8: [u8]) -> i32 = "myss_mac_history_window_show"
+    fn history_window_close() = "myss_mac_history_window_close"
+    fn quick_access_show(rgba: [u8], w: u32, h: u32, title_utf8: [u8]) -> i32 = "myss_mac_quick_access_show"
+    fn quick_access_close() = "myss_mac_quick_access_close"
+    fn clipboard_write_smart(png: [u8], file_path: [u8], mode: i32) -> i32 = "myss_mac_clipboard_write_smart"
+    fn login_item_get() -> i32 = "myss_mac_login_item_get"
+    fn login_item_set(enabled: i32) -> i32 = "myss_mac_login_item_set"
+    fn system_hotkey_conflicts(keycode: u32, modifiers: u32, mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_system_hotkey_conflicts"
+    fn os_build_version(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_os_build_version"
+    fn reclaim_memory() = "myss_mac_reclaim_memory"
+    fn debug_render_audit(out_dir: [u8], lang_tag: [u8]) -> i32 = "myss_mac_debug_render_audit"
 }
 
 pub service MacHost {
@@ -326,6 +542,66 @@ pub service MacHost {
     fn keychain_delete(service_name: str, account: str) fails { MacError }
     fn dict_lookup(word: str) -> Option<str> fails { MacError }
     fn ax_selected_text() -> Option<str> fails { MacError }
+
+    // LongShot streaming, synthetic scrolling, live preview
+    fn longshot_stream_start(display_id: u32, bounds: myss_core.Rect, fps: u32) fails { MacError }
+    fn longshot_stream_poll_frame() -> Option<LongShotFrame> fails { MacError }
+    fn longshot_stream_stop()
+    fn post_synthetic_scroll(pt: myss_core.Point, delta_y: i32, delta_x: i32, scroll_count: u32) fails { MacError }
+    fn seconds_since_user_input() -> f64
+    fn longshot_preview_show(anchor: myss_core.Point) fails { MacError }
+    fn longshot_preview_update(img: myss_core.PixelBuffer, status: str) fails { MacError }
+    fn longshot_preview_close()
+
+    // Screen Recording (MP4 / SparseGIF / Trim / HUD)
+    fn rec_start_live(opts: RecLiveOptions) fails { MacError }
+    fn rec_pause_toggle() -> bool fails { MacError }
+    fn rec_stop_live() -> RecStopSummary fails { MacError }
+    fn rec_encode_mp4_frames(frames_rgba: [u8], width: u32, height: u32, frame_count: u32, fps: u32, out_path: str) fails { MacError }
+    fn rec_encode_sparse_gif(frames_rgba: [u8], width: u32, height: u32, frame_count: u32, delay_cs: u32) -> Vec<u8> fails { MacError }
+    fn rec_export_clip(spec: RecExportSpec) fails { MacError }
+    fn rec_hud_show(bounds: myss_core.Rect, countdown_sec: u32) fails { MacError }
+    fn rec_hud_close()
+    fn rec_trim_show(media_path: str) fails { MacError }
+    fn rec_trim_close()
+    fn rec_recovered_dir() -> str fails { MacError }
+
+    // Full UI Window Suite, Streaming SSE, TTS/NL, Extended AX, Smart Clipboard & Audit
+    fn ocr_window_show(img: myss_core.PixelBuffer, boxes: [myss_core.Rect], text: str) fails { MacError }
+    fn ocr_window_close()
+    fn latex_window_show(latex: str, html: str) fails { MacError }
+    fn latex_window_close()
+    fn translate_window_show(source: str, result: str) fails { MacError }
+    fn translate_window_update(result: str, status: str) fails { MacError }
+    fn translate_window_close()
+    fn http_stream_post_start(spec: SsePostSpec) fails { MacError }
+    fn http_stream_cancel(stream_id: u64)
+    fn tts_speak(text: str, lang_bcp47: str) fails { MacError }
+    fn tts_stop()
+    fn nl_detect_language(text: str) -> str fails { MacError }
+    fn selection_bubble_show(anchor: myss_core.Point, editable: bool) fails { MacError }
+    fn selection_bubble_close()
+    fn ax_read_selection_ex() -> AxSelectionResult fails { MacError }
+    fn input_replace_paste_to_pid(pid: i32, text: str) fails { MacError }
+    fn frontmost_app_info() -> Option<FrontmostAppInfo> fails { MacError }
+    fn collage_window_show(preview: myss_core.PixelBuffer) fails { MacError }
+    fn collage_window_close()
+    fn shelf_show() fails { MacError }
+    fn shelf_add_item(item_id: u64, title: str, path: str) fails { MacError }
+    fn shelf_close()
+    fn settings_window_show(config_json: str) fails { MacError }
+    fn settings_window_close()
+    fn history_window_show(summary: str) fails { MacError }
+    fn history_window_close()
+    fn quick_access_show(img: myss_core.PixelBuffer, title: str) fails { MacError }
+    fn quick_access_close()
+    fn clipboard_write_smart(png: [u8], file_path: str, mode: myss_core.ClipboardProjectionMode) fails { MacError }
+    fn login_item_get() -> bool
+    fn login_item_set(enabled: bool) fails { MacError }
+    fn system_hotkey_conflicts(keycode: u32, modifiers: u32) -> Vec<str> fails { MacError }
+    fn os_build_version() -> str fails { MacError }
+    fn reclaim_memory()
+    fn debug_render_audit(out_dir: str, lang_tag: str) -> i32
 }
 
 priv fn status_to_error(code: i32) -> MacError {
@@ -895,6 +1171,432 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         let bytes = copy_token_bytes(token, n)?
         .Some(bytes_to_str(bytes)?)
     }
+
+    fn longshot_stream_start(display_id: u32, bounds: myss_core.Rect, fps: u32) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.longshot_stream_start(display_id, bounds.x, bounds.y, bounds.w, bounds.h, fps)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn longshot_stream_poll_frame() -> Option<LongShotFrame> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let seq: u64 = 0u64
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.longshot_stream_poll_frame(mut w, mut h, mut seq, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc == MAC_ERR_NOT_FOUND { return .None }
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let data = copy_token_bytes(token, n)?
+        .Some(LongShotFrame {
+            seq,
+            image: myss_core.PixelBuffer {
+                width: w,
+                height: h,
+                bytes_per_row: w * 4u32,
+                color_space: .Srgb,
+                scale: 2.0,
+                data,
+            },
+        })
+    }
+
+    fn longshot_stream_stop() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.longshot_stream_stop()
+    }
+
+    fn post_synthetic_scroll(pt: myss_core.Point, delta_y: i32, delta_x: i32, scroll_count: u32) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.post_synthetic_scroll(pt.x, pt.y, delta_y, delta_x, scroll_count)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn seconds_since_user_input() -> f64 {
+        if !(std.os.target() is .MacOs) { return 999.0 }
+        MacSys.seconds_since_user_input()
+    }
+
+    fn longshot_preview_show(anchor: myss_core.Point) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.longshot_preview_show(anchor.x, anchor.y)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn longshot_preview_update(img: myss_core.PixelBuffer, status: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.longshot_preview_update(img.data, img.width, img.height, status)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn longshot_preview_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.longshot_preview_close()
+    }
+
+    fn rec_start_live(opts: RecLiveOptions) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.rec_start_live(
+            opts.display_id,
+            opts.bounds.x,
+            opts.bounds.y,
+            opts.bounds.w,
+            opts.bounds.h,
+            if opts.is_gif { 1i32 } else { 0i32 },
+            opts.fps,
+            if opts.capture_sys_audio { 1i32 } else { 0i32 },
+            if opts.capture_mic { 1i32 } else { 0i32 },
+            opts.out_path,
+        )
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn rec_pause_toggle() -> bool fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.rec_pause_toggle()
+        if rc < 0i32 { fail status_to_error(rc) }
+        rc != 0i32
+    }
+
+    fn rec_stop_live() -> RecStopSummary fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let frames: u32 = 0u32
+        let dur: f64 = 0.0
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.rec_stop_live(mut frames, mut dur, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let path_bytes = copy_token_bytes(token, n)?
+        RecStopSummary { frames, duration_sec: dur, final_path: bytes_to_str(path_bytes)? }
+    }
+
+    fn rec_encode_mp4_frames(frames_rgba: [u8], width: u32, height: u32, frame_count: u32, fps: u32, out_path: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.rec_encode_mp4_frames(frames_rgba, width, height, frame_count, fps, out_path)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn rec_encode_sparse_gif(frames_rgba: [u8], width: u32, height: u32, frame_count: u32, delay_cs: u32) -> Vec<u8> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.rec_encode_sparse_gif(frames_rgba, width, height, frame_count, delay_cs, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        copy_token_bytes(token, n)?
+    }
+
+    fn rec_export_clip(spec: RecExportSpec) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.rec_export_clip(
+            spec.src_path,
+            spec.dst_path,
+            spec.trim_start_sec,
+            spec.trim_end_sec,
+            spec.speed_mult,
+            spec.crop.x,
+            spec.crop.y,
+            spec.crop.w,
+            spec.crop.h,
+            if spec.to_gif { 1i32 } else { 0i32 },
+        )
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn rec_hud_show(bounds: myss_core.Rect, countdown_sec: u32) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.rec_hud_show(bounds.x, bounds.y, bounds.w, bounds.h, countdown_sec)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn rec_hud_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.rec_hud_close()
+    }
+
+    fn rec_trim_show(media_path: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.rec_trim_show(media_path)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn rec_trim_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.rec_trim_close()
+    }
+
+    fn rec_recovered_dir() -> str fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.rec_recovered_dir(mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let bytes = copy_token_bytes(token, n)?
+        bytes_to_str(bytes)?
+    }
+
+    fn ocr_window_show(img: myss_core.PixelBuffer, boxes: [myss_core.Rect], text: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let flat = Vec.with_capacity<f64>(boxes.len() * 4u64)
+        for i in 0..boxes.len() {
+            flat.push(boxes[i].x)
+            flat.push(boxes[i].y)
+            flat.push(boxes[i].w)
+            flat.push(boxes[i].h)
+        }
+        let rc = MacSys.ocr_window_show(img.data, img.width, img.height, flat, text)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn ocr_window_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.ocr_window_close()
+    }
+
+    fn latex_window_show(latex: str, html: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.latex_window_show(latex, html)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn latex_window_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.latex_window_close()
+    }
+
+    fn translate_window_show(source: str, result: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.translate_window_show(source, result)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn translate_window_update(result: str, status: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.translate_window_update(result, status)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn translate_window_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.translate_window_close()
+    }
+
+    fn http_stream_post_start(spec: SsePostSpec) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.http_stream_post_start(spec.stream_id, spec.url, spec.auth_header, spec.body, spec.timeout_ms)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn http_stream_cancel(stream_id: u64) {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.http_stream_cancel(stream_id)
+    }
+
+    fn tts_speak(text: str, lang_bcp47: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.tts_speak(text, lang_bcp47)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn tts_stop() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.tts_stop()
+    }
+
+    fn nl_detect_language(text: str) -> str fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.nl_detect_language(text, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let bytes = copy_token_bytes(token, n)?
+        bytes_to_str(bytes)?
+    }
+
+    fn selection_bubble_show(anchor: myss_core.Point, editable: bool) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.selection_bubble_show(anchor.x, anchor.y, if editable { 1i32 } else { 0i32 })
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn selection_bubble_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.selection_bubble_close()
+    }
+
+    fn ax_read_selection_ex() -> AxSelectionResult fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let is_sec: i32 = 0i32
+        let is_edit: i32 = 0i32
+        let pid: i32 = 0i32
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.ax_read_selection_ex(mut is_sec, mut is_edit, mut pid, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc == MAC_ERR_NOT_FOUND {
+            return AxSelectionResult {
+                is_secure: is_sec != 0i32,
+                is_editable: is_edit != 0i32,
+                front_pid: pid,
+                text: .None,
+            }
+        }
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let bytes = copy_token_bytes(token, n)?
+        AxSelectionResult {
+            is_secure: is_sec != 0i32,
+            is_editable: is_edit != 0i32,
+            front_pid: pid,
+            text: .Some(bytes_to_str(bytes)?),
+        }
+    }
+
+    fn input_replace_paste_to_pid(pid: i32, text: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.input_replace_paste_to_pid(pid, text)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn frontmost_app_info() -> Option<FrontmostAppInfo> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let pid: i32 = 0i32
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.frontmost_app_info(mut pid, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc == MAC_ERR_NOT_FOUND { return .None }
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let bytes = copy_token_bytes(token, n)?
+        .Some(FrontmostAppInfo { pid, bundle_id: bytes_to_str(bytes)? })
+    }
+
+    fn collage_window_show(preview: myss_core.PixelBuffer) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.collage_window_show(preview.data, preview.width, preview.height)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn collage_window_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.collage_window_close()
+    }
+
+    fn shelf_show() fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.shelf_show()
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn shelf_add_item(item_id: u64, title: str, path: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.shelf_add_item(item_id, title, path)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn shelf_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.shelf_close()
+    }
+
+    fn settings_window_show(config_json: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.settings_window_show(config_json)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn settings_window_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.settings_window_close()
+    }
+
+    fn history_window_show(summary: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.history_window_show(summary)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn history_window_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.history_window_close()
+    }
+
+    fn quick_access_show(img: myss_core.PixelBuffer, title: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.quick_access_show(img.data, img.width, img.height, title)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn quick_access_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.quick_access_close()
+    }
+
+    fn clipboard_write_smart(png: [u8], file_path: str, mode: myss_core.ClipboardProjectionMode) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let m: i32 = match mode {
+            .ImageOnly => 0i32,
+            .ImageAndFileUrl => 1i32,
+            .TempPngPathText => 2i32,
+            .LazyImagePromise => 3i32,
+        }
+        let rc = MacSys.clipboard_write_smart(png, file_path, m)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn login_item_get() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MacSys.login_item_get() != 0i32
+    }
+
+    fn login_item_set(enabled: bool) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.login_item_set(if enabled { 1i32 } else { 0i32 })
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn system_hotkey_conflicts(keycode: u32, modifiers: u32) -> Vec<str> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.system_hotkey_conflicts(keycode, modifiers, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        if n == 0u64 { return [] }
+        let bytes = copy_token_bytes(token, n)?
+        let raw = bytes_to_str(bytes)?
+        let out: Vec<str> = []
+        let lines = raw.lines()
+        for i in 0..lines.len() {
+            if !lines[i].is_empty() { out.push(lines[i].clone()) }
+        }
+        out
+    }
+
+    fn os_build_version() -> str fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.os_build_version(mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let bytes = copy_token_bytes(token, n)?
+        bytes_to_str(bytes)?
+    }
+
+    fn reclaim_memory() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.reclaim_memory()
+    }
+
+    fn debug_render_audit(out_dir: str, lang_tag: str) -> i32 {
+        if !(std.os.target() is .MacOs) { return -8i32 }
+        MacSys.debug_render_audit(out_dir, lang_tag)
+    }
 }
 
 pub layer MacHost.Stub: MacHost {
@@ -970,4 +1672,65 @@ pub layer MacHost.Stub: MacHost {
     fn keychain_delete(_service_name: str, _account: str) fails { MacError } {}
     fn dict_lookup(_word: str) -> Option<str> fails { MacError } { .None }
     fn ax_selected_text() -> Option<str> fails { MacError } { .None }
+
+    fn longshot_stream_start(_display_id: u32, _bounds: myss_core.Rect, _fps: u32) fails { MacError } {}
+    fn longshot_stream_poll_frame() -> Option<LongShotFrame> fails { MacError } { .None }
+    fn longshot_stream_stop() {}
+    fn post_synthetic_scroll(_pt: myss_core.Point, _delta_y: i32, _delta_x: i32, _scroll_count: u32) fails { MacError } {}
+    fn seconds_since_user_input() -> f64 { 0.0 }
+    fn longshot_preview_show(_anchor: myss_core.Point) fails { MacError } {}
+    fn longshot_preview_update(_img: myss_core.PixelBuffer, _status: str) fails { MacError } {}
+    fn longshot_preview_close() {}
+
+    fn rec_start_live(_opts: RecLiveOptions) fails { MacError } {}
+    fn rec_pause_toggle() -> bool fails { MacError } { false }
+    fn rec_stop_live() -> RecStopSummary fails { MacError } {
+        RecStopSummary { frames: 0u32, duration_sec: 0.0, final_path: "" }
+    }
+    fn rec_encode_mp4_frames(_frames_rgba: [u8], _width: u32, _height: u32, _frame_count: u32, _fps: u32, _out_path: str) fails { MacError } {}
+    fn rec_encode_sparse_gif(_frames_rgba: [u8], _width: u32, _height: u32, _frame_count: u32, _delay_cs: u32) -> Vec<u8> fails { MacError } { [] }
+    fn rec_export_clip(_spec: RecExportSpec) fails { MacError } {}
+    fn rec_hud_show(_bounds: myss_core.Rect, _countdown_sec: u32) fails { MacError } {}
+    fn rec_hud_close() {}
+    fn rec_trim_show(_media_path: str) fails { MacError } {}
+    fn rec_trim_close() {}
+    fn rec_recovered_dir() -> str fails { MacError } { "/tmp/myss-recovered" }
+
+    fn ocr_window_show(_img: myss_core.PixelBuffer, _boxes: [myss_core.Rect], _text: str) fails { MacError } {}
+    fn ocr_window_close() {}
+    fn latex_window_show(_latex: str, _html: str) fails { MacError } {}
+    fn latex_window_close() {}
+    fn translate_window_show(_source: str, _result: str) fails { MacError } {}
+    fn translate_window_update(_result: str, _status: str) fails { MacError } {}
+    fn translate_window_close() {}
+    fn http_stream_post_start(_spec: SsePostSpec) fails { MacError } {}
+    fn http_stream_cancel(_stream_id: u64) {}
+    fn tts_speak(_text: str, _lang_bcp47: str) fails { MacError } {}
+    fn tts_stop() {}
+    fn nl_detect_language(_text: str) -> str fails { MacError } { "en" }
+    fn selection_bubble_show(_anchor: myss_core.Point, _editable: bool) fails { MacError } {}
+    fn selection_bubble_close() {}
+    fn ax_read_selection_ex() -> AxSelectionResult fails { MacError } {
+        AxSelectionResult { is_secure: false, is_editable: false, front_pid: 0i32, text: .None }
+    }
+    fn input_replace_paste_to_pid(_pid: i32, _text: str) fails { MacError } {}
+    fn frontmost_app_info() -> Option<FrontmostAppInfo> fails { MacError } { .None }
+    fn collage_window_show(_preview: myss_core.PixelBuffer) fails { MacError } {}
+    fn collage_window_close() {}
+    fn shelf_show() fails { MacError } {}
+    fn shelf_add_item(_item_id: u64, _title: str, _path: str) fails { MacError } {}
+    fn shelf_close() {}
+    fn settings_window_show(_config_json: str) fails { MacError } {}
+    fn settings_window_close() {}
+    fn history_window_show(_summary: str) fails { MacError } {}
+    fn history_window_close() {}
+    fn quick_access_show(_img: myss_core.PixelBuffer, _title: str) fails { MacError } {}
+    fn quick_access_close() {}
+    fn clipboard_write_smart(_png: [u8], _file_path: str, _mode: myss_core.ClipboardProjectionMode) fails { MacError } {}
+    fn login_item_get() -> bool { false }
+    fn login_item_set(_enabled: bool) fails { MacError } {}
+    fn system_hotkey_conflicts(_keycode: u32, _modifiers: u32) -> Vec<str> fails { MacError } { [] }
+    fn os_build_version() -> str fails { MacError } { "27D50" }
+    fn reclaim_memory() {}
+    fn debug_render_audit(_out_dir: str, _lang_tag: str) -> i32 { 0i32 }
 }

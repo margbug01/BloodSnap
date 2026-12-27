@@ -293,6 +293,9 @@ int32_t myss_mac_dict_lookup(
 );
 int32_t myss_mac_ax_selected_text(uint64_t *out_token, uint64_t *out_len);
 
+#include "bridge_recording.h"
+#include "bridge_windows.h"
+
 #ifdef __cplusplus
 }
 #endif

@@ -18,6 +18,9 @@ Package {
                 "mac_capture.m",
                 "mac_overlay.m",
                 "mac_vision_net.m",
+                "mac_longshot.m",
+                "mac_recording.m",
+                "mac_windows.m",
             ]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: [

@@ -313,6 +313,114 @@ test "event_to_pixel_buffer decodes overlay RGBA event payload" {
         assert pb.height == 3u32
         assert pb.scale == 2.0
         assert pb.color_space == myss_core.ColorSpaceKind.DisplayP3
-        assert myss_core.pixel_at(pb, 2u32, 1u32) == .Some(myss_core.rgba(10u8, 20u8, 30u8, 255u8))
+        if myss_core.pixel_at(pb, 2u32, 1u32) == .Some(myss_core.rgba(10u8, 20u8, 30u8, 255u8)) {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
+
+priv fn build_synthetic_frames(w: u32, h: u32, count: u32) -> Vec<u8> {
+    let frame_len = w.to_u64() * h.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(frame_len * count.to_u64())
+    for f in 0..count {
+        let base = myss_core.pixel_buffer_blank(w, h, myss_core.rgba(240u8, 242u8, 246u8, 255u8), 1.0)
+        // Paint a moving small red square so SparseGIF patches only the changed rectangle
+        let bx = 8u32 + f * 6u32
+        let by = 8u32 + f * 4u32
+        for y in by..(by + 16u32) {
+            for x in bx..(bx + 16u32) {
+                if x < w && y < h {
+                    let _ = myss_core.set_pixel(mut base, x, y, myss_core.rgba(220u8, 48u8, 48u8, 255u8))
+                }
+            }
+        }
+        for i in 0..base.data.len() {
+            out.push(base.data[i])
+        }
+    }
+    out
+}
+
+@target(os: "macos")
+test "MacHost.Live encodes SparseGIF binary-patched GIF89a, H.264 MP4, and trims MP4 to GIF" {
+    provide { std.sys.Host, MacSys, MacHost.Live } {
+        let frames = build_synthetic_frames(64u32, 48u32, 6u32)
+        // 1. SparseGIF encode + verify GIF89a header and non-trivial output
+        let gif = MacHost.rec_encode_sparse_gif(frames, 64u32, 48u32, 6u32, 8u32)?
+        assert gif.len() > 64u64
+        assert gif[0u64] == 'G' && gif[1u64] == 'I' && gif[2u64] == 'F' && gif[3u64] == '8' && gif[4u64] == '9' && gif[5u64] == 'a'
+
+        // 2. Real AVAssetWriter H.264 MP4 encode + AVAssetExportSession trim + MP4->GIF
+        let tmp = std.r#test.TempDir.with_prefix("myss-rec-")?
+        let mp4_path = std.path.join(tmp.path(), "clip.mp4")
+        let trim_mp4 = std.path.join(tmp.path(), "trimmed.mp4")
+        let out_gif = std.path.join(tmp.path(), "exported.gif")
+        defer { tmp.close_quiet() }
+
+        MacHost.rec_encode_mp4_frames(frames, 64u32, 48u32, 6u32, 10u32, mp4_path)?
+        let mp4_bytes = std.sys.Fs.read(mp4_path)?
+        assert mp4_bytes.len() > 256u64
+        // Verify ISO BMFF 'ftyp' box at offset 4..8
+        assert mp4_bytes[4u64] == 'f' && mp4_bytes[5u64] == 't' && mp4_bytes[6u64] == 'y' && mp4_bytes[7u64] == 'p'
+
+        // Trim MP4 via AVMutableComposition passthrough
+        MacHost.rec_export_clip(RecExportSpec {
+            src_path: mp4_path.clone(),
+            dst_path: trim_mp4.clone(),
+            trim_start_sec: 0.0,
+            trim_end_sec: 0.5,
+            speed_mult: 1.0,
+            crop: myss_core.IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
+            to_gif: false,
+        })?
+        let trimmed_bytes = std.sys.Fs.read(trim_mp4)?
+        assert trimmed_bytes.len() > 128u64
+
+        // Export MP4 -> GIF via AVAssetImageGenerator + SparseGIF
+        MacHost.rec_export_clip(RecExportSpec {
+            src_path: mp4_path,
+            dst_path: out_gif.clone(),
+            trim_start_sec: 0.0,
+            trim_end_sec: 0.5,
+            speed_mult: 1.0,
+            crop: myss_core.IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
+            to_gif: true,
+        })?
+        let exp_gif = std.sys.Fs.read(out_gif)?
+        assert exp_gif.len() > 64u64 && exp_gif[0u64] == 'G' && exp_gif[1u64] == 'I' && exp_gif[2u64] == 'F'
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live NLLanguageRecognizer, OS build version, hotkey scan, and recovered dir" {
+    provide { MacSys, MacHost.Live } {
+        let lang_zh = MacHost.nl_detect_language("这是一段用于测试语言识别的简体中文句子。")?
+        assert lang_zh.starts_with("zh")
+        let lang_en = MacHost.nl_detect_language("This is an English sentence for language recognition testing.")?
+        assert lang_en == "en"
+
+        let build = MacHost.os_build_version()?
+        assert !build.is_empty()
+
+        let recov = MacHost.rec_recovered_dir()?
+        assert recov.contains("Recovered Recordings")
+
+        let _ = MacHost.system_hotkey_conflicts(0u32, MOD_OPTION)?
+        let _ = MacHost.seconds_since_user_input()
+        MacHost.reclaim_memory()
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live offscreen debug-render UI audit passes truncation leak LiveText and a11y gates" {
+    provide { std.sys.Host, MacSys, MacHost.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("myss-audit-")?
+        let dir = tmp.path()
+        defer { tmp.close_quiet() }
+        assert MacHost.debug_render_audit(dir, "zh-Hans") == 0i32
+        assert MacHost.debug_render_audit(dir, "zh-Hant") == 0i32
+        assert MacHost.debug_render_audit(dir, "en") == 0i32
     }
 }

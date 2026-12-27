@@ -380,6 +380,30 @@ void myss_mac_event_clear(void) {
 - (void)onCaptureOcr:(__unused id)sender {
     (void)myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_OCR, 0, 0, 0, 0, 0u, 0u);
 }
+- (void)onRecordMp4:(__unused id)sender {
+    (void)myss_mac_event_push(MYSS_EVENT_MENU_RECORD_MP4, 0, 0, 0, 0, 0u, 0u);
+}
+- (void)onRecordGif:(__unused id)sender {
+    (void)myss_mac_event_push(MYSS_EVENT_MENU_RECORD_GIF, 0, 0, 0, 0, 0u, 0u);
+}
+- (void)onTranslate:(__unused id)sender {
+    (void)myss_mac_event_push(MYSS_EVENT_MENU_TRANSLATE, 0, 0, 0, 0, 0u, 0u);
+}
+- (void)onCollage:(__unused id)sender {
+    (void)myss_mac_event_push(MYSS_EVENT_MENU_COLLAGE, 0, 0, 0, 0, 0u, 0u);
+}
+- (void)onShelf:(__unused id)sender {
+    (void)myss_mac_event_push(MYSS_EVENT_MENU_SHELF, 0, 0, 0, 0, 0u, 0u);
+}
+- (void)onHistory:(__unused id)sender {
+    (void)myss_mac_event_push(MYSS_EVENT_MENU_HISTORY, 0, 0, 0, 0, 0u, 0u);
+}
+- (void)onSettings:(__unused id)sender {
+    (void)myss_mac_event_push(MYSS_EVENT_MENU_SETTINGS, 0, 0, 0, 0, 0u, 0u);
+}
+- (void)onCheckUpdate:(__unused id)sender {
+    (void)myss_mac_event_push(MYSS_EVENT_MENU_CHECK_UPDATE, 0, 0, 0, 0, 0u, 0u);
+}
 - (void)onQuit:(__unused id)sender {
     (void)myss_mac_event_push(MYSS_EVENT_MENU_QUIT, 0, 0, 0, 0, 0u, 0u);
 }
@@ -441,11 +465,63 @@ static void myss_init_app_on_main(void) {
         itPin.target = g_menu_target;
         [menu addItem:itPin];
 
-        NSMenuItem *itOcr = [[NSMenuItem alloc] initWithTitle:@"截图识字"
+        NSMenuItem *itOcr = [[NSMenuItem alloc] initWithTitle:@"截图识字 ⌥O"
                                                        action:@selector(onCaptureOcr:)
                                                 keyEquivalent:@""];
         itOcr.target = g_menu_target;
         [menu addItem:itOcr];
+
+        NSMenuItem *itRecMp4 = [[NSMenuItem alloc] initWithTitle:@"录屏 MP4 ⌥R"
+                                                          action:@selector(onRecordMp4:)
+                                                   keyEquivalent:@""];
+        itRecMp4.target = g_menu_target;
+        [menu addItem:itRecMp4];
+
+        NSMenuItem *itRecGif = [[NSMenuItem alloc] initWithTitle:@"录屏 GIF"
+                                                          action:@selector(onRecordGif:)
+                                                   keyEquivalent:@""];
+        itRecGif.target = g_menu_target;
+        [menu addItem:itRecGif];
+
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *itTrans = [[NSMenuItem alloc] initWithTitle:@"文本翻译 ⌥T"
+                                                         action:@selector(onTranslate:)
+                                                  keyEquivalent:@""];
+        itTrans.target = g_menu_target;
+        [menu addItem:itTrans];
+
+        NSMenuItem *itCollage = [[NSMenuItem alloc] initWithTitle:@"拼图工作室"
+                                                           action:@selector(onCollage:)
+                                                    keyEquivalent:@""];
+        itCollage.target = g_menu_target;
+        [menu addItem:itCollage];
+
+        NSMenuItem *itShelf = [[NSMenuItem alloc] initWithTitle:@"暂存架"
+                                                         action:@selector(onShelf:)
+                                                  keyEquivalent:@""];
+        itShelf.target = g_menu_target;
+        [menu addItem:itShelf];
+
+        NSMenuItem *itHistory = [[NSMenuItem alloc] initWithTitle:@"截图历史"
+                                                           action:@selector(onHistory:)
+                                                    keyEquivalent:@""];
+        itHistory.target = g_menu_target;
+        [menu addItem:itHistory];
+
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *itSettings = [[NSMenuItem alloc] initWithTitle:@"设置…"
+                                                            action:@selector(onSettings:)
+                                                     keyEquivalent:@","];
+        itSettings.target = g_menu_target;
+        [menu addItem:itSettings];
+
+        NSMenuItem *itUpdate = [[NSMenuItem alloc] initWithTitle:@"检查更新"
+                                                          action:@selector(onCheckUpdate:)
+                                                   keyEquivalent:@""];
+        itUpdate.target = g_menu_target;
+        [menu addItem:itUpdate];
 
         [menu addItem:[NSMenuItem separatorItem]];
 
