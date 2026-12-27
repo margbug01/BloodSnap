@@ -959,8 +959,11 @@ static MyssShelfController *win_build_shelf_controller(void) {
 
     NSStackView *stack = [NSStackView stackViewWithViews:@[]];
     stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    stack.spacing = 8.0;
-    stack.frame = NSMakeRect(12, 12, w - 24, h - 24);
+    stack.alignment = NSLayoutAttributeCenterY;
+    stack.distribution = NSStackViewDistributionFillEqually;
+    stack.spacing = 10.0;
+    stack.edgeInsets = NSEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
+    stack.frame = NSMakeRect(0, 0, w, h);
     stack.accessibilityLabel = @"Shelf items";
     [panel.contentView addSubview:stack];
 
@@ -994,7 +997,9 @@ int32_t myss_mac_shelf_add_item(
         }
         NSString *title = win_copy_utf8(title_utf8, title_len);
         NSString *path = win_copy_utf8(path_utf8, path_len);
-        NSButton *btn = win_make_button(title.length > 0 ? title : @"Capture", title, @selector(onItemCopy:), g_shelf_ctrl, NSMakeRect(0, 0, 110, 68));
+        NSButton *btn = win_make_button(title.length > 0 ? title : @"Capture", title, @selector(onItemCopy:), g_shelf_ctrl, NSMakeRect(0, 0, 128, 62));
+        btn.bezelStyle = NSBezelStyleRegularSquare;
+        [btn.heightAnchor constraintEqualToConstant:62.0].active = YES;
         btn.tag = (NSInteger)item_id;
         btn.toolTip = path;
         [g_shelf_ctrl.stack addArrangedSubview:btn];
@@ -1019,6 +1024,7 @@ void myss_mac_shelf_close(void) {
 
 @interface MyssSettingsWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) NSSegmentedControl *tabSegment;
 @property (nonatomic, strong) NSTabView *tabView;
 @property (nonatomic, strong) NSButton *autoCopyCheck;
 @property (nonatomic, strong) NSButton *loginItemCheck;
@@ -1029,6 +1035,12 @@ void myss_mac_shelf_close(void) {
 @end
 
 @implementation MyssSettingsWindowController
+- (void)onTabChanged:(NSSegmentedControl *)sender {
+    NSInteger idx = sender.selectedSegment;
+    if (idx >= 0 && idx < self.tabView.numberOfTabViewItems) {
+        [self.tabView selectTabViewItemAtIndex:idx];
+    }
+}
 - (void)onSave:(id)sender {
     (void)sender;
     int64_t flags = (self.autoCopyCheck.state == NSControlStateValueOn ? 1 : 0)
@@ -1066,7 +1078,17 @@ static MyssSettingsWindowController *win_build_settings_controller(NSString *lan
     win.releasedWhenClosed = NO;
     win.delegate = ctrl;
 
-    NSTabView *tabs = [[NSTabView alloc] initWithFrame:NSMakeRect(16, 54, 588, 350)];
+    NSSegmentedControl *tabSeg = [NSSegmentedControl segmentedControlWithLabels:@[tab1, tab2, tab3, tab4]
+                                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                         target:ctrl
+                                                                         action:@selector(onTabChanged:)];
+    tabSeg.selectedSegment = 0;
+    tabSeg.frame = NSMakeRect(100, 376, 420, 28);
+    tabSeg.accessibilityLabel = titleStr;
+    [win.contentView addSubview:tabSeg];
+
+    NSTabView *tabs = [[NSTabView alloc] initWithFrame:NSMakeRect(16, 54, 588, 312)];
+    tabs.tabViewType = NSNoTabsBezelBorder;
     tabs.accessibilityLabel = titleStr;
 
     /* Tab 1: General */
@@ -1126,21 +1148,43 @@ static MyssSettingsWindowController *win_build_settings_controller(NSString *lan
     NSTabViewItem *it3 = [[NSTabViewItem alloc] initWithIdentifier:@"ocr"];
     it3.label = tab3;
     NSView *v3 = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 310)];
-    NSTextField *ocrInfo = [NSTextField labelWithString:(isEn ? @"Isolated Vision OCR Worker + Multi-Protocol LLM SSE" : (isHant ? @"獨立 Vision 辨識行程與多協定 LLM 串流翻譯" : @"独立 Vision 识字进程与多协议 LLM 流式翻译"))];
-    ocrInfo.frame = NSMakeRect(20, 250, 500, 24);
+    NSTextField *ocrInfo = [NSTextField labelWithString:(isEn ? @"OCR Engine: Isolated --vision-worker subprocess (120s cold / 20s warm)"
+                                                              : (isHant ? @"辨識引擎：獨立 --vision-worker 子行程（冷啟動 120s / 熱啟動 20s）"
+                                                                        : @"识字引擎：独立 --vision-worker 子进程（冷启动 120s / 热启动 20s）"))];
+    ocrInfo.frame = NSMakeRect(20, 250, 520, 22);
     ocrInfo.accessibilityLabel = ocrInfo.stringValue;
     [v3 addSubview:ocrInfo];
+
+    NSTextField *trInfo = [NSTextField labelWithString:(isEn ? @"Translate: OpenAI / Anthropic / Gemini SSE + Cloud + Local Dictionary + TTS"
+                                                             : (isHant ? @"翻譯引擎：OpenAI / Anthropic / Gemini 串流 + 雲端 + 本機詞典 + 朗讀"
+                                                                       : @"翻译引擎：OpenAI / Anthropic / Gemini 流式 + 云端 + 本地词典 + 朗读"))];
+    trInfo.frame = NSMakeRect(20, 214, 520, 22);
+    trInfo.accessibilityLabel = trInfo.stringValue;
+    [v3 addSubview:trInfo];
+
+    NSTextField *kcInfo = [NSTextField labelWithString:(isEn ? @"API Keys: Stored in macOS Keychain (service: myss), never plaintext"
+                                                             : (isHant ? @"金鑰安全：僅存於 macOS 鑰匙圈（服務名 myss），不寫入明文"
+                                                                       : @"密钥安全：仅存于 macOS 钥匙串（服务名 myss），不写入明文"))];
+    kcInfo.frame = NSMakeRect(20, 178, 520, 22);
+    kcInfo.accessibilityLabel = kcInfo.stringValue;
+    [v3 addSubview:kcInfo];
     it3.view = v3;
 
     /* Tab 4: Shortcuts */
     NSTabViewItem *it4 = [[NSTabViewItem alloc] initWithIdentifier:@"shortcuts"];
     it4.label = tab4;
     NSView *v4 = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 310)];
-    NSTextField *hkInfo = [NSTextField labelWithString:(isEn ? @"Area: Opt+A  |  LongShot: Opt+L  |  OCR: Opt+O  |  Pin: Opt+P  |  Record: Opt+R"
-                                                              : @"区域: ⌥A  |  长截图: ⌥L  |  识字: ⌥O  |  贴图: ⌥P  |  录屏: ⌥R")];
-    hkInfo.frame = NSMakeRect(20, 250, 520, 24);
-    hkInfo.accessibilityLabel = hkInfo.stringValue;
-    [v4 addSubview:hkInfo];
+    NSArray<NSString *> *hkRows = isEn
+        ? @[@"Area Capture: Opt+A", @"Fullscreen Capture: Opt+Shift+A", @"Long Screenshot: Opt+L", @"Pin Clipboard: Opt+P", @"OCR Capture: Opt+O", @"Record MP4: Opt+R", @"Translate: Opt+T  |  Shelf: Opt+S"]
+        : (isHant
+            ? @[@"區域截圖：⌥A", @"全螢幕截圖：⌥⇧A", @"長截圖：⌥L", @"貼圖剪貼板：⌥P", @"截圖辨識：⌥O", @"錄屏 MP4：⌥R", @"文本翻譯：⌥T  |  暫存架：⌥S"]
+            : @[@"区域截图：⌥A", @"全屏截图：⌥⇧A", @"长截图：⌥L", @"贴图剪贴板：⌥P", @"截图识字：⌥O", @"录屏 MP4：⌥R", @"文本翻译：⌥T  |  暂存架：⌥S"]);
+    for (NSUInteger i = 0; i < hkRows.count; i++) {
+        NSTextField *row = [NSTextField labelWithString:hkRows[i]];
+        row.frame = NSMakeRect(20, 254.0 - (CGFloat)i * 32.0, 500, 22);
+        row.accessibilityLabel = row.stringValue;
+        [v4 addSubview:row];
+    }
     it4.view = v4;
 
     [tabs addTabViewItem:it1];
@@ -1153,6 +1197,7 @@ static MyssSettingsWindowController *win_build_settings_controller(NSString *lan
     [win.contentView addSubview:win_make_button(saveStr, saveStr, @selector(onSave:), ctrl, NSMakeRect(468, 14, 136, 28))];
 
     ctrl.window = win;
+    ctrl.tabSegment = tabSeg;
     ctrl.tabView = tabs;
     ctrl.autoCopyCheck = copyChk;
     ctrl.loginItemCheck = loginChk;
@@ -1431,6 +1476,83 @@ static bool audit_control_truncated(NSString *title, NSFont *font, CGFloat avail
     return textW > (double)availWidth + 2.0;
 }
 
+static void audit_save_window_png(NSWindow *win, NSString *path) {
+    if (win == nil || path.length == 0) return;
+    @autoreleasepool {
+        [win layoutIfNeeded];
+        NSView *target = win.contentView.superview ?: win.contentView;
+        if (target == nil) return;
+        [target layoutSubtreeIfNeeded];
+        NSRect bounds = target.bounds;
+        if (bounds.size.width < 2.0 || bounds.size.height < 2.0) return;
+        NSBitmapImageRep *rep = [target bitmapImageRepForCachingDisplayInRect:bounds];
+        if (rep == nil) return;
+        [target cacheDisplayInRect:bounds toBitmapImageRep:rep];
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (png.length > 0) {
+            [png writeToFile:path atomically:YES];
+        }
+    }
+}
+
+static NSImage *audit_make_sample_image(CGFloat w, CGFloat h, BOOL isCollage) {
+    NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(w, h)];
+    [img lockFocus];
+    if (isCollage) {
+        [[NSColor colorWithCalibratedRed:0.11 green:0.15 blue:0.24 alpha:1.0] setFill];
+        NSRectFill(NSMakeRect(0, 0, w, h));
+        NSColor *tiles[4] = {
+            [NSColor colorWithCalibratedRed:0.18 green:0.42 blue:0.78 alpha:1.0],
+            [NSColor colorWithCalibratedRed:0.16 green:0.56 blue:0.54 alpha:1.0],
+            [NSColor colorWithCalibratedRed:0.48 green:0.30 blue:0.72 alpha:1.0],
+            [NSColor colorWithCalibratedRed:0.78 green:0.38 blue:0.24 alpha:1.0]
+        };
+        CGFloat pad = 16.0, gap = 12.0;
+        CGFloat tw = (w - pad * 2.0 - gap) * 0.5;
+        CGFloat th = (h - pad * 2.0 - gap) * 0.5;
+        for (int i = 0; i < 4; i++) {
+            CGFloat cx = pad + (i % 2) * (tw + gap);
+            CGFloat cy = pad + (1 - i / 2) * (th + gap);
+            NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(cx, cy, tw, th) xRadius:10.0 yRadius:10.0];
+            [tiles[i] setFill];
+            [bp fill];
+            NSString *lbl = [NSString stringWithFormat:@"Capture #%d", i + 1];
+            [lbl drawAtPoint:NSMakePoint(cx + 14.0, cy + th - 32.0)
+              withAttributes:@{
+                  NSFontAttributeName: [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold],
+                  NSForegroundColorAttributeName: [NSColor whiteColor]
+              }];
+        }
+    } else {
+        [[NSColor colorWithCalibratedRed:0.96 green:0.97 blue:0.99 alpha:1.0] setFill];
+        NSRectFill(NSMakeRect(0, 0, w, h));
+        [[NSColor colorWithCalibratedRed:0.12 green:0.16 blue:0.26 alpha:1.0] setFill];
+        NSRectFill(NSMakeRect(0, h - 42.0, w, 42.0));
+        [@"MySs Pure Blood Rewrite" drawAtPoint:NSMakePoint(16.0, h - 30.0)
+                                withAttributes:@{
+                                    NSFontAttributeName: [NSFont boldSystemFontOfSize:15.0],
+                                    NSForegroundColorAttributeName: [NSColor whiteColor]
+                                }];
+        [@"Line 1: ScreenCaptureKit + Display P3" drawAtPoint:NSMakePoint(18.0, h - 86.0)
+                                             withAttributes:@{
+                                                 NSFontAttributeName: [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular],
+                                                 NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.14 alpha:1.0]
+                                             }];
+        [@"Line 2: Vision OCR 隔离进程识别" drawAtPoint:NSMakePoint(18.0, h - 122.0)
+                                        withAttributes:@{
+                                            NSFontAttributeName: [NSFont systemFontOfSize:13.0],
+                                            NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.18 alpha:1.0]
+                                        }];
+        [@"Line 3: 16-Band SIMD Scroll Stitcher" drawAtPoint:NSMakePoint(18.0, h - 158.0)
+                                             withAttributes:@{
+                                                 NSFontAttributeName: [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular],
+                                                 NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.14 alpha:1.0]
+                                             }];
+    }
+    [img unlockFocus];
+    return img;
+}
+
 int32_t myss_mac_debug_render_audit(
     const uint8_t *out_dir,
     uint64_t out_dir_len,
@@ -1460,11 +1582,31 @@ int32_t myss_mac_debug_render_audit(
         __weak MyssShelfController *weakShelf = nil;
 
         @autoreleasepool {
+            NSImage *ocrSample = audit_make_sample_image(360.0, 220.0, NO);
+            NSImage *collageSample = audit_make_sample_image(640.0, 400.0, YES);
+            NSArray<NSValue *> *sampleBoxes = @[
+                [NSValue valueWithRect:CGRectMake(0.04, 0.06, 0.62, 0.13)],
+                [NSValue valueWithRect:CGRectMake(0.05, 0.30, 0.86, 0.12)],
+                [NSValue valueWithRect:CGRectMake(0.05, 0.47, 0.72, 0.12)],
+                [NSValue valueWithRect:CGRectMake(0.05, 0.64, 0.84, 0.12)]
+            ];
+            NSString *sampleOcrText = @"MySs Pure Blood Rewrite\nLine 1: ScreenCaptureKit + Display P3\nLine 2: Vision OCR 隔离进程识别\nLine 3: 16-Band SIMD Scroll Stitcher";
+
             MyssSettingsWindowController *sc = win_build_settings_controller(lang, @"{}");
-            MyssOcrWindowController *oc = win_build_ocr_controller(nil, @[[NSValue valueWithRect:CGRectMake(0.1, 0.2, 0.5, 0.1)]], @"Sample OCR", @"Copy Text", @"Translate");
-            MyssTranslateWindowController *tc = win_build_translate_controller(@"Hello", @"你好");
-            MyssCollageWindowController *cc = win_build_collage_controller(nil);
+            MyssOcrWindowController *oc = win_build_ocr_controller(ocrSample, sampleBoxes, sampleOcrText, @"Copy Text", @"Translate");
+            MyssTranslateWindowController *tc = win_build_translate_controller(
+                @"MySs is a native macOS screenshot, OCR, and recording tool rewritten in Blood.",
+                @"MySs 是一款使用 Blood 语言重写的原生 macOS 截图、识字与录屏工具。"
+            );
+            MyssCollageWindowController *cc = win_build_collage_controller(collageSample);
             MyssShelfController *sh = win_build_shelf_controller();
+            for (NSUInteger s = 0; s < 3; s++) {
+                NSString *lbl = [NSString stringWithFormat:@"Shot #%lu", (unsigned long)(s + 1)];
+                NSButton *card = win_make_button(lbl, lbl, nil, nil, NSMakeRect(0, 0, 128, 62));
+                card.bezelStyle = NSBezelStyleRegularSquare;
+                [card.heightAnchor constraintEqualToConstant:62.0].active = YES;
+                [sh.stack addArrangedSubview:card];
+            }
 
             weakSettings = sc;
             weakOcr = oc;
@@ -1478,8 +1620,9 @@ int32_t myss_mac_debug_render_audit(
             if (fabs(fit.size.width - 390.0) > 1.0 || fabs(fit.size.height - 195.0) > 1.0) {
                 liveTextOk = false;
             }
+            oc.liveView.image = ocrSample;
 
-            /* Inspect every control across all windows & all 4 Settings tabs */
+            /* Inspect every control across all windows & all 4 Settings tabs before snapshot layout */
             NSMutableArray<NSView *> *allViews = [NSMutableArray array];
             audit_collect_views(sc.window.contentView, allViews);
             for (NSTabViewItem *tab in sc.tabView.tabViewItems) {
@@ -1515,6 +1658,22 @@ int32_t myss_mac_debug_render_audit(
                     }
                 }
             }
+
+            /* Render offscreen window PNG snapshots for visual verification */
+            NSArray<NSString *> *tabSlugs = @[@"general", @"capture", @"ocr", @"shortcuts"];
+            for (NSInteger ti = 0; ti < 4; ti++) {
+                sc.tabSegment.selectedSegment = ti;
+                [sc.tabView selectTabViewItemAtIndex:ti];
+                NSString *fname = [NSString stringWithFormat:@"settings-%@-%@.png", tabSlugs[(NSUInteger)ti], lang];
+                audit_save_window_png(sc.window, [dir stringByAppendingPathComponent:fname]);
+            }
+            sc.tabSegment.selectedSegment = 0;
+            [sc.tabView selectTabViewItemAtIndex:0];
+
+            audit_save_window_png(oc.window, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"ocr-livetext-%@.png", lang]]);
+            audit_save_window_png(tc.panel,  [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"translate-%@.png", lang]]);
+            audit_save_window_png(cc.window, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"collage-%@.png", lang]]);
+            audit_save_window_png(sh.panel,  [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"shelf-%@.png", lang]]);
 
             /* Close all controllers cleanly so ARC releases every object */
             sc.window.delegate = nil; [sc.window close]; sc.window = nil;
