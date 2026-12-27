@@ -1,17 +1,469 @@
 /// Native macOS host service and C-ABI bindings (`namespace myss_mac`).
+/// Wraps the ARC Objective-C shims (`mac_app.m`, `mac_capture.m`, `mac_overlay.m`,
+/// `mac_vision_net.m`) behind a narrow, leak-free, zero-`unsafe` Blood service API.
 namespace myss_mac
+
+priv const MAC_OK: i32 = 0i32
+priv const MAC_CANCELLED: i32 = 1i32
+priv const MAC_ERR_INVALID_ARG: i32 = -1i32
+priv const MAC_ERR_FAILED: i32 = -2i32
+priv const MAC_ERR_NO_PERMISSION: i32 = -3i32
+priv const MAC_ERR_NO_APP: i32 = -4i32
+priv const MAC_ERR_NOT_FOUND: i32 = -5i32
+priv const MAC_ERR_INVALID_URL: i32 = -6i32
+priv const MAC_ERR_TIMEOUT: i32 = -7i32
+priv const MAC_ERR_UNSUPPORTED: i32 = -8i32
+
+priv const CS_SRGB: i32 = 0i32
+priv const CS_DISPLAY_P3: i32 = 1i32
+
+priv const MAX_BUF_BYTES: u64 = 134217728u64
+priv const MAX_SECRET_BYTES: u64 = 65536u64
+
+/// Event inbox codes (`HostEvent.kind`).
+pub const EVENT_NONE: u32 = 0u32
+pub const EVENT_MENU_CAPTURE_AREA: u32 = 1u32
+pub const EVENT_MENU_CAPTURE_FULL: u32 = 2u32
+pub const EVENT_MENU_LONG_SHOT: u32 = 3u32
+pub const EVENT_MENU_PIN_CLIPBOARD: u32 = 4u32
+pub const EVENT_MENU_CAPTURE_OCR: u32 = 5u32
+pub const EVENT_MENU_QUIT: u32 = 6u32
+pub const EVENT_HOTKEY: u32 = 10u32
+pub const EVENT_OVERLAY_CANCEL: u32 = 20u32
+pub const EVENT_OVERLAY_COPY: u32 = 21u32
+pub const EVENT_OVERLAY_SAVE: u32 = 22u32
+pub const EVENT_OVERLAY_PIN: u32 = 23u32
+pub const EVENT_OVERLAY_OCR: u32 = 24u32
+pub const EVENT_PIN_COPY: u32 = 30u32
+pub const EVENT_PIN_SAVE: u32 = 31u32
+pub const EVENT_PIN_OCR: u32 = 32u32
+pub const EVENT_PIN_CLOSED: u32 = 33u32
+
+/// Annotation command kind codes for 12-`f64` flat records in `render_annotations`.
+pub const CMD_RECT: f64 = 1.0
+pub const CMD_ELLIPSE: f64 = 2.0
+pub const CMD_ARROW: f64 = 3.0
+pub const CMD_LINE: f64 = 4.0
+pub const CMD_PEN: f64 = 5.0
+pub const CMD_MARKER: f64 = 6.0
+pub const CMD_TEXT: f64 = 7.0
+pub const CMD_COUNTER: f64 = 8.0
+pub const CMD_MOSAIC: f64 = 9.0
+pub const CMD_BLUR: f64 = 10.0
+pub const CMD_SPOTLIGHT: f64 = 11.0
+pub const CMD_CROP: f64 = 12.0
+
+/// Carbon modifier masks for `register_hotkey`.
+pub const MOD_CMD: u32 = 256u32
+pub const MOD_SHIFT: u32 = 512u32
+pub const MOD_OPTION: u32 = 2048u32
+pub const MOD_CONTROL: u32 = 4096u32
+
+@derive(Copy, Eq, Show)
+pub enum MacError {
+    Cancelled,
+    InvalidArg,
+    Failed,
+    NoPermission,
+    NoApp,
+    NotFound,
+    InvalidUrl,
+    Timeout,
+    Unsupported,
+}
+
+@derive(Eq)
+pub struct HostEvent {
+    pub kind: u32
+    pub param1: i64
+    pub param2: i64
+    pub param3: i64
+    pub param4: i64
+    pub payload: Vec<u8>
+}
+
+@derive(Eq)
+pub struct HttpResponse {
+    pub status: i32
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct OcrLine {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct BarcodeHit {
+    pub symbology: str
+    pub payload: str
+}
+
+@derive(Eq)
+pub struct VisionOcrResult {
+    pub lines: Vec<OcrLine>
+    pub barcodes: Vec<BarcodeHit>
+    pub raw: str
+}
 
 @target(os: "macos")
 pub extern service MacSys {
     fn abi_version() -> u32 = "myss_mac_abi_version"
     fn main_screen_scale() -> f64 = "myss_mac_main_screen_scale"
     fn has_screen_capture_permission() -> i32 = "myss_mac_has_screen_capture_permission"
+    fn has_tcc_cdhash() -> i32 = "myss_mac_has_tcc_cdhash"
+
+    fn buf_copy(token: u64, mut out: [u8]) -> u64 = "myss_mac_buf_copy"
+    fn buf_free(token: u64) = "myss_mac_buf_free"
+
+    fn event_push_bytes(
+        kind: u32,
+        param1: i64,
+        param2: i64,
+        param3: i64,
+        param4: i64,
+        payload: [u8],
+    ) -> i32 = "myss_mac_event_push_bytes"
+
+    fn poll_event(
+        mut out_kind: u32,
+        mut out_param1: i64,
+        mut out_param2: i64,
+        mut out_param3: i64,
+        mut out_param4: i64,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_poll_event"
+
+    fn event_clear() = "myss_mac_event_clear"
+
+    fn app_init() -> i32 = "myss_mac_app_init"
+    fn pump_events(timeout_ms: u32) -> i32 = "myss_mac_pump_events"
+    fn register_hotkey(id: u32, keycode: u32, modifiers: u32) -> i32 = "myss_mac_register_hotkey"
+    fn unregister_hotkey(id: u32) -> i32 = "myss_mac_unregister_hotkey"
+    fn unregister_all_hotkeys() = "myss_mac_unregister_all_hotkeys"
+    fn show_toast(title: [u8], body: [u8], duration_ms: u32) -> i32 = "myss_mac_show_toast"
+    fn save_panel(default_name: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_save_panel"
+    fn open_url(url: [u8]) -> i32 = "myss_mac_open_url"
+    fn reveal_file(path: [u8]) -> i32 = "myss_mac_reveal_file"
+
+    fn capture_display_rgba(
+        display_id: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_scale: f64,
+        mut out_cs: i32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_capture_display_rgba"
+
+    fn list_window_rects(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_list_window_rects"
+
+    fn encode_png_rgba(
+        rgba: [u8],
+        w: u32,
+        h: u32,
+        scale: f64,
+        color_space: i32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_encode_png_rgba"
+
+    fn encode_jpeg_rgba(
+        rgba: [u8],
+        w: u32,
+        h: u32,
+        scale: f64,
+        color_space: i32,
+        quality: f64,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_encode_jpeg_rgba"
+
+    fn decode_image_rgba(
+        bytes: [u8],
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_scale: f64,
+        mut out_cs: i32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_decode_image_rgba"
+
+    fn clipboard_write_png(png: [u8]) -> i32 = "myss_mac_clipboard_write_png"
+    fn clipboard_write_text(utf8: [u8]) -> i32 = "myss_mac_clipboard_write_text"
+    fn clipboard_read_png(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_clipboard_read_png"
+    fn clipboard_read_text(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_clipboard_read_text"
+
+    fn render_annotations_rgba(
+        base_rgba: [u8],
+        w: u32,
+        h: u32,
+        scale: f64,
+        cmds_f64: [f64],
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_render_annotations_rgba"
+
+    fn overlay_begin(
+        rgba: [u8],
+        w: u32,
+        h: u32,
+        scale: f64,
+        snap_rects_f64: [f64],
+    ) -> i32 = "myss_mac_overlay_begin"
+
+    fn overlay_close() = "myss_mac_overlay_close"
+
+    fn pin_show(
+        rgba: [u8],
+        w: u32,
+        h: u32,
+        scale: f64,
+        x: f64,
+        y: f64,
+        mut out_pin_id: u32,
+    ) -> i32 = "myss_mac_pin_show"
+
+    fn pin_close(pin_id: u32) -> i32 = "myss_mac_pin_close"
+    fn pin_close_all() = "myss_mac_pin_close_all"
+
+    fn vision_ocr_rgba(
+        rgba: [u8],
+        w: u32,
+        h: u32,
+        accurate: i32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_vision_ocr_rgba"
+
+    fn http_post_json(
+        url: [u8],
+        auth_header: [u8],
+        body: [u8],
+        timeout_ms: u32,
+        mut out_status: i32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_http_post_json"
+
+    fn http_get(
+        url: [u8],
+        auth_header: [u8],
+        timeout_ms: u32,
+        mut out_status: i32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_http_get"
+
+    fn sha256(data: [u8], mut out_32: [u8]) -> i32 = "myss_mac_sha256"
+    fn hmac_sha256(key: [u8], data: [u8], mut out_32: [u8]) -> i32 = "myss_mac_hmac_sha256"
+
+    fn keychain_set(service_name: [u8], account: [u8], secret: [u8]) -> i32 = "myss_mac_keychain_set"
+    fn keychain_get(
+        service_name: [u8],
+        account: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "myss_mac_keychain_get"
+    fn keychain_delete(service_name: [u8], account: [u8]) -> i32 = "myss_mac_keychain_delete"
+
+    fn dict_lookup(word: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_dict_lookup"
+    fn ax_selected_text(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_ax_selected_text"
 }
 
 pub service MacHost {
     fn abi_version() -> u32
     fn main_screen_scale() -> f64
     fn has_screen_capture_permission() -> bool
+    fn has_tcc_cdhash() -> bool
+
+    fn app_init() fails { MacError }
+    fn pump_events(timeout_ms: u32) -> i32 fails { MacError }
+    fn push_event(kind: u32, p1: i64, p2: i64, p3: i64, p4: i64, payload: [u8]) fails { MacError }
+    fn poll_event() -> Option<HostEvent> fails { MacError }
+    fn clear_events()
+
+    fn register_hotkey(id: u32, keycode: u32, modifiers: u32) fails { MacError }
+    fn unregister_hotkey(id: u32) fails { MacError }
+    fn unregister_all_hotkeys()
+
+    fn show_toast(title: str, body: str, duration_ms: u32) fails { MacError }
+    fn save_panel(default_name: str) -> Option<str> fails { MacError }
+    fn open_url(url: str) fails { MacError }
+    fn reveal_file(path: str) fails { MacError }
+
+    fn capture_display_rgba(display_id: u32) -> myss_core.PixelBuffer fails { MacError }
+    fn list_window_rects() -> Vec<myss_core.Rect> fails { MacError }
+    fn encode_png(buf: myss_core.PixelBuffer) -> Vec<u8> fails { MacError }
+    fn encode_jpeg(buf: myss_core.PixelBuffer, quality: f64) -> Vec<u8> fails { MacError }
+    fn decode_image(bytes: [u8]) -> myss_core.PixelBuffer fails { MacError }
+
+    fn clipboard_write_png(png: [u8]) fails { MacError }
+    fn clipboard_write_text(text: str) fails { MacError }
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { MacError }
+    fn clipboard_read_text() -> Option<str> fails { MacError }
+
+    fn render_annotations(base: myss_core.PixelBuffer, cmds: [f64]) -> myss_core.PixelBuffer fails { MacError }
+
+    fn overlay_begin(backdrop: myss_core.PixelBuffer, snap_rects: [myss_core.Rect]) fails { MacError }
+    fn overlay_close()
+    fn pin_show(img: myss_core.PixelBuffer, x: f64, y: f64) -> u32 fails { MacError }
+    fn pin_close(pin_id: u32) fails { MacError }
+    fn pin_close_all()
+
+    fn vision_ocr(img: myss_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError }
+    fn http_post_json(url: str, auth_header: str, body: [u8], timeout_ms: u32) -> HttpResponse fails { MacError }
+    fn http_get(url: str, auth_header: str, timeout_ms: u32) -> HttpResponse fails { MacError }
+    fn sha256(data: [u8]) -> Vec<u8> fails { MacError }
+    fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> fails { MacError }
+    fn keychain_set(service_name: str, account: str, secret: [u8]) fails { MacError }
+    fn keychain_get(service_name: str, account: str) -> Vec<u8> fails { MacError }
+    fn keychain_delete(service_name: str, account: str) fails { MacError }
+    fn dict_lookup(word: str) -> Option<str> fails { MacError }
+    fn ax_selected_text() -> Option<str> fails { MacError }
+}
+
+priv fn status_to_error(code: i32) -> MacError {
+    if code == MAC_CANCELLED {
+        MacError.Cancelled
+    } else if code == MAC_ERR_INVALID_ARG {
+        MacError.InvalidArg
+    } else if code == MAC_ERR_NO_PERMISSION {
+        MacError.NoPermission
+    } else if code == MAC_ERR_NO_APP {
+        MacError.NoApp
+    } else if code == MAC_ERR_NOT_FOUND {
+        MacError.NotFound
+    } else if code == MAC_ERR_INVALID_URL {
+        MacError.InvalidUrl
+    } else if code == MAC_ERR_TIMEOUT {
+        MacError.Timeout
+    } else if code == MAC_ERR_UNSUPPORTED {
+        MacError.Unsupported
+    } else {
+        MacError.Failed
+    }
+}
+
+priv fn color_space_to_i32(cs: myss_core.ColorSpaceKind) -> i32 {
+    match cs {
+        .Srgb => CS_SRGB
+        .DisplayP3 => CS_DISPLAY_P3
+        .Unknown => 2i32
+    }
+}
+
+priv fn i32_to_color_space(tag: i32) -> myss_core.ColorSpaceKind {
+    if tag == CS_SRGB {
+        myss_core.ColorSpaceKind.Srgb
+    } else if tag == CS_DISPLAY_P3 {
+        myss_core.ColorSpaceKind.DisplayP3
+    } else {
+        myss_core.ColorSpaceKind.Unknown
+    }
+}
+
+priv fn copy_token_bytes(token: u64, n: u64) -> Vec<u8> needs { MacSys } fails { MacError } {
+    if n == 0u64 {
+        return []
+    }
+    if n > MAX_BUF_BYTES {
+        fail .Failed
+    }
+    let raw = std.bytes.Bytes.zeroed(n)
+    let dst: [u8] = raw.slice_mut(0u64, n)
+    let got: u64 = MacSys.buf_copy(token, mut dst)
+    if got != n {
+        fail .Failed
+    }
+    raw.into_vec()
+}
+
+priv fn bytes_to_str(bytes: [u8]) -> str fails { MacError } {
+    try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Failed
+    }
+}
+
+/// Parses structured `LINE\tx\ty\tw\th\ttext` and `BARCODE\tsymbology\tpayload` output from Vision OCR.
+pub fn parse_vision_ocr_output(raw: str) -> VisionOcrResult {
+    let lines: Vec<OcrLine> = []
+    let barcodes: Vec<BarcodeHit> = []
+    let raw_lines = raw.lines()
+    for i in 0..raw_lines.len() {
+        let ln = raw_lines[i]
+        if ln.is_empty() {
+            continue
+        }
+        let cols = ln.split("\t")
+        if cols.len() >= 6u64 && cols[0u64] == "LINE" {
+            let x = std.num.parse_f64(cols[1u64]) ?? 0.0
+            let y = std.num.parse_f64(cols[2u64]) ?? 0.0
+            let w = std.num.parse_f64(cols[3u64]) ?? 0.0
+            let h = std.num.parse_f64(cols[4u64]) ?? 0.0
+            lines.push(OcrLine { x, y, w, h, text: cols[5u64].clone() })
+        } else if cols.len() >= 3u64 && cols[0u64] == "BARCODE" {
+            barcodes.push(BarcodeHit {
+                symbology: cols[1u64].clone(),
+                payload: cols[2u64].clone(),
+            })
+        }
+    }
+    VisionOcrResult { lines, barcodes, raw: raw.clone() }
+}
+
+/// Decodes an overlay or pin image event payload into a `myss_core.PixelBuffer`.
+pub fn event_to_pixel_buffer(ev: HostEvent) -> Option<myss_core.PixelBuffer> {
+    if ev.kind == EVENT_OVERLAY_COPY || ev.kind == EVENT_OVERLAY_SAVE ||
+       ev.kind == EVENT_OVERLAY_PIN || ev.kind == EVENT_OVERLAY_OCR {
+        if ev.param1 <= 0i64 || ev.param2 <= 0i64 {
+            return .None
+        }
+        let w = ev.param1.to_u32()
+        let h = ev.param2.to_u32()
+        let expected = w.to_u64() * h.to_u64() * 4u64
+        if ev.payload.len() < expected {
+            return .None
+        }
+        let scale = if ev.param3 > 0i64 { ev.param3.to_f64() / 100.0 } else { 2.0 }
+        let cs = i32_to_color_space(ev.param4.to_i32())
+        return .Some(myss_core.PixelBuffer {
+            width: w,
+            height: h,
+            bytes_per_row: w * 4u32,
+            color_space: cs,
+            scale,
+            data: ev.payload.clone(),
+        })
+    }
+    if ev.kind == EVENT_PIN_COPY || ev.kind == EVENT_PIN_SAVE || ev.kind == EVENT_PIN_OCR {
+        if ev.param2 <= 0i64 || ev.param3 <= 0i64 {
+            return .None
+        }
+        let w = ev.param2.to_u32()
+        let h = ev.param3.to_u32()
+        let expected = w.to_u64() * h.to_u64() * 4u64
+        if ev.payload.len() < expected {
+            return .None
+        }
+        let scale = if ev.param4 > 0i64 { ev.param4.to_f64() / 100.0 } else { 2.0 }
+        return .Some(myss_core.PixelBuffer {
+            width: w,
+            height: h,
+            bytes_per_row: w * 4u32,
+            color_space: .Srgb,
+            scale,
+            data: ev.payload.clone(),
+        })
+    }
+    .None
 }
 
 pub layer MacHost.Live: MacHost needs { MacSys } {
@@ -29,10 +481,493 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if !(std.os.target() is .MacOs) { return false }
         MacSys.has_screen_capture_permission() != 0i32
     }
+
+    fn has_tcc_cdhash() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MacSys.has_tcc_cdhash() != 0i32
+    }
+
+    fn app_init() fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.app_init()
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn pump_events(timeout_ms: u32) -> i32 fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.pump_events(timeout_ms)
+        if rc < 0i32 { fail status_to_error(rc) }
+        rc
+    }
+
+    fn push_event(kind: u32, p1: i64, p2: i64, p3: i64, p4: i64, payload: [u8]) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.event_push_bytes(kind, p1, p2, p3, p4, payload)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn poll_event() -> Option<HostEvent> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let kind: u32 = 0u32
+        let p1: i64 = 0i64
+        let p2: i64 = 0i64
+        let p3: i64 = 0i64
+        let p4: i64 = 0i64
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.poll_event(mut kind, mut p1, mut p2, mut p3, mut p4, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc < 0i32 { fail status_to_error(rc) }
+        if rc == 0i32 { return .None }
+        let payload = copy_token_bytes(token, n)?
+        .Some(HostEvent { kind, param1: p1, param2: p2, param3: p3, param4: p4, payload })
+    }
+
+    fn clear_events() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.event_clear()
+    }
+
+    fn register_hotkey(id: u32, keycode: u32, modifiers: u32) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.register_hotkey(id, keycode, modifiers)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn unregister_hotkey(id: u32) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.unregister_hotkey(id)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn unregister_all_hotkeys() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.unregister_all_hotkeys()
+    }
+
+    fn show_toast(title: str, body: str, duration_ms: u32) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.show_toast(title, body, duration_ms)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn save_panel(default_name: str) -> Option<str> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.save_panel(default_name, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc == MAC_CANCELLED { return .None }
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let bytes = copy_token_bytes(token, n)?
+        .Some(bytes_to_str(bytes)?)
+    }
+
+    fn open_url(url: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.open_url(url)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn reveal_file(path: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.reveal_file(path)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn capture_display_rgba(display_id: u32) -> myss_core.PixelBuffer fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let scale: f64 = 1.0
+        let cs: i32 = CS_SRGB
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.capture_display_rgba(display_id, mut w, mut h, mut scale, mut cs, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let data = copy_token_bytes(token, n)?
+        myss_core.PixelBuffer {
+            width: w,
+            height: h,
+            bytes_per_row: w * 4u32,
+            color_space: i32_to_color_space(cs),
+            scale,
+            data,
+        }
+    }
+
+    fn list_window_rects() -> Vec<myss_core.Rect> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.list_window_rects(mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        if n == 0u64 { return [] }
+        if (n % 32u64) != 0u64 { fail .Failed }
+        let bytes = copy_token_bytes(token, n)?
+        let count = n / 32u64
+        let out = Vec.with_capacity<myss_core.Rect>(count)
+        for i in 0..count {
+            let off = i * 32u64
+            let x = std.f64.from_bits(std.bytes.load_u64_le(bytes, off))
+            let y = std.f64.from_bits(std.bytes.load_u64_le(bytes, off + 8u64))
+            let w = std.f64.from_bits(std.bytes.load_u64_le(bytes, off + 16u64))
+            let h = std.f64.from_bits(std.bytes.load_u64_le(bytes, off + 24u64))
+            out.push(myss_core.rect(x, y, w, h))
+        }
+        out
+    }
+
+    fn encode_png(buf: myss_core.PixelBuffer) -> Vec<u8> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.encode_png_rgba(
+            buf.data,
+            buf.width,
+            buf.height,
+            buf.scale,
+            color_space_to_i32(buf.color_space),
+            mut token,
+            mut n,
+        )
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        copy_token_bytes(token, n)?
+    }
+
+    fn encode_jpeg(buf: myss_core.PixelBuffer, quality: f64) -> Vec<u8> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.encode_jpeg_rgba(
+            buf.data,
+            buf.width,
+            buf.height,
+            buf.scale,
+            color_space_to_i32(buf.color_space),
+            quality,
+            mut token,
+            mut n,
+        )
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        copy_token_bytes(token, n)?
+    }
+
+    fn decode_image(bytes: [u8]) -> myss_core.PixelBuffer fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let scale: f64 = 1.0
+        let cs: i32 = CS_SRGB
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.decode_image_rgba(bytes, mut w, mut h, mut scale, mut cs, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let data = copy_token_bytes(token, n)?
+        myss_core.PixelBuffer {
+            width: w,
+            height: h,
+            bytes_per_row: w * 4u32,
+            color_space: i32_to_color_space(cs),
+            scale,
+            data,
+        }
+    }
+
+    fn clipboard_write_png(png: [u8]) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.clipboard_write_png(png)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn clipboard_write_text(text: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.clipboard_write_text(text)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.clipboard_read_png(mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        if n == 0u64 { return .None }
+        .Some(copy_token_bytes(token, n)?)
+    }
+
+    fn clipboard_read_text() -> Option<str> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.clipboard_read_text(mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        if n == 0u64 { return .None }
+        let bytes = copy_token_bytes(token, n)?
+        .Some(bytes_to_str(bytes)?)
+    }
+
+    fn render_annotations(base: myss_core.PixelBuffer, cmds: [f64]) -> myss_core.PixelBuffer fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.render_annotations_rgba(
+            base.data,
+            base.width,
+            base.height,
+            base.scale,
+            cmds,
+            mut token,
+            mut n,
+        )
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let data = copy_token_bytes(token, n)?
+        myss_core.PixelBuffer {
+            width: base.width,
+            height: base.height,
+            bytes_per_row: base.width * 4u32,
+            color_space: base.color_space,
+            scale: base.scale,
+            data,
+        }
+    }
+
+    fn overlay_begin(backdrop: myss_core.PixelBuffer, snap_rects: [myss_core.Rect]) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let flat = Vec.with_capacity<f64>(snap_rects.len() * 4u64)
+        for i in 0..snap_rects.len() {
+            let r = snap_rects[i]
+            flat.push(r.x)
+            flat.push(r.y)
+            flat.push(r.w)
+            flat.push(r.h)
+        }
+        let rc = MacSys.overlay_begin(backdrop.data, backdrop.width, backdrop.height, backdrop.scale, flat)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn overlay_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.overlay_close()
+    }
+
+    fn pin_show(img: myss_core.PixelBuffer, x: f64, y: f64) -> u32 fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let pin_id: u32 = 0u32
+        let rc = MacSys.pin_show(img.data, img.width, img.height, img.scale, x, y, mut pin_id)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        pin_id
+    }
+
+    fn pin_close(pin_id: u32) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.pin_close(pin_id)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn pin_close_all() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.pin_close_all()
+    }
+
+    fn vision_ocr(img: myss_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let acc_i32: i32 = if accurate { 1i32 } else { 0i32 }
+        let rc = MacSys.vision_ocr_rgba(img.data, img.width, img.height, acc_i32, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        if n == 0u64 {
+            return VisionOcrResult { lines: [], barcodes: [], raw: "" }
+        }
+        let bytes = copy_token_bytes(token, n)?
+        let raw = bytes_to_str(bytes)?
+        parse_vision_ocr_output(raw)
+    }
+
+    fn http_post_json(url: str, auth_header: str, body: [u8], timeout_ms: u32) -> HttpResponse fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let status: i32 = 0i32
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.http_post_json(url, auth_header, body, timeout_ms, mut status, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let resp_body = copy_token_bytes(token, n)?
+        HttpResponse { status, body: resp_body }
+    }
+
+    fn http_get(url: str, auth_header: str, timeout_ms: u32) -> HttpResponse fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let status: i32 = 0i32
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.http_get(url, auth_header, timeout_ms, mut status, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        let resp_body = copy_token_bytes(token, n)?
+        HttpResponse { status, body: resp_body }
+    }
+
+    fn sha256(data: [u8]) -> Vec<u8> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let out = std.bytes.Bytes.zeroed(32u64)
+        let dst: [u8] = out.slice_mut(0u64, 32u64)
+        let rc = MacSys.sha256(data, mut dst)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        out.into_vec()
+    }
+
+    fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let out = std.bytes.Bytes.zeroed(32u64)
+        let dst: [u8] = out.slice_mut(0u64, 32u64)
+        let rc = MacSys.hmac_sha256(key, data, mut dst)
+        if rc != MAC_OK { fail status_to_error(rc) }
+        out.into_vec()
+    }
+
+    fn keychain_set(service_name: str, account: str, secret: [u8]) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.keychain_set(service_name, account, secret)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn keychain_get(service_name: str, account: str) -> Vec<u8> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let scratch = std.bytes.Bytes.zeroed(MAX_SECRET_BYTES)
+        let out_len: u64 = 0u64
+        let rc: i32 = {
+            let dst: [u8] = scratch.slice_mut(0u64, MAX_SECRET_BYTES)
+            MacSys.keychain_get(service_name, account, mut dst, mut out_len)
+        }
+        if rc != MAC_OK {
+            scratch.zeroize()
+            fail status_to_error(rc)
+        }
+        if out_len == 0u64 || out_len > MAX_SECRET_BYTES {
+            scratch.zeroize()
+            fail .Failed
+        }
+        let res = std.bytes.Bytes.with_capacity(out_len)
+        res.push_bytes(scratch.view_range(0u64, out_len))
+        scratch.zeroize()
+        res.into_vec()
+    }
+
+    fn keychain_delete(service_name: str, account: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.keychain_delete(service_name, account)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn dict_lookup(word: str) -> Option<str> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.dict_lookup(word, mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc == MAC_ERR_NOT_FOUND { return .None }
+        if rc != MAC_OK { fail status_to_error(rc) }
+        if n == 0u64 { return .None }
+        let bytes = copy_token_bytes(token, n)?
+        .Some(bytes_to_str(bytes)?)
+    }
+
+    fn ax_selected_text() -> Option<str> fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc = MacSys.ax_selected_text(mut token, mut n)
+        defer MacSys.buf_free(token)
+        if rc == MAC_ERR_NOT_FOUND { return .None }
+        if rc != MAC_OK { fail status_to_error(rc) }
+        if n == 0u64 { return .None }
+        let bytes = copy_token_bytes(token, n)?
+        .Some(bytes_to_str(bytes)?)
+    }
 }
 
 pub layer MacHost.Stub: MacHost {
     fn abi_version() -> u32 { 1u32 }
     fn main_screen_scale() -> f64 { 2.0 }
     fn has_screen_capture_permission() -> bool { true }
+    fn has_tcc_cdhash() -> bool { false }
+
+    fn app_init() fails { MacError } {}
+    fn pump_events(_timeout_ms: u32) -> i32 fails { MacError } { 0i32 }
+    fn push_event(_kind: u32, _p1: i64, _p2: i64, _p3: i64, _p4: i64, _payload: [u8]) fails { MacError } {}
+    fn poll_event() -> Option<HostEvent> fails { MacError } { .None }
+    fn clear_events() {}
+
+    fn register_hotkey(_id: u32, _keycode: u32, _modifiers: u32) fails { MacError } {}
+    fn unregister_hotkey(_id: u32) fails { MacError } {}
+    fn unregister_all_hotkeys() {}
+
+    fn show_toast(_title: str, _body: str, _duration_ms: u32) fails { MacError } {}
+    fn save_panel(_default_name: str) -> Option<str> fails { MacError } { .None }
+    fn open_url(_url: str) fails { MacError } {}
+    fn reveal_file(_path: str) fails { MacError } {}
+
+    fn capture_display_rgba(_display_id: u32) -> myss_core.PixelBuffer fails { MacError } {
+        myss_core.pixel_buffer_blank(4u32, 4u32, myss_core.rgba(32u8, 64u8, 96u8, 255u8), 2.0)
+    }
+
+    fn list_window_rects() -> Vec<myss_core.Rect> fails { MacError } { [] }
+    fn encode_png(_buf: myss_core.PixelBuffer) -> Vec<u8> fails { MacError } { [] }
+    fn encode_jpeg(_buf: myss_core.PixelBuffer, _quality: f64) -> Vec<u8> fails { MacError } { [] }
+    fn decode_image(_bytes: [u8]) -> myss_core.PixelBuffer fails { MacError } {
+        myss_core.pixel_buffer_blank(1u32, 1u32, myss_core.rgba(0u8, 0u8, 0u8, 255u8), 1.0)
+    }
+
+    fn clipboard_write_png(_png: [u8]) fails { MacError } {}
+    fn clipboard_write_text(_text: str) fails { MacError } {}
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { MacError } { .None }
+    fn clipboard_read_text() -> Option<str> fails { MacError } { .None }
+
+    fn render_annotations(base: myss_core.PixelBuffer, _cmds: [f64]) -> myss_core.PixelBuffer fails { MacError } {
+        myss_core.PixelBuffer {
+            width: base.width,
+            height: base.height,
+            bytes_per_row: base.bytes_per_row,
+            color_space: base.color_space,
+            scale: base.scale,
+            data: base.data.clone(),
+        }
+    }
+
+    fn overlay_begin(_backdrop: myss_core.PixelBuffer, _snap_rects: [myss_core.Rect]) fails { MacError } {}
+    fn overlay_close() {}
+    fn pin_show(_img: myss_core.PixelBuffer, _x: f64, _y: f64) -> u32 fails { MacError } { 1u32 }
+    fn pin_close(_pin_id: u32) fails { MacError } {}
+    fn pin_close_all() {}
+
+    fn vision_ocr(_img: myss_core.PixelBuffer, _accurate: bool) -> VisionOcrResult fails { MacError } {
+        VisionOcrResult { lines: [], barcodes: [], raw: "" }
+    }
+
+    fn http_post_json(_url: str, _auth_header: str, _body: [u8], _timeout_ms: u32) -> HttpResponse fails { MacError } {
+        HttpResponse { status: 200i32, body: [] }
+    }
+
+    fn http_get(_url: str, _auth_header: str, _timeout_ms: u32) -> HttpResponse fails { MacError } {
+        HttpResponse { status: 200i32, body: [] }
+    }
+
+    fn sha256(_data: [u8]) -> Vec<u8> fails { MacError } { std.bytes.Bytes.zeroed(32u64).into_vec() }
+    fn hmac_sha256(_key: [u8], _data: [u8]) -> Vec<u8> fails { MacError } { std.bytes.Bytes.zeroed(32u64).into_vec() }
+    fn keychain_set(_service_name: str, _account: str, _secret: [u8]) fails { MacError } {}
+    fn keychain_get(_service_name: str, _account: str) -> Vec<u8> fails { MacError } { fail .NotFound }
+    fn keychain_delete(_service_name: str, _account: str) fails { MacError } {}
+    fn dict_lookup(_word: str) -> Option<str> fails { MacError } { .None }
+    fn ax_selected_text() -> Option<str> fails { MacError } { .None }
 }

@@ -1,0 +1,274 @@
+/// Round-trip and edge-case test suite for VisionWorkerProtocol, OCRStripPlanner,
+/// OCRTextFormatter, Sensitive PII redaction, LiveTextLayout, LLMProtocolHelpers,
+/// AppConfig (@derive(std.Json)), and Localization.
+namespace myss_core
+
+test "VisionWorkerProtocol request frame encodes and decodes with exact MSnip wire bytes" {
+    let buf = pixel_buffer_blank(4, 3, rgba(11, 22, 33, 255), 2.0)
+    assert set_pixel(mut buf, 2, 1, rgba(200, 100, 50, 255))
+
+    let .Some(wire) = encode_vision_request(.Ocr, true, true, false, buf) else { assert false; return }
+    // 20B header + 4*3*4 = 48B payload -> 68B total.
+    assert wire.len() == 68u64
+    // Verify little-endian 'MSVW' magic (0x4D535657 -> W, V, S, M).
+    assert wire[0] == 'W' && wire[1] == 'V' && wire[2] == 'S' && wire[3] == 'M'
+    // op = 1 (.Ocr), flags = 1 | 2 = 3.
+    assert wire[4] == 1u8 && wire[5] == 3u8
+
+    let .Some(decoded) = decode_vision_request(wire) else { assert false; return }
+    assert decoded.header.op == .Ocr
+    assert decoded.header.exact_code_mode
+    assert decoded.header.detect_barcodes
+    assert !decoded.header.include_char_boxes
+    assert decoded.header.width == 4u32 && decoded.header.height == 3u32
+    assert decoded.header.bytes_per_row == 16u32 && decoded.header.payload_len == 48u32
+    assert decoded.rgba.len() == 48u64
+    // Check mutated pixel at (2, 1): offset = (1 * 4 + 2) * 4 = 24.
+    assert decoded.rgba[24] == 200u8 && decoded.rgba[25] == 100u8 && decoded.rgba[26] == 50u8
+
+    // Bounds enforcement: max edge 16384 and max payload 64 MiB.
+    assert vision_can_transfer(16384, 1024)
+    assert !vision_can_transfer(16385, 100)
+    assert !vision_can_transfer(8192, 4096) // 128 MiB > 64 MiB
+    assert !vision_can_transfer(0, 100)
+
+    // Corrupt magic and truncated payload are rejected.
+    let bad = wire.clone()
+    bad[0] = 'X'
+    assert decode_vision_request(bad).is_none()
+    assert decode_vision_request(wire.view_of()[0..60]).is_none()
+}
+
+test "VisionWorkerProtocol response frame round-trips UTF-8 lines, char edges, and barcodes" {
+    let resp = VisionWorkerResponse {
+        observations: [
+            OcrLineObservation {
+                box_norm: rect(0.1, 0.75, 0.6, 0.08),
+                text: "Hello 世界",
+                char_edges: [0.1f32, 0.18f32, 0.25f32, 0.32f32, 0.40f32, 0.48f32, 0.55f32, 0.62f32, 0.70f32],
+            },
+        ],
+        barcodes: ["https://example.com/qr"],
+        sensitive_boxes: [rect(0.2, 0.3, 0.25, 0.05)],
+        barcode_items: [
+            DetectedBarcode {
+                payload: "https://example.com/qr",
+                box_norm: rect(0.7, 0.1, 0.2, 0.2),
+                is_qr_code: true,
+            },
+        ],
+    }
+
+    let .Some(wire) = encode_vision_response(resp, 0u32) else { assert false; return }
+    assert wire[0] == 'R' && wire[1] == 'V' && wire[2] == 'S' && wire[3] == 'M'
+
+    let .Some(pair) = decode_vision_response(wire) else { assert false; return }
+    assert pair.0 == 0u32
+    let dec = pair.1
+    assert dec.observations.len() == 1u64
+    assert dec.observations[0].text == "Hello 世界"
+    assert dec.observations[0].char_edges.len() == 9u64
+    assert dec.barcodes.len() == 1u64 && dec.barcodes[0] == "https://example.com/qr"
+    assert dec.sensitive_boxes.len() == 1u64
+    assert dec.barcode_items.len() == 1u64 && dec.barcode_items[0].is_qr_code
+
+    // Truncated response fails safely.
+    assert decode_vision_response(wire.view_of()[0..(wire.len() - 3)]).is_none()
+}
+
+test "OCRStripPlanner splits tall images with aspect > 6 and deduplicates overlap zone" {
+    // 600 x 3000 -> aspect 5.0 <= 6.0 -> single strip.
+    let single = plan_ocr_strips(3000, 600, OCR_DEFAULT_OVERLAP)
+    assert single.len() == 1u64
+    assert single[0].range_start == 0 && single[0].range_end == 3000
+
+    // 600 x 6000 -> aspect 10.0 > 6.0 -> multiple overlapping strips.
+    let strips = plan_ocr_strips(6000, 600, OCR_DEFAULT_OVERLAP)
+    assert strips.len() >= 3u64
+    assert strips[0].owned_start == 0
+    assert strips[strips.len() - 1].owned_end == 6000
+    // Adjacent strips overlap and have contiguous owned boundaries.
+    for i in 1u64..strips.len() {
+        assert strips[i].range_start < strips[i - 1].range_end
+        assert strips[i].owned_start == strips[i - 1].owned_end
+    }
+
+    // Simulate a line sitting right on the overlap boundary between strip 0 and strip 1.
+    let s0 = strips[0]
+    let s1 = strips[1]
+    let boundary_y = s0.owned_end.to_f64()
+    let s0_span = (s0.range_end - s0.range_start).to_f64()
+    let s1_span = (s1.range_end - s1.range_start).to_f64()
+    // Vision local y = (range_end - global_y) / span.
+    let local_y0 = (s0.range_end.to_f64() - boundary_y) / s0_span - 0.01
+    let local_y1 = (s1.range_end.to_f64() - boundary_y) / s1_span - 0.01
+
+    let per_strip: Vec<Vec<OcrLineObservation>> = [
+        [OcrLineObservation { box_norm: rect(0.1, local_y0, 0.5, 0.02), text: "Overlap Line", char_edges: [] }],
+        [OcrLineObservation { box_norm: rect(0.1, local_y1, 0.5, 0.02), text: "Overlap Line", char_edges: [] }],
+        [],
+    ]
+    let merged = dedup_ocr_strip_observations(per_strip, strips, 6000, true)
+    assert merged.len() == 1u64
+    assert merged[0].text == "Overlap Line"
+}
+
+test "OCRTextFormatter sorts reading order, merges paragraphs, and detects sensitive PII" {
+    let obs: Vec<OcrLineObservation> = [
+        OcrLineObservation { box_norm: rect(0.45, 0.80, 0.30, 0.05), text: "World", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.10, 0.80, 0.30, 0.05), text: "Hello", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.10, 0.72, 0.65, 0.05), text: "second line.", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.10, 0.50, 0.40, 0.05), text: "Next para", char_edges: [] },
+    ]
+    let preserved = ocr_format_text(obs, .PreserveLines)
+    assert preserved == "Hello World\nsecond line.\nNext para"
+
+    let merged = ocr_format_text(obs, .MergeParagraphs)
+    assert merged == "Hello World second line.\n\nNext para"
+
+    // Sensitive PII detector: API keys, emails, phones, IPv4 (ignoring 127.0.0.1).
+    let sample = "key=sk-proj-abcdef1234567890 mail=alice@example.com tel=138-1234-5678 ip=10.20.30.40 local=127.0.0.1"
+    let hits = detect_sensitive_pii(sample)
+    assert hits.len() == 4u64
+    assert hits[0].kind == .ApiKey && hits[0].matched_text == "sk-proj-abcdef1234567890"
+    assert hits[1].kind == .Email && hits[1].matched_text == "alice@example.com"
+    assert hits[2].kind == .Phone && hits[2].matched_text == "138-1234-5678"
+    assert hits[3].kind == .Ipv4 && hits[3].matched_text == "10.20.30.40"
+}
+
+test "LiveTextLayout maps aspect-fit view rects and supports drag selection hit-testing" {
+    // 200x100 (2:1) image inside a 200x200 view -> aspect-fit rect is (0, 50, 200, 100).
+    let img = size(200.0, 100.0)
+    let view = rect(0.0, 0.0, 200.0, 200.0)
+    let fit = live_text_aspect_fit_rect(img, view)
+    assert (fit.x - 0.0).abs() < 0.001 && (fit.y - 50.0).abs() < 0.001
+    assert (fit.w - 200.0).abs() < 0.001 && (fit.h - 100.0).abs() < 0.001
+
+    // Vision box at bottom-left y=0.70, h=0.20 -> top-left y in image is 0.10..0.30 -> view y = 60..80.
+    let vrect = live_text_norm_box_to_view_rect(rect(0.10, 0.70, 0.50, 0.20), img, view)
+    assert (vrect.x - 20.0).abs() < 0.001 && (vrect.y - 60.0).abs() < 0.001
+    assert (vrect.w - 100.0).abs() < 0.001 && (vrect.h - 20.0).abs() < 0.001
+
+    let doc = live_text_build([
+        OcrLineObservation { box_norm: rect(0.10, 0.70, 0.50, 0.20), text: "ABCDE", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.10, 0.30, 0.50, 0.20), text: "12345", char_edges: [] },
+    ], [])
+
+    // Hit test middle of first line in view coords (x=70, y=70).
+    let hit = live_text_hit_test_view(doc, point(70.0, 70.0), img, view)
+    assert hit is .Text { line: 0, .. }
+
+    // Drag from 'B' on line 0 (x=42, y=70) to after '3' on line 1 (x=82, y=110).
+    let .Some(sel) = live_text_drag_selection(doc, point(42.0, 70.0), point(82.0, 110.0), img, view) else { assert false; return }
+    let selected = live_text_selected_text(doc, sel)
+    assert selected == "BCDE\n123"
+    let rects = live_text_selection_rects(doc, sel)
+    assert rects.len() == 2u64
+}
+
+test "LLMProtocolHelpers builds valid JSON requests and parses incremental SSE across all 4 protocols" {
+    // Verify all 4 request builders emit valid RFC 8259 JSON via std.json.Cursor.
+    let r1 = build_llm_request_json(.OpenAIChat, "deepseek-chat", "Translate", "Hello \"world\"", true, true)
+    let c1 = std.json.Cursor.new(r1)
+    assert (try c1.field("reasoning_effort")).ok().is_some()
+
+    let r2 = build_llm_request_json(.OpenAIResponses, "gpt-5", "Translate", "Hi", true, true)
+    let c2 = std.json.Cursor.new(r2)
+    assert (try c2.field("reasoning")).ok().is_some()
+
+    let r3 = build_llm_request_json(.AnthropicMessages, "claude-sonnet-4", "Translate", "Hi", true, true)
+    let c3 = std.json.Cursor.new(r3)
+    assert (try c3.field("thinking")).ok().is_some()
+
+    let r4 = build_llm_request_json(.GeminiNative, "gemini-2.5-flash", "Translate", "Hi", true, true)
+    let c4 = std.json.Cursor.new(r4)
+    assert (try c4.field("generationConfig")).ok().is_some()
+
+    // OpenAI Chat incremental SSE across arbitrary mid-JSON split.
+    let p_oa = sse_parser_new(.OpenAIChat)
+    let d1 = sse_parser_feed(mut p_oa, "data: {\"choices\":[{\"delta\":{\"con")
+    assert d1.is_empty()
+    let d2 = sse_parser_feed(mut p_oa, "tent\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n")
+    assert d2.len() == 2u64 && d2[0] == "Hel" && d2[1] == "lo"
+    assert p_oa.done
+
+    // OpenAI Responses SSE skips reasoning deltas.
+    let p_resp = sse_parser_new(.OpenAIResponses)
+    let dr = sse_parser_feed(mut p_resp, "data: {\"type\":\"response.reasoning.delta\",\"delta\":\"hmm\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n")
+    assert dr.len() == 1u64 && dr[0] == "OK"
+
+    // Anthropic SSE skips thinking_delta and reads text_delta.
+    let p_ant = sse_parser_new(.AnthropicMessages)
+    let da = sse_parser_feed(mut p_ant, "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"...\"}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Bonjour\"}}\n\n")
+    assert da.len() == 1u64 && da[0] == "Bonjour"
+
+    // Gemini SSE skips thought:true parts.
+    let p_gem = sse_parser_new(.GeminiNative)
+    let dg = sse_parser_feed(mut p_gem, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"plan\",\"thought\":true},{\"text\":\"你好\"}]}}]}\n\n")
+    assert dg.len() == 1u64 && dg[0] == "你好"
+}
+
+test "LLMProtocolHelpers strips thinking tags and unpacks ⟦N⟧ numbered batches" {
+    assert strip_thinking_tags("<think>internal plan</think>\nFinal Answer") == "Final Answer"
+    assert strip_thinking_tags("<THINK>streaming without close") == ""
+    assert strip_thinking_tags("orphan</think>Clean") == "Clean"
+    assert strip_thinking_tags("Keep literal <think> in middle") == "Keep literal <think> in middle"
+
+    let src: Vec<str> = ["File", "Edit", "View"]
+    let packed = pack_numbered_lines(src)
+    assert packed == "⟦1⟧ File\n⟦2⟧ Edit\n⟦3⟧ View"
+
+    // Streaming partial with unclosed trailing marker "⟦3".
+    let partial = unpack_partial_numbered_lines("⟦1⟧ 文件\n⟦2⟧ 编辑\n⟦3", 3, .Some(src.clone()))
+    assert partial.ready_count == 2u64
+    assert partial.completed_count == 2u64
+    assert partial.slots[0] == .Some("文件")
+    assert partial.slots[1] == .Some("编辑")
+    assert partial.slots[2] == .None
+
+    // Full unpack ignores trailing model note for single-line source items.
+    let full = unpack_numbered_lines("⟦1⟧ 文件\n⟦2⟧ 编辑\n⟦3⟧ 视图\n注：以上为界面翻译", src)
+    assert full.len() == 3u64
+    assert full[0] == "文件" && full[1] == "编辑" && full[2] == "视图"
+}
+
+test "AppConfig JSON round-trip and Localization formatting with pluralization" {
+    let cfg = default_app_config()
+    let encoded = encode_app_config(cfg)
+    // Ensure no plaintext api_key or secret fields exist in JSON.
+    assert !encoded.contains("api_key")
+    assert !encoded.contains("secret")
+
+    let decoded = decode_app_config(encoded)?
+    assert decoded == cfg
+
+    assert localize("capture.area", .ZhHans) == "区域截图"
+    assert localize("capture.area", .ZhHant) == "區域截圖"
+    assert localize("capture.area", .En) == "Area Capture"
+
+    let tmpl_en = localize("status.copied_items", .En)
+    assert format_l10n(tmpl_en, ["1"]) == "Copied 1 item"
+    assert format_l10n(tmpl_en, ["3"]) == "Copied 3 items"
+    assert format_l10n(tmpl_en, ["0"]) == "Copied 0 items"
+    assert format_l10n("Swap %2$@ before %1$@ (100%%)", ["A", "B"]) == "Swap B before A (100%)"
+}
+
+test "LLM URL resolvers, local endpoint check, and extended PII patterns" {
+    assert resolve_openai_chat_url("https://api.openai.com") == "https://api.openai.com/v1/chat/completions"
+    assert resolve_openai_chat_url("https://open.bigmodel.cn/api/paas/v4/") == "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    assert resolve_openai_responses_url("https://api.openai.com/v1/chat/completions") == "https://api.openai.com/v1/responses"
+    assert resolve_anthropic_messages_url("") == "https://api.anthropic.com/v1/messages"
+    assert resolve_gemini_generate_url("", "models/gemini-2.5-flash", true) == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+    assert is_local_or_private_endpoint("http://127.0.0.1:11434/v1")
+    assert is_local_or_private_endpoint("http://192.168.1.25:8080/v1")
+    assert !is_local_or_private_endpoint("https://api.openai.com/v1")
+
+    // Extended PII: CN ID card (should not split into phone), bank card, GitHub PAT, JWT, fullwidth ＠ email.
+    let s = "id=11010119900307123X card=6222-0202-0001-2345 gh=ghp_1234567890abcdefghij mail=bob＠test.org"
+    let hits = detect_sensitive_pii(s)
+    assert hits.len() == 4u64
+    assert hits[0].kind == .IdCard && hits[0].matched_text == "11010119900307123X"
+    assert hits[1].kind == .BankCard && hits[1].matched_text == "6222-0202-0001-2345"
+    assert hits[2].kind == .ApiKey && hits[2].matched_text == "ghp_1234567890abcdefghij"
+    assert hits[3].kind == .Email && hits[3].matched_text == "bob＠test.org"
+}

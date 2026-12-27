@@ -1,0 +1,175 @@
+/// Unit tests for SparseGIF palette/diff engine, MediaClipEditPlan, and CaptureHistoryRing.
+namespace myss_core
+
+test "SparseGIF 512-slot palette table caps at 255 colors and rejects color 0" {
+    let tbl = palette_table_new()
+    assert !palette_table_insert(mut tbl, 0u32)
+
+    for i in 1u32..=255u32 {
+        let color = (0xFFu32 << 24u32) | i
+        assert palette_table_insert(mut tbl, color)
+    }
+    assert tbl.count == 255u32
+
+    // Re-inserting existing colors still succeeds.
+    assert palette_table_insert(mut tbl, (0xFFu32 << 24u32) | 1u32)
+    assert palette_table_insert(mut tbl, (0xFFu32 << 24u32) | 255u32)
+    assert tbl.count == 255u32
+
+    // 256th distinct color is rejected.
+    assert !palette_table_insert(mut tbl, (0xFFu32 << 24u32) | 256u32)
+    assert tbl.count == 255u32
+}
+
+test "count_unique_colors_capped_256 counts accurately and caps at 256" {
+    let buf = pixel_buffer_blank(32, 16, rgba(10, 20, 30, 255), 1.0)
+    assert count_unique_colors_capped_256(buf, IntRect { x: 0, y: 0, w: 32, h: 16 }) == 1u32
+
+    // Paint 200 distinct opaque colors.
+    for i in 0u32..200u32 {
+        let x = i % 32
+        let y = i / 32
+        assert set_pixel(mut buf, x, y, rgba((i & 255).to_u8(), ((i * 3) & 255).to_u8(), 90, 255))
+    }
+    assert count_unique_colors_capped_256(buf, IntRect { x: 0, y: 0, w: 32, h: 16 }) == 201u32
+
+    // Add 80 more distinct colors -> exceeds 255, capped at 256.
+    for i in 200u32..280u32 {
+        let x = i % 32
+        let y = i / 32
+        assert set_pixel(mut buf, x, y, rgba((i & 255).to_u8(), ((i * 5) & 255).to_u8(), 200, 255))
+    }
+    assert count_unique_colors_capped_256(buf, IntRect { x: 0, y: 0, w: 32, h: 16 }) == 256u32
+
+    // Translucent pixel is rejected by strict SparseGIF acceptance.
+    let trans = pixel_buffer_blank(8, 8, rgba(50, 60, 70, 255), 1.0)
+    assert set_pixel(mut trans, 2, 2, rgba(50, 60, 70, 128))
+    let tbl = palette_table_new()
+    assert !sparse_gif_accepts_colors(trans, IntRect { x: 0, y: 0, w: 8, h: 8 }, mut tbl)
+}
+
+test "diff_changed_rect computes exact bounding box and None on identical frames" {
+    let a = pixel_buffer_blank(64, 48, rgba(240, 240, 240, 255), 2.0)
+    let b = a.clone()
+
+    assert diff_changed_rect(a, b) == .None
+    assert sparse_gif_patch_rect(a, b) == IntRect { x: 0, y: 0, w: 1, h: 1 }
+
+    // Mutate two opposite corners of an interior sub-rectangle (10, 12) .. (35, 29).
+    assert set_pixel(mut b, 10, 12, rgba(255, 0, 0, 255))
+    assert set_pixel(mut b, 35, 29, rgba(0, 255, 0, 255))
+    assert diff_changed_rect(a, b) == .Some(IntRect { x: 10, y: 12, w: 26, h: 18 })
+
+    // Mismatched dimensions return None.
+    let c = pixel_buffer_blank(32, 48, rgba(240, 240, 240, 255), 2.0)
+    assert diff_changed_rect(a, c) == .None
+}
+
+test "MediaClipEditPlan handles trim, multi-cut split/delete, speed, crop, and GIF duration cap" {
+    let plan = media_plan_new(90.0, .Mp4, .Gif)
+    assert media_plan_is_identity_export(plan) == false
+    assert media_display_duration(media_plan_output_duration(plan)) == 90.0
+    assert media_plan_exceeds_gif_limit(plan)
+
+    // Speed 2x brings 90s -> 45s (under 60s GIF cap!).
+    plan.speed = .Double
+    assert media_display_duration(media_plan_output_duration(plan)) == 45.0
+    assert !media_plan_exceeds_gif_limit(plan)
+
+    // Reset to 1x and cut out the middle [20, 60] via two splits + delete.
+    plan.speed = .Normal
+    assert media_plan_split(mut plan, 20.0) == .Some(1u64)
+    assert media_plan_split(mut plan, 60.0) == .Some(2u64)
+    assert plan.clips.len() == 3u64
+    assert media_plan_delete_clip(mut plan, 1u64) == .Some(1u64)
+    assert plan.clips.len() == 2u64
+    assert media_display_duration(media_plan_source_kept_duration(plan)) == 50.0
+    assert !media_plan_exceeds_gif_limit(plan)
+
+    // Timeline mapping jumps seamlessly over the deleted [20, 60] gap.
+    let pos = media_plan_source_position(plan, 25.0)
+    assert pos.0 == 1u64
+    assert (pos.1 - 65.0).abs() < 0.001
+    assert media_plan_timeline_seconds(plan, 40.0) == .None
+    if media_plan_timeline_seconds(plan, 65.0) is .Some(tl) {
+        assert (tl - 25.0).abs() < 0.001
+    } else {
+        assert false
+    }
+
+    // Crop rect sanitization & even-aligned pixel crop.
+    media_plan_set_crop(mut plan, .Some(rect(0.0, 0.0, 1.0, 1.0)))
+    assert !media_plan_has_crop(plan)
+    media_plan_set_crop(mut plan, .Some(rect(0.1, 0.2, 0.5, 0.5)))
+    assert media_plan_has_crop(plan)
+    let p_crop = media_plan_pixel_crop_rect(plan, 1001, 501, true)
+    assert (p_crop.x & 1i32) == 0 && (p_crop.y & 1i32) == 0
+    assert (p_crop.w & 1i32) == 0 && (p_crop.h & 1i32) == 0
+}
+
+test "MediaClipEditPlan schedules GIF frames with speed and micro-frame coalescing" {
+    let plan = media_plan_new(1.0, .Gif, .Gif)
+    plan.speed = .Double
+    media_plan_set_outer_trim(mut plan, 0.2, 0.8)
+
+    let starts: Vec<f64> = [0.0, 0.2, 0.24, 0.3, 0.5, 0.7, 0.9]
+    let delays: Vec<f64> = [0.2, 0.04, 0.06, 0.2, 0.2, 0.2, 0.1]
+    let frames = media_plan_gif_frames(plan, starts, delays, 0.03, 2.0)
+    assert frames.len() >= 3
+    // First kept frame starts at source index 1 (0.2s), skipping trimmed [0.0, 0.2).
+    assert frames[0].source_index == 1u64
+    // Frame 2 had 0.04s / 2 = 0.02s (< 0.03s min_delay), so it coalesced cleanly.
+    let total_delay: f64 = 0.0
+    for f in frames {
+        assert f.delay >= 0.03
+        total_delay += f.delay
+    }
+    assert (total_delay - 0.3).abs() < 0.05
+}
+
+test "CaptureHistoryRing enforces safe eviction only after disk commit and protects shelf items" {
+    let ring = history_ring_new("/tmp/myss-hist", 2)
+
+    let .Some(e1) = history_ring_enqueue(mut ring, 800, 600, 2.0, 1000, false) else { assert false; return }
+    assert !e1.disk_committed
+    assert e1.planned_path == "/tmp/myss-hist/shot-1.png"
+    assert !history_entry_can_evict(e1)
+
+    let ev1 = history_ring_mark_committed(mut ring, e1.id)
+    assert ev1.is_empty()
+
+    let .Some(e2) = history_ring_enqueue(mut ring, 800, 600, 2.0, 2000, false) else { assert false; return }
+    let ev2 = history_ring_mark_committed(mut ring, e2.id)
+    assert ev2.is_empty()
+    assert ring.committed.len() == 2u64
+
+    // Enqueue 3rd item: NOT yet committed -> committed items 1 and 2 must NOT be evicted yet!
+    let .Some(e3) = history_ring_enqueue(mut ring, 800, 600, 2.0, 3000, false) else { assert false; return }
+    assert ring.committed.len() == 2u64
+    assert ring.pending.len() == 1u64
+    let vis = history_ring_entries(ring)
+    assert vis.len() == 2u64
+    assert vis[0].id == e3.id
+    assert vis[1].id == e2.id
+
+    // If e3 fails to write to disk, both committed entries remain safely intact!
+    assert history_ring_mark_failed(mut ring, e3.id)
+    assert ring.pending.is_empty()
+    assert ring.committed.len() == 2u64
+
+    // Pin e1 on shelf, then enqueue & commit e4 -> e1 is dropped from ring but NOT returned for deletion!
+    assert history_ring_set_shelf_kept(mut ring, e1.id, true)
+    let .Some(e4) = history_ring_enqueue(mut ring, 1024, 768, 2.0, 4000, false) else { assert false; return }
+    let ev4 = history_ring_mark_committed(mut ring, e4.id)
+    assert ev4.is_empty()
+    assert ring.committed.len() == 2u64
+    assert ring.committed[0].id == e4.id
+    assert ring.committed[1].id == e2.id
+
+    // Enqueue & commit e5 -> e2 (unpinned, disk_committed) IS safely evicted!
+    let .Some(e5) = history_ring_enqueue(mut ring, 1024, 768, 2.0, 5000, false) else { assert false; return }
+    let ev5 = history_ring_mark_committed(mut ring, e5.id)
+    assert ev5.len() == 1u64
+    assert ev5[0].id == e2.id
+    assert ev5[0].disk_committed
+}

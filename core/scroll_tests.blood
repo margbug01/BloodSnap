@@ -1,0 +1,367 @@
+/// Synthetic multi-frame verification suite for ScrollRowDigest, RowSearch,
+/// ScrollCapturePlan, ScrollPageCanvas, and ScrollStitcher.
+namespace myss_core
+
+@overflow(wrap)
+priv fn st_hash_u32(x: u32) -> u32 {
+    let v = x ^ (x >> 16)
+    let v2 = v * 0x45d9f3bu32
+    let v3 = v2 ^ (v2 >> 16)
+    v3 * 0x45d9f3bu32
+}
+
+/// Generates a rich, non-periodic synthetic virtual document of size `width x height`
+/// with distinct horizontal text-like strokes per row so every vertical shift is unique.
+@overflow(wrap)
+priv fn st_make_virtual_doc(width: u32, height: u32) -> PixelBuffer {
+    let buf = pixel_buffer_blank(width, height, rgba(245, 245, 248, 255), 1.0)
+    let bpr = buf.bytes_per_row.to_u64()
+    for y in 0u32..height {
+        let band_seed = st_hash_u32(y * 131u32 + 17u32)
+        // Unique multi-color pseudo-glyph blocks along the row so every row has distinct luma, chroma, and edge energy.
+        let is_text_line = (y % 7) != 0 && (y % 7) != 6
+        let row_off = y.to_u64() * bpr
+        for x in 0u32..width {
+            let cell = x / 6
+            let cell_h = st_hash_u32(band_seed ^ (cell * 2654435761u32))
+            let r: u8 = 244u8
+            let g: u8 = 244u8
+            let b: u8 = 248u8
+            if is_text_line && ((cell_h & 3u32) != 0u32) && ((x % 6) < 4) {
+                r = (30u32 + (cell_h & 0x7Fu32)).to_u8()
+                g = (25u32 + ((cell_h >> 8) & 0x7Fu32)).to_u8()
+                b = (35u32 + ((cell_h >> 16) & 0x7Fu32)).to_u8()
+            } else {
+                // Subtle unique row tint even on spacer lines.
+                let tint = (band_seed & 15u32).to_u8()
+                r = 235u8 + tint
+                g = 238u8 + (tint >> 1)
+                b = 240u8
+            }
+            let off = row_off + x.to_u64() * 4
+            buf.data[off] = r
+            buf.data[off + 1] = g
+            buf.data[off + 2] = b
+            buf.data[off + 3] = 255u8
+        }
+    }
+    buf
+}
+
+/// Slices a viewport `[scroll_y, scroll_y + view_h)` from a virtual document,
+/// optionally painting textured sticky top/bottom bars of height `sticky_top` / `sticky_bottom`.
+priv fn st_viewport_from_doc(
+    doc: PixelBuffer,
+    scroll_y: u32,
+    view_h: u32,
+    sticky_top: u32,
+    sticky_bottom: u32
+) -> PixelBuffer {
+    let w = doc.width
+    let out = pixel_buffer_blank(w, view_h, rgba(0, 0, 0, 255), doc.scale)
+    let bpr = (w * 4).to_u64()
+    let doc_bpr = doc.bytes_per_row.to_u64()
+    let body_end = if view_h > sticky_bottom { view_h - sticky_bottom } else { 0 }
+
+    for y in 0u32..view_h {
+        let dst_off = y.to_u64() * bpr
+        if y < sticky_top {
+            // Fixed textured top header bar.
+            for x in 0u32..w {
+                let off = dst_off + x.to_u64() * 4
+                let stripe = ((x / 5) + y) % 3 == 0
+                let is_border = y + 1 == sticky_top
+                out.data[off] = if is_border { 40u8 } else if stripe { 55u8 } else { 210u8 }
+                out.data[off + 1] = if is_border { 40u8 } else if stripe { 90u8 } else { 215u8 }
+                out.data[off + 2] = if is_border { 45u8 } else if stripe { 180u8 } else { 225u8 }
+                out.data[off + 3] = 255u8
+            }
+        } else if y >= body_end {
+            // Fixed textured bottom footer bar.
+            let ly = y - body_end
+            for x in 0u32..w {
+                let off = dst_off + x.to_u64() * 4
+                let stripe = ((x / 4) + ly * 2) % 3 == 0
+                let is_border = ly == 0
+                out.data[off] = if is_border { 35u8 } else if stripe { 160u8 } else { 220u8 }
+                out.data[off + 1] = if is_border { 35u8 } else if stripe { 70u8 } else { 215u8 }
+                out.data[off + 2] = if is_border { 40u8 } else if stripe { 60u8 } else { 210u8 }
+                out.data[off + 3] = 255u8
+            }
+        } else {
+            let src_y = scroll_y + (y - sticky_top)
+            let src_off = src_y.to_u64() * doc_bpr
+            for bx in 0u64..bpr {
+                out.data[dst_off + bx] = doc.data[src_off + bx]
+            }
+        }
+    }
+    out
+}
+
+priv fn st_assert_rows_equal(
+    actual: PixelBuffer,
+    actual_y: u32,
+    expected: PixelBuffer,
+    expected_y: u32,
+    row_count: u32
+) {
+    assert actual.width == expected.width
+    for r in 0u32..row_count {
+        for x in 0u32..actual.width {
+            let pa = pixel_at(actual, x, actual_y + r)
+            let pe = pixel_at(expected, x, expected_y + r)
+            assert pa == pe
+        }
+    }
+}
+
+/// Zero-heap-allocation budget check on hot SIMD row-difference functions.
+@budget(max_heap_allocs: 0)
+priv fn st_hot_row_diff_zero_alloc(a: ScrollRowDigest, b: ScrollRowDigest) -> i32 {
+    let acc: i32 = 0
+    for _ in 0u64..64u64 {
+        let d1 = row_masked_diff(a, b, 0xFFFFu16, 16, true, true)
+        let d2 = row_full_diff(a, b)
+        let ch = row_changed_bands(a, b, 10)
+        acc += d1 + d2 + std.u16.popcount(ch).to_i32()
+    }
+    acc
+}
+
+test "hot SIMD row diff runs with zero heap allocations" {
+    let doc = st_make_virtual_doc(160, 48)
+    let digest = build_frame_digest(doc, true)
+    assert digest.rows.len() == 48
+    let r0 = digest.rows[4]
+    let r1 = digest.rows[12]
+    let self_diff = st_hot_row_diff_zero_alloc(r0, r0)
+    assert self_diff == 0
+    let diff_sum = st_hot_row_diff_zero_alloc(r0, r1)
+    assert diff_sum > 0
+}
+
+test "scroll downward stitching is pixel exact across multiple frames" {
+    let doc = st_make_virtual_doc(160, 320)
+    let s = scroll_stitcher_new(4000)
+
+    let f0 = st_viewport_from_doc(doc, 0, 120, 0, 0)
+    let f1 = st_viewport_from_doc(doc, 35, 120, 0, 0)
+    let f2 = st_viewport_from_doc(doc, 72, 120, 0, 0)
+    let f3 = st_viewport_from_doc(doc, 110, 120, 0, 0)
+
+    assert push_frame(mut s, f0) == .Initial
+    assert push_frame(mut s, f1) == .Extended { dy: 35 }
+    assert push_frame(mut s, f2) == .Extended { dy: 37 }
+    assert push_frame(mut s, f3) == .Extended { dy: 38 }
+
+    let out = export_image(s)
+    assert out.width == 160
+    assert out.height == 230
+    st_assert_rows_equal(out, 0, doc, 0, 230)
+}
+
+test "scroll upward stitching uses negative page coordinates and is pixel exact" {
+    let doc = st_make_virtual_doc(160, 300)
+    let s = scroll_stitcher_new(4000)
+
+    let f0 = st_viewport_from_doc(doc, 140, 120, 0, 0)
+    let f1 = st_viewport_from_doc(doc, 105, 120, 0, 0)
+    let f2 = st_viewport_from_doc(doc, 65, 120, 0, 0)
+
+    assert push_frame(mut s, f0) == .Initial
+    assert push_frame(mut s, f1) == .Extended { dy: -35 }
+    assert push_frame(mut s, f2) == .Extended { dy: -40 }
+    assert s.current_top == -75
+
+    let out = export_image(s)
+    assert out.width == 160
+    assert out.height == 195
+    st_assert_rows_equal(out, 0, doc, 65, 195)
+}
+
+test "scroll reverse across origin stitches both sides without duplicates" {
+    let doc = st_make_virtual_doc(160, 320)
+    let s = scroll_stitcher_new(4000)
+
+    // Start at offset 100 (origin 0), scroll down +30, reverse back to 0, then continue up -35.
+    let f0 = st_viewport_from_doc(doc, 100, 120, 0, 0)
+    let f1 = st_viewport_from_doc(doc, 130, 120, 0, 0)
+    let f2 = st_viewport_from_doc(doc, 100, 120, 0, 0)
+    let f3 = st_viewport_from_doc(doc, 65, 120, 0, 0)
+
+    assert push_frame(mut s, f0) == .Initial
+    assert push_frame(mut s, f1) == .Extended { dy: 30 }
+    assert push_frame(mut s, f2) == .ScrolledBack { dy: -30 }
+    assert push_frame(mut s, f3) == .Extended { dy: -35 }
+
+    assert confirm_edge(mut s, false)
+    assert !confirm_edge(mut s, false)
+    assert confirm_edge(mut s, true)
+
+    let out = export_image(s)
+    assert out.width == 160
+    assert out.height == 185
+    st_assert_rows_equal(out, 0, doc, 65, 185)
+}
+
+test "sticky header and footer are excluded from body without duplication" {
+    let doc = st_make_virtual_doc(180, 320)
+    let s = scroll_stitcher_new(4000)
+
+    let f0 = st_viewport_from_doc(doc, 0, 140, 16, 16)
+    let f1 = st_viewport_from_doc(doc, 32, 140, 16, 16)
+    let f2 = st_viewport_from_doc(doc, 64, 140, 16, 16)
+
+    assert push_frame(mut s, f0) == .Initial
+    assert push_frame(mut s, f1) == .Extended { dy: 32 }
+    assert push_frame(mut s, f2) == .Extended { dy: 32 }
+
+    let out = export_image(s)
+    // Total height = 16 (sticky header once) + 108 (initial body) + 64 (2x32 new body) + 16 (sticky footer once) = 204.
+    assert out.height == 204
+    // Top 16px matches header from f0.
+    st_assert_rows_equal(out, 0, f0, 0, 16)
+    // Middle 172px matches virtual doc body 0..172 seamlessly (no duplicated header/footer).
+    st_assert_rows_equal(out, 16, doc, 0, 172)
+    // Bottom 16px matches footer from f2.
+    st_assert_rows_equal(out, 188, f2, 124, 16)
+}
+
+priv fn st_make_periodic(w: u32, h: u32, phase: u32) -> PixelBuffer {
+    let buf = pixel_buffer_blank(w, h, rgba(250, 250, 250, 255), 1.0)
+    for y in 0u32..h {
+        let p = (y + phase) % 20
+        let row_off = y.to_u64() * buf.bytes_per_row.to_u64()
+        for x in 0u32..w {
+            let off = row_off + x.to_u64() * 4
+            let cell = (x / 10) % 2 == 0
+            let v: u8 = if p < 4 {
+                if cell { 40u8 } else { 180u8 }
+            } else if p == 10 {
+                90u8
+            } else {
+                245u8
+            }
+            buf.data[off] = v
+            buf.data[off + 1] = v
+            buf.data[off + 2] = v
+            buf.data[off + 3] = 255u8
+        }
+    }
+    buf
+}
+
+test "periodic repeating pattern is rejected as Ambiguous" {
+    // Build a repeating 20px-period striped table shifted by 10px: multiple shifts tie with score ~0.
+    let s = scroll_stitcher_new(4000)
+    assert s.push_frame(st_make_periodic(160, 120, 0)) == .Initial
+    assert s.push_frame(st_make_periodic(160, 120, 10)) == .Ambiguous
+    let out = s.export_image()
+    assert out.height == 120
+}
+
+test "strip undo restores exact previous height and pixels" {
+    let doc = st_make_virtual_doc(160, 260)
+    let s = scroll_stitcher_new(4000)
+
+    let f0 = st_viewport_from_doc(doc, 0, 120, 0, 0)
+    let f1 = st_viewport_from_doc(doc, 30, 120, 0, 0)
+    let f2 = st_viewport_from_doc(doc, 60, 120, 0, 0)
+
+    assert push_frame(mut s, f0) == .Initial
+    assert push_frame(mut s, f1) == .Extended { dy: 30 }
+    assert push_frame(mut s, f2) == .Extended { dy: 30 }
+    assert export_image(s).height == 180
+
+    assert scroll_stitcher_undo(mut s)
+    let after1 = export_image(s)
+    assert after1.height == 150
+    st_assert_rows_equal(after1, 0, doc, 0, 150)
+
+    assert scroll_stitcher_undo(mut s)
+    let after2 = export_image(s)
+    assert after2.height == 120
+    st_assert_rows_equal(after2, 0, doc, 0, 120)
+
+    assert !scroll_stitcher_undo(mut s)
+}
+
+test "fast scroll page break inserts 2px gray separator after 2 confirmed moves" {
+    let doc = st_make_virtual_doc(160, 600)
+    let s = scroll_stitcher_new(4000)
+
+    // Main segment: 0..150
+    assert push_frame(mut s, st_viewport_from_doc(doc, 0, 120, 0, 0)) == .Initial
+    assert push_frame(mut s, st_viewport_from_doc(doc, 30, 120, 0, 0)) == .Extended { dy: 30 }
+
+    // Fast scroll skips ahead to y = 300 (zero overlap with 30..150 -> Desynced candidate start).
+    assert push_frame(mut s, st_viewport_from_doc(doc, 300, 120, 0, 0)) == .Desynced
+    // 1st confirmed move in candidate segment (+25 -> still needs >= 2 confirmed moves).
+    assert push_frame(mut s, st_viewport_from_doc(doc, 325, 120, 0, 0)) == .Desynced
+    // 2nd confirmed move in candidate segment (+25 -> promotes ScrollPageBreak!).
+    assert push_frame(mut s, st_viewport_from_doc(doc, 350, 120, 0, 0)) == .PageBreakStarted
+    // Further move extends the active page-break segment (+20).
+    assert push_frame(mut s, st_viewport_from_doc(doc, 370, 120, 0, 0)) == .Extended { dy: 20 }
+
+    let out = export_image(s)
+    // Main = 150px, separator = 2px, break segment = 120 + 25 + 25 + 20 = 190px -> total 342px.
+    assert out.height == 342
+    st_assert_rows_equal(out, 0, doc, 0, 150)
+    // Verify 2px neutral gray separator at rows 150 and 151.
+    assert pixel_at(out, 10, 150) == .Some(rgba(128, 128, 128, 255))
+    assert pixel_at(out, 80, 151) == .Some(rgba(128, 128, 128, 255))
+    // Verify break segment pixels start at row 152 matching doc[300..490].
+    st_assert_rows_equal(out, 152, doc, 300, 190)
+}
+
+test "scroll capture plan expands short selection and applies edge-proximity rule" {
+    // Tall selection (>= 400pt) stays unchanged.
+    let win = rect(0.0, 0.0, 800.0, 900.0)
+    let tall = plan_scroll_capture(rect(100.0, 100.0, 500.0, 450.0), win, 2.0, .Vertical)
+    assert !tall.expanded
+    assert tall.capture_rect.h == 450.0
+
+    // Short centered selection (< 400pt) expands up to 80% of window height + half selection (capped at 1000pt).
+    let short_mid = plan_scroll_capture(rect(100.0, 350.0, 500.0, 200.0), win, 2.0, .Vertical)
+    assert short_mid.expanded
+    // regular = 0.8 * 900 = 720, + 100 = 820pt -> 1640px
+    assert short_mid.total_length_px == 1640
+    assert short_mid.selection_end_px - short_mid.selection_start_px == 400
+
+    // Short selection near top edge (< 10% window height from top) expands up to full window height (capped at 1000pt).
+    let near_top = plan_scroll_capture(rect(100.0, 20.0, 500.0, 200.0), win, 1.0, .Vertical)
+    assert near_top.expanded
+    assert near_top.total_length_px == 900
+
+    // Capped at 1000pt even in very tall windows.
+    let huge_win = rect(0.0, 0.0, 800.0, 1500.0)
+    let capped = plan_scroll_capture(rect(100.0, 40.0, 500.0, 200.0), huge_win, 1.0, .Vertical)
+    assert capped.expanded
+    assert capped.total_length_px == 1000
+}
+
+test "right-edge scrollbar thumb occlusion does not disturb displacement search" {
+    let doc = st_make_virtual_doc(200, 260)
+    let f0 = st_viewport_from_doc(doc, 0, 120, 0, 0)
+    let f1 = st_viewport_from_doc(doc, 28, 120, 0, 0)
+
+    // Paint a moving dark scrollbar thumb inside the right-edge scroller zone on both frames.
+    for y in 10u32..40u32 {
+        for x in 192u32..198u32 {
+            assert set_pixel(mut f0, x, y, rgba(40, 40, 40, 255))
+        }
+    }
+    for y in 45u32..75u32 {
+        for x in 192u32..198u32 {
+            assert set_pixel(mut f1, x, y, rgba(40, 40, 40, 255))
+        }
+    }
+    assert scroller_zone_differs(f0, f1)
+
+    let s = scroll_stitcher_new(4000)
+    assert s.push_frame(f0) == .Initial
+    assert s.push_frame(f0) == .NoMove
+    assert s.push_frame(f1) == .Extended { dy: 28 }
+    assert s.export_image().height == 148
+}

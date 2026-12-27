@@ -1,0 +1,2780 @@
+/// Pure Blood wire codecs, OCR strip planner, reading-order formatter, PII redactor,
+/// LiveText layout/selection engine, multi-protocol LLM JSON/SSE helpers, AppConfig,
+/// and Localization (exact MSnipCore compatibility, zero FFI, caps: []).
+namespace myss_core
+
+// ============================================================================
+// 1. VisionWorkerProtocol (exact wire compatibility with MSnip VisionWorkerProtocol.swift)
+// ============================================================================
+
+pub const VISION_REQ_MAGIC: u32 = 0x4D53_5657u32 // 'MSVW'
+pub const VISION_RESP_MAGIC: u32 = 0x4D53_5652u32 // 'MSVR'
+pub const VISION_REQ_HEADER_BYTES: u64 = 20
+pub const VISION_RESP_HEADER_BYTES: u64 = 12
+pub const VISION_MAX_EDGE: u32 = 16384
+pub const VISION_MAX_REQ_PAYLOAD: u64 = 67_108_864 // 64 MiB
+pub const VISION_MAX_RESP_PAYLOAD: u64 = 8_388_608 // 8 MiB
+pub const VISION_MAX_OBS_COUNT: u32 = 4096
+pub const VISION_MAX_CHAR_EDGES: u32 = 4096
+pub const VISION_MAX_BARCODES: u32 = 256
+pub const VISION_MAX_SENSITIVE_BOXES: u32 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum VisionWorkerOp {
+    Ocr,
+    Barcodes,
+    SensitiveBoxes,
+    Formula,
+}
+
+priv fn pr_vision_op_to_u8(op: VisionWorkerOp) -> u8 {
+    match op {
+        .Ocr => 1u8,
+        .Barcodes => 2u8,
+        .SensitiveBoxes => 3u8,
+        .Formula => 4u8,
+    }
+}
+
+priv fn pr_vision_op_from_u8(v: u8) -> Option<VisionWorkerOp> {
+    match v {
+        1u8 => .Some(.Ocr),
+        2u8 => .Some(.Barcodes),
+        3u8 => .Some(.SensitiveBoxes),
+        4u8 => .Some(.Formula),
+        _ => .None,
+    }
+}
+
+/// 20-byte request header (`'MSVW'` + op + flags + reserved(2B) + width + height + payload_len).
+@derive(Copy, Eq, Show)
+pub struct VisionWorkerRequestHeader {
+    pub op: VisionWorkerOp
+    pub exact_code_mode: bool
+    pub detect_barcodes: bool
+    pub include_char_boxes: bool
+    pub width: u32
+    pub height: u32
+    pub bytes_per_row: u32
+    pub payload_len: u32
+}
+
+@derive(Eq)
+pub struct VisionWorkerRequest {
+    pub header: VisionWorkerRequestHeader
+    pub rgba: Vec<u8>
+}
+
+/// Single OCR text line observation (`box_norm` in Vision normalized bottom-left coords `[0, 1]`).
+@derive(Eq, Show)
+pub struct OcrLineObservation {
+    pub box_norm: Rect
+    pub text: str
+    pub char_edges: Vec<f32>
+}
+
+/// Detected barcode or QR code in Vision normalized bottom-left coordinates `[0, 1]`.
+@derive(Eq, Show)
+pub struct DetectedBarcode {
+    pub payload: str
+    pub box_norm: Rect
+    pub is_qr_code: bool
+}
+
+@derive(Eq)
+pub struct VisionWorkerResponse {
+    pub observations: Vec<OcrLineObservation>
+    pub barcodes: Vec<str>
+    pub sensitive_boxes: Vec<Rect>
+    pub barcode_items: Vec<DetectedBarcode>
+}
+
+/// Checks image dimensions against Vision worker pipe limits (`<= 16384` edge, `<= 64 MiB` RGBA).
+pub fn vision_can_transfer(width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || width > VISION_MAX_EDGE || height > VISION_MAX_EDGE {
+        return false
+    }
+    let bytes = width.to_u64() * height.to_u64() * 4u64
+    bytes <= VISION_MAX_REQ_PAYLOAD
+}
+
+priv fn pr_push_f32_le(mut out: std.bytes.Bytes, v: f64) {
+    let f = v.to_f32()
+    out.push_u32_le(f.to_bits())
+}
+
+priv fn pr_push_rect_le(mut out: std.bytes.Bytes, r: Rect) {
+    pr_push_f32_le(mut out, r.x)
+    pr_push_f32_le(mut out, r.y)
+    pr_push_f32_le(mut out, r.w)
+    pr_push_f32_le(mut out, r.h)
+}
+
+priv fn pr_push_str_le(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn pr_read_f32_le(mut rd: std.bytes.Reader) -> Option<f32> {
+    let .Some(bits) = rd.u32_le() else { return .None }
+    .Some(std.f32.from_bits(bits))
+}
+
+priv fn pr_read_rect_le(mut rd: std.bytes.Reader) -> Option<Rect> {
+    let .Some(x) = pr_read_f32_le(mut rd) else { return .None }
+    let .Some(y) = pr_read_f32_le(mut rd) else { return .None }
+    let .Some(w) = pr_read_f32_le(mut rd) else { return .None }
+    let .Some(h) = pr_read_f32_le(mut rd) else { return .None }
+    .Some(Rect { x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64() })
+}
+
+priv fn pr_read_str_le(mut rd: std.bytes.Reader) -> Option<str> {
+    let .Some(len) = rd.u32_le() else { return .None }
+    let .Some(slice) = rd.take(len.to_u64()) else { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(slice) else { return .None }
+    .Some(text)
+}
+
+/// Encodes a 20-byte VisionWorkerRequestHeader (`'MSVW'` magic, little-endian).
+pub fn encode_vision_request_header(hdr: VisionWorkerRequestHeader) -> Option<Vec<u8>> {
+    if !vision_can_transfer(hdr.width, hdr.height) {
+        return .None
+    }
+    let expected_len = hdr.width.to_u64() * hdr.height.to_u64() * 4u64
+    if hdr.payload_len.to_u64() != expected_len {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(VISION_REQ_HEADER_BYTES)
+    out.push_u32_le(VISION_REQ_MAGIC)
+    out.push_byte(pr_vision_op_to_u8(hdr.op))
+    let flags: u8 = (if hdr.exact_code_mode { 1u8 } else { 0u8 })
+        | (if hdr.detect_barcodes { 2u8 } else { 0u8 })
+        | (if hdr.include_char_boxes { 4u8 } else { 0u8 })
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(hdr.width)
+    out.push_u32_le(hdr.height)
+    out.push_u32_le(hdr.payload_len)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Decodes and validates a 20-byte VisionWorkerRequestHeader.
+pub fn decode_vision_request_header(bytes: [u8]) -> Option<VisionWorkerRequestHeader> {
+    if bytes.len() != VISION_REQ_HEADER_BYTES {
+        return .None
+    }
+    let rd = std.bytes.Reader.new(bytes)
+    let .Some(magic) = rd.u32_le() else { return .None }
+    if magic != VISION_REQ_MAGIC {
+        return .None
+    }
+    let .Some(op_byte) = rd.u8() else { return .None }
+    let .Some(op) = pr_vision_op_from_u8(op_byte) else { return .None }
+    let .Some(flags) = rd.u8() else { return .None }
+    let .Some(_) = rd.skip(2) else { return .None }
+    let .Some(w) = rd.u32_le() else { return .None }
+    let .Some(h) = rd.u32_le() else { return .None }
+    let .Some(payload_len) = rd.u32_le() else { return .None }
+    if !vision_can_transfer(w, h) {
+        return .None
+    }
+    let expected = w.to_u64() * h.to_u64() * 4u64
+    if payload_len.to_u64() != expected {
+        return .None
+    }
+    .Some(VisionWorkerRequestHeader {
+        op,
+        exact_code_mode: (flags & 1u8) != 0u8,
+        detect_barcodes: (flags & 2u8) != 0u8,
+        include_char_boxes: (flags & 4u8) != 0u8,
+        width: w,
+        height: h,
+        bytes_per_row: w * 4u32,
+        payload_len,
+    })
+}
+
+/// Encodes a complete VisionWorker request frame (20B header + tightly packed 8-bit RGBA payload).
+pub fn encode_vision_request(
+    op: VisionWorkerOp,
+    exact_code_mode: bool,
+    detect_barcodes: bool,
+    include_char_boxes: bool,
+    buf: PixelBuffer
+) -> Option<Vec<u8>> {
+    if !vision_can_transfer(buf.width, buf.height) {
+        return .None
+    }
+    let row_bytes = buf.width.to_u64() * 4u64
+    let payload_u64 = row_bytes * buf.height.to_u64()
+    if buf.bytes_per_row.to_u64() < row_bytes {
+        return .None
+    }
+    let need_src = buf.bytes_per_row.to_u64() * (buf.height.to_u64() - 1) + row_bytes
+    if buf.data.len() < need_src {
+        return .None
+    }
+    let hdr = VisionWorkerRequestHeader {
+        op,
+        exact_code_mode,
+        detect_barcodes,
+        include_char_boxes,
+        width: buf.width,
+        height: buf.height,
+        bytes_per_row: buf.width * 4u32,
+        payload_len: payload_u64.to_u32(),
+    }
+    let .Some(hdr_bytes) = encode_vision_request_header(hdr) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(VISION_REQ_HEADER_BYTES + payload_u64)
+    out.push_bytes(hdr_bytes)
+    let src: [u8] = buf.data
+    let bpr = buf.bytes_per_row.to_u64()
+    if bpr == row_bytes {
+        out.push_bytes(src[0..payload_u64])
+    } else {
+        for y in 0u64..buf.height.to_u64() {
+            let off = y * bpr
+            out.push_bytes(src[off..(off + row_bytes)])
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Decodes and strictly validates a complete VisionWorker request frame.
+pub fn decode_vision_request(bytes: [u8]) -> Option<VisionWorkerRequest> {
+    if bytes.len() < VISION_REQ_HEADER_BYTES {
+        return .None
+    }
+    let .Some(hdr) = decode_vision_request_header(bytes[0..VISION_REQ_HEADER_BYTES]) else { return .None }
+    let total = VISION_REQ_HEADER_BYTES + hdr.payload_len.to_u64()
+    if bytes.len() != total {
+        return .None
+    }
+    let rgba = Vec.with_capacity<u8>(hdr.payload_len.to_u64())
+    for i in VISION_REQ_HEADER_BYTES..total {
+        rgba.push(bytes[i])
+    }
+    .Some(VisionWorkerRequest { header: hdr, rgba })
+}
+
+/// Encodes a complete VisionWorker response frame (`'MSVR'` 12B header + body, enforcing 8 MiB limit).
+pub fn encode_vision_response(resp: VisionWorkerResponse, status: u32) -> Option<Vec<u8>> {
+    if resp.observations.len() > VISION_MAX_OBS_COUNT.to_u64()
+        || resp.barcodes.len() > VISION_MAX_BARCODES.to_u64()
+        || resp.sensitive_boxes.len() > VISION_MAX_SENSITIVE_BOXES.to_u64()
+        || resp.barcode_items.len() > VISION_MAX_BARCODES.to_u64()
+    {
+        return .None
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(resp.observations.len().to_u32())
+    for obs in resp.observations {
+        if obs.char_edges.len() > VISION_MAX_CHAR_EDGES.to_u64() {
+            return .None
+        }
+        pr_push_rect_le(mut body, obs.box_norm)
+        pr_push_str_le(mut body, obs.text)
+        body.push_u32_le(obs.char_edges.len().to_u32())
+        for edge in obs.char_edges {
+            body.push_u32_le(edge.to_bits())
+        }
+    }
+    // Mirror MSnip: if `barcodes` is empty and `barcode_items` is populated, emit item payloads.
+    if resp.barcodes.is_empty() && !resp.barcode_items.is_empty() {
+        body.push_u32_le(resp.barcode_items.len().to_u32())
+        for item in resp.barcode_items {
+            pr_push_str_le(mut body, item.payload)
+        }
+    } else {
+        body.push_u32_le(resp.barcodes.len().to_u32())
+        for code in resp.barcodes {
+            pr_push_str_le(mut body, code)
+        }
+    }
+    body.push_u32_le(resp.sensitive_boxes.len().to_u32())
+    for box_r in resp.sensitive_boxes {
+        pr_push_rect_le(mut body, box_r)
+    }
+    if !resp.barcode_items.is_empty() {
+        body.push_u32_le(resp.barcode_items.len().to_u32())
+        for item in resp.barcode_items {
+            pr_push_rect_le(mut body, item.box_norm)
+            body.push_byte(if item.is_qr_code { 1u8 } else { 0u8 })
+            pr_push_str_le(mut body, item.payload)
+        }
+    }
+    if body.len() > VISION_MAX_RESP_PAYLOAD {
+        return .None
+    }
+    let frame = std.bytes.Bytes.with_capacity(VISION_RESP_HEADER_BYTES + body.len())
+    frame.push_u32_le(VISION_RESP_MAGIC)
+    frame.push_u32_le(status)
+    frame.push_u32_le(body.len().to_u32())
+    frame.push_bytes(body)
+    .Some(std.bytes.Bytes.into_vec(move frame))
+}
+
+/// Decodes and strictly validates a complete VisionWorker response frame, returning `(status, response)`.
+pub fn decode_vision_response(bytes: [u8]) -> Option<(u32, VisionWorkerResponse)> {
+    if bytes.len() < VISION_RESP_HEADER_BYTES {
+        return .None
+    }
+    let rd = std.bytes.Reader.new(bytes)
+    let .Some(magic) = rd.u32_le() else { return .None }
+    if magic != VISION_RESP_MAGIC {
+        return .None
+    }
+    let .Some(status) = rd.u32_le() else { return .None }
+    let .Some(body_len) = rd.u32_le() else { return .None }
+    if body_len.to_u64() > VISION_MAX_RESP_PAYLOAD {
+        return .None
+    }
+    if rd.remaining() != body_len.to_u64() {
+        return .None
+    }
+
+    let .Some(obs_count) = rd.u32_le() else { return .None }
+    if obs_count > VISION_MAX_OBS_COUNT {
+        return .None
+    }
+    let obs = Vec.with_capacity<OcrLineObservation>(obs_count.to_u64())
+    for _ in 0u32..obs_count {
+        let .Some(box_norm) = pr_read_rect_le(mut rd) else { return .None }
+        let .Some(text) = pr_read_str_le(mut rd) else { return .None }
+        let .Some(edge_count) = rd.u32_le() else { return .None }
+        if edge_count > VISION_MAX_CHAR_EDGES {
+            return .None
+        }
+        let edges = Vec.with_capacity<f32>(edge_count.to_u64())
+        for _ in 0u32..edge_count {
+            let .Some(e) = pr_read_f32_le(mut rd) else { return .None }
+            edges.push(e)
+        }
+        obs.push(OcrLineObservation { box_norm, text, char_edges: edges })
+    }
+
+    let .Some(code_count) = rd.u32_le() else { return .None }
+    if code_count > VISION_MAX_BARCODES {
+        return .None
+    }
+    let barcodes = Vec.with_capacity<str>(code_count.to_u64())
+    for _ in 0u32..code_count {
+        let .Some(s) = pr_read_str_le(mut rd) else { return .None }
+        barcodes.push(s)
+    }
+
+    let .Some(box_count) = rd.u32_le() else { return .None }
+    if box_count > VISION_MAX_SENSITIVE_BOXES {
+        return .None
+    }
+    let sensitive_boxes = Vec.with_capacity<Rect>(box_count.to_u64())
+    for _ in 0u32..box_count {
+        let .Some(r) = pr_read_rect_le(mut rd) else { return .None }
+        sensitive_boxes.push(r)
+    }
+
+    let barcode_items = Vec.new<DetectedBarcode>()
+    if rd.remaining() > 0 {
+        let .Some(item_count) = rd.u32_le() else { return .None }
+        if item_count > VISION_MAX_BARCODES {
+            return .None
+        }
+        for _ in 0u32..item_count {
+            let .Some(rect_b) = pr_read_rect_le(mut rd) else { return .None }
+            let .Some(qr_byte) = rd.u8() else { return .None }
+            let .Some(payload) = pr_read_str_le(mut rd) else { return .None }
+            barcode_items.push(DetectedBarcode {
+                payload,
+                box_norm: rect_b,
+                is_qr_code: qr_byte != 0u8,
+            })
+        }
+    }
+    if rd.remaining() != 0 {
+        return .None
+    }
+    .Some((status, VisionWorkerResponse {
+        observations: obs,
+        barcodes,
+        sensitive_boxes,
+        barcode_items,
+    }))
+}
+
+// ============================================================================
+// 2. OCRStripPlanner (tall-image strip splitting & overlap deduplication)
+// ============================================================================
+
+pub const OCR_MAX_ASPECT: u32 = 6
+pub const OCR_STRIP_ASPECT: u32 = 4
+pub const OCR_DEFAULT_OVERLAP: u32 = 200
+
+@derive(Copy, Eq, Show)
+pub struct OcrStrip {
+    pub range_start: u32
+    pub range_end: u32
+    pub owned_start: u32
+    pub owned_end: u32
+}
+
+/// Plans overlapping strips along `long_len` whenever `long_len / cross_len > 6.0`.
+pub fn plan_ocr_strips(long_len: u32, cross_len: u32, overlap: u32) -> Vec<OcrStrip> {
+    if long_len == 0 || cross_len == 0 || long_len <= cross_len * OCR_MAX_ASPECT {
+        return [OcrStrip {
+            range_start: 0,
+            range_end: long_len,
+            owned_start: 0,
+            owned_end: long_len,
+        }]
+    }
+    let a = cross_len * OCR_STRIP_ASPECT
+    let b = overlap * 4
+    let strip_len = if a > b { a } else { b }
+    let step = if strip_len > overlap { strip_len - overlap } else { 1 }
+
+    let starts = Vec.new<u32>()
+    let ends = Vec.new<u32>()
+    let start: u32 = 0
+    while true {
+        let end = if start + strip_len < long_len { start + strip_len } else { long_len }
+        let lo = if end > strip_len { end - strip_len } else { 0 }
+        starts.push(lo)
+        ends.push(end)
+        if end >= long_len {
+            break
+        }
+        start += step
+    }
+
+    let n = starts.len()
+    let out = Vec.with_capacity<OcrStrip>(n)
+    for i in 0u64..n {
+        let owned_lo = if i == 0 { 0u32 } else { (ends[i - 1] + starts[i]) / 2 }
+        let owned_hi = if i + 1 == n { long_len } else { (ends[i] + starts[i + 1]) / 2 }
+        out.push(OcrStrip {
+            range_start: starts[i],
+            range_end: ends[i],
+            owned_start: owned_lo,
+            owned_end: owned_hi,
+        })
+    }
+    out
+}
+
+/// Maps a strip-local Vision normalized box (bottom-left `[0, 1]`) back to full-image normalized coords.
+pub fn ocr_strip_map_box(box_norm: Rect, strip: OcrStrip, long_len: u32, vertical: bool) -> Rect {
+    let total = if long_len == 0 { 1.0 } else { long_len.to_f64() }
+    let span = (strip.range_end - strip.range_start).to_f64()
+    if vertical {
+        let bottom = total - strip.range_end.to_f64()
+        Rect {
+            x: box_norm.x,
+            y: (bottom + box_norm.y * span) / total,
+            w: box_norm.w,
+            h: box_norm.h * span / total,
+        }
+    } else {
+        Rect {
+            x: (strip.range_start.to_f64() + box_norm.x * span) / total,
+            y: box_norm.y,
+            w: box_norm.w * span / total,
+            h: box_norm.h,
+        }
+    }
+}
+
+/// Pixel position along the long axis (top-down for vertical) of a normalized box's center.
+pub fn ocr_strip_center_px(box_norm: Rect, long_len: u32, vertical: bool) -> i32 {
+    let total = long_len.to_f64()
+    let mid = if vertical {
+        1.0 - (box_norm.y + box_norm.h * 0.5)
+    } else {
+        box_norm.x + box_norm.w * 0.5
+    }
+    (mid * total).floor().to_i32()
+}
+
+priv fn pr_rect_contains_pt(r: Rect, px: f64, py: f64) -> bool {
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+/// Merges per-strip OCR observations into whole-image normalized coordinates, dropping
+/// duplicates across strip overlap boundaries.
+pub fn dedup_ocr_strip_observations(
+    strip_results: Vec<Vec<OcrLineObservation>>,
+    strips: Vec<OcrStrip>,
+    long_len: u32,
+    vertical: bool
+) -> Vec<OcrLineObservation> {
+    let out = Vec.new<OcrLineObservation>()
+    let count = if strip_results.len() < strips.len() { strip_results.len() } else { strips.len() }
+    let total = if long_len == 0 { 1.0 } else { long_len.to_f64() }
+    let prev_start: u64 = 0
+
+    for si in 0u64..count {
+        let strip = strips[si]
+        let span = (strip.range_end - strip.range_start).to_f64()
+        let cur_start = out.len()
+        for obs in strip_results[si] {
+            let mapped = ocr_strip_map_box(obs.box_norm, strip, long_len, vertical)
+            let center = ocr_strip_center_px(mapped, long_len, vertical)
+            let half_dim = ((if vertical { mapped.h } else { mapped.w }) * total * 0.5).to_i32()
+            let max_rad = (OCR_DEFAULT_OVERLAP / 2).to_i32()
+            let radius = if half_dim < max_rad { half_dim } else { max_rad }
+            if center + radius < strip.owned_start.to_i32() || center - radius >= strip.owned_end.to_i32() {
+                continue
+            }
+            if center - radius < strip.owned_start.to_i32() {
+                let mx = mapped.x + mapped.w * 0.5
+                let my = mapped.y + mapped.h * 0.5
+                let is_dup = for pi in prev_start..cur_start {
+                    if out[pi].text == obs.text && pr_rect_contains_pt(out[pi].box_norm, mx, my) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if is_dup {
+                    continue
+                }
+            }
+            let mapped_edges = if vertical || obs.char_edges.is_empty() {
+                obs.char_edges.clone()
+            } else {
+                let e = Vec.with_capacity<f32>(obs.char_edges.len())
+                for edge in obs.char_edges {
+                    let gx = (strip.range_start.to_f64() + edge.to_f64() * span) / total
+                    e.push(gx.to_f32())
+                }
+                e
+            }
+            out.push(OcrLineObservation {
+                box_norm: mapped,
+                text: obs.text.clone(),
+                char_edges: mapped_edges,
+            })
+        }
+        prev_start = cur_start
+    }
+    out
+}
+
+/// Deduplicates overlapping barcode detections with identical payload.
+pub fn dedup_barcodes(items: Vec<DetectedBarcode>) -> Vec<DetectedBarcode> {
+    let out = Vec.new<DetectedBarcode>()
+    for item in items {
+        let mx = item.box_norm.x + item.box_norm.w * 0.5
+        let my = item.box_norm.y + item.box_norm.h * 0.5
+        let dup = for existing in out {
+            if existing.payload == item.payload && pr_rect_contains_pt(existing.box_norm, mx, my) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 3. OCRTextFormatter & Sensitive PII Redaction Detector
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum OcrLayoutMode {
+    PreserveLines,
+    MergeParagraphs,
+}
+
+priv fn pr_is_cjk_or_fullwidth(v: u32) -> bool {
+    (v >= 0x2E80u32 && v <= 0x9FFFu32)
+        || (v >= 0xF900u32 && v <= 0xFAFFu32)
+        || (v >= 0x3000u32 && v <= 0x303Fu32)
+        || (v >= 0xFF00u32 && v <= 0xFFEFu32)
+}
+
+/// Strips zero-width formatting scalars (`U+200B..U+200D`, `U+FEFF`) and trims whitespace.
+pub fn ocr_sanitize_line(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    let n = raw.len()
+    while at < n {
+        let dec = std.text.decode_char(raw, at)
+        let cp = dec.c
+        if !((cp >= 0x200Bu32 && cp <= 0x200Du32) || cp == 0xFEFFu32) {
+            let _ = out.push_scalar(cp)
+        }
+        at += dec.len
+    }
+    let clean = std.bytes.Bytes.into_str_lossy(move out)
+    clean.trim()
+}
+
+priv fn pr_last_scalar(s: str) -> Option<u32> {
+    if s.is_empty() {
+        return .None
+    }
+    let at = std.text.char_start_before(s, s.len())
+    .Some(std.text.decode_char(s, at).c)
+}
+
+priv fn pr_first_scalar(s: str) -> Option<u32> {
+    if s.is_empty() {
+        return .None
+    }
+    .Some(std.text.decode_char(s, 0).c)
+}
+
+/// Joins inline segments seamlessly for CJK/brackets/punctuation, adding one space between Latin words.
+pub fn ocr_smart_inline_joiner(left: str, right: str) -> str {
+    let .Some(ls) = pr_last_scalar(left) else { return "" }
+    let .Some(rs) = pr_first_scalar(right) else { return "" }
+    if pr_is_cjk_or_fullwidth(ls) || pr_is_cjk_or_fullwidth(rs) {
+        return ""
+    }
+    if ls == '(' || ls == '[' || ls == '{' || ls == '/' || ls == '\\' || ls == '@' || ls == '#'
+        || ls == 0x201Cu32 || ls == 0x2018u32
+    {
+        return ""
+    }
+    if rs == ')' || rs == ']' || rs == '}' || rs == ',' || rs == '.' || rs == ';' || rs == ':'
+        || rs == '!' || rs == '?' || rs == '%' || rs == 0x201Du32 || rs == 0x2019u32
+    {
+        return ""
+    }
+    " "
+}
+
+priv fn pr_ends_with_sentence_stop(s: str) -> bool {
+    let .Some(cp) = pr_last_scalar(s) else { return false }
+    cp == '.' || cp == '!' || cp == '?' || cp == ';' || cp == ':'
+        || cp == 0x3002u32 || cp == 0xFF01u32 || cp == 0xFF1Fu32 || cp == 0xFF1Bu32 || cp == 0xFF1Au32
+}
+
+priv fn pr_is_list_or_heading_prefix(s: str) -> bool {
+    s.starts_with("- ") || s.starts_with("* ") || s.starts_with("# ") || s.starts_with("## ")
+        || s.starts_with("1.") || s.starts_with("2.") || s.starts_with("3.") || s.starts_with("4.")
+        || s.starts_with("• ") || s.starts_with("· ")
+}
+
+priv fn pr_min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn pr_max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv struct PrRowBucket {
+    priv items: Vec<OcrLineObservation>
+    priv min_y: f64
+    priv max_y: f64
+}
+
+/// Clusters OCR observations into visual lines sorted top-to-bottom (descending Vision `mid_y`),
+/// and left-to-right within each line.
+pub fn ocr_group_visual_rows(items: Vec<OcrLineObservation>) -> Vec<Vec<OcrLineObservation>> {
+    let cleaned = Vec.with_capacity<OcrLineObservation>(items.len())
+    for item in items {
+        let s = ocr_sanitize_line(item.text)
+        if !s.is_empty() {
+            let edges = if s == item.text { item.char_edges.clone() } else { [] }
+            cleaned.push(OcrLineObservation { box_norm: item.box_norm, text: s, char_edges: edges })
+        }
+    }
+    if cleaned.is_empty() {
+        return []
+    }
+    // Sort by descending mid_y, then ascending min_x.
+    cleaned.sort_by { (a: OcrLineObservation, b: OcrLineObservation) -> Ordering =>
+        let ma = a.box_norm.y + a.box_norm.h * 0.5
+        let mb = b.box_norm.y + b.box_norm.h * 0.5
+        if (ma - mb).abs() > 0.005 {
+            if ma > mb { .Less } else { .Greater }
+        } else if a.box_norm.x < b.box_norm.x {
+            .Less
+        } else if a.box_norm.x > b.box_norm.x {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let buckets = Vec.new<PrRowBucket>()
+    for item in cleaned {
+        let best_idx: Option<u64> = .None
+        let best_score: f64 = 0.0
+        let start_idx = if buckets.len() > 3 { buckets.len() - 3 } else { 0 }
+        let iy0 = item.box_norm.y
+        let iy1 = item.box_norm.y + item.box_norm.h
+        let imy = (iy0 + iy1) * 0.5
+        for idx in start_idx..buckets.len() {
+            let b = buckets[idx]
+            let bh = pr_max_f64(0.004, b.max_y - b.min_y)
+            let bmy = (b.min_y + b.max_y) * 0.5
+            let overlap = pr_min_f64(b.max_y, iy1) - pr_max_f64(b.min_y, iy0)
+            let min_h = pr_max_f64(0.004, pr_min_f64(bh, item.box_norm.h))
+            let ov_ratio = overlap / min_h
+            let c_delta = (bmy - imy).abs()
+            if ov_ratio >= 0.42 || c_delta <= min_h * 0.40 {
+                let score = ov_ratio - c_delta
+                if best_idx.is_none() || score > best_score {
+                    best_idx = .Some(idx)
+                    best_score = score
+                }
+            }
+        }
+        if best_idx is .Some(idx) {
+            buckets[idx].items.push(item.clone())
+            buckets[idx].min_y = pr_min_f64(buckets[idx].min_y, iy0)
+            buckets[idx].max_y = pr_max_f64(buckets[idx].max_y, iy1)
+        } else {
+            buckets.push(PrRowBucket {
+                items: [item.clone()],
+                min_y: iy0,
+                max_y: iy1,
+            })
+        }
+    }
+
+    buckets.sort_by { (a: PrRowBucket, b: PrRowBucket) -> Ordering =>
+        let ma = (a.min_y + a.max_y) * 0.5
+        let mb = (b.min_y + b.max_y) * 0.5
+        if ma > mb { .Less } else if ma < mb { .Greater } else { .Equal }
+    }
+
+    let out = Vec.with_capacity<Vec<OcrLineObservation>>(buckets.len())
+    for b in buckets {
+        let row = b.items.clone()
+        row.sort_by { (a: OcrLineObservation, c: OcrLineObservation) -> Ordering =>
+            if a.box_norm.x < c.box_norm.x { .Less } else if a.box_norm.x > c.box_norm.x { .Greater } else { .Equal }
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv struct PrMergedRow {
+    priv min_x: f64
+    priv max_x: f64
+    priv min_y: f64
+    priv max_y: f64
+    priv text: str
+}
+
+priv fn pr_append_joined_line(mut para: str, line: str) {
+    let hyphen_break = para.ends_with("-") && !para.ends_with("--")
+    let lower_start = match pr_first_scalar(line) {
+        .Some(cp) => cp >= 'a' && cp <= 'z',
+        .None => false,
+    }
+    if hyphen_break && lower_start {
+        let trimmed_len = para.len() - 1
+        let stem: view str = para[0..trimmed_len]
+        let next = std.bytes.Bytes.with_capacity(trimmed_len + line.len())
+        next.push_str(stem)
+        next.push_str(line)
+        para = std.bytes.Bytes.into_str_lossy(move next)
+    } else {
+        let joiner = ocr_smart_inline_joiner(para, line)
+        para.push(joiner)
+        para.push(line)
+    }
+}
+
+priv fn pr_format_single_region(items: Vec<OcrLineObservation>, mode: OcrLayoutMode) -> str {
+    let rows = ocr_group_visual_rows(items)
+    if rows.is_empty() {
+        return ""
+    }
+    let merged = Vec.with_capacity<PrMergedRow>(rows.len())
+    for segs in rows {
+        let line_text: str = ""
+        let min_x = segs[0].box_norm.x
+        let max_x = segs[0].box_norm.x + segs[0].box_norm.w
+        let min_y = segs[0].box_norm.y
+        let max_y = segs[0].box_norm.y + segs[0].box_norm.h
+        for i in 0u64..segs.len() {
+            let seg = segs[i]
+            if i == 0 {
+                line_text = seg.text.clone()
+            } else {
+                let prev = segs[i - 1]
+                let gap_x = seg.box_norm.x - (prev.box_norm.x + prev.box_norm.w)
+                let sep = if gap_x > seg.box_norm.h * 1.45 {
+                    "    "
+                } else {
+                    ocr_smart_inline_joiner(line_text, seg.text)
+                }
+                line_text.push(sep)
+                line_text.push(seg.text)
+            }
+            min_x = pr_min_f64(min_x, seg.box_norm.x)
+            max_x = pr_max_f64(max_x, seg.box_norm.x + seg.box_norm.w)
+            min_y = pr_min_f64(min_y, seg.box_norm.y)
+            max_y = pr_max_f64(max_y, seg.box_norm.y + seg.box_norm.h)
+        }
+        merged.push(PrMergedRow { min_x, max_x, min_y, max_y, text: line_text })
+    }
+
+    if mode is .PreserveLines {
+        if merged.len() < 2 {
+            return merged[0].text.clone()
+        }
+        let hs = Vec.with_capacity<f64>(merged.len())
+        let base_left = merged[0].min_x
+        for r in merged {
+            hs.push(pr_max_f64(0.005, r.max_y - r.min_y))
+            base_left = pr_min_f64(base_left, r.min_x)
+        }
+        hs.sort_by { (a: f64, b: f64) -> Ordering =>
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        let med_h = pr_max_f64(0.008, hs[hs.len() / 2])
+        let char_unit = med_h * 0.52
+        let indented_cnt: u64 = 0
+        for r in merged {
+            if (r.min_x - base_left) > char_unit * 1.6 {
+                indented_cnt += 1
+            }
+        }
+        let lines_out = Vec.with_capacity<str>(merged.len())
+        let apply_indent = indented_cnt > 0 && indented_cnt < merged.len()
+        for r in merged {
+            let delta = r.min_x - base_left
+            if apply_indent && delta > char_unit * 1.35 {
+                let raw_sp = (delta / char_unit).round().to_u64()
+                let sp = if raw_sp < 2 { 2u64 } else if raw_sp > 24 { 24u64 } else { raw_sp }
+                let pad = std.bytes.Bytes.with_capacity(sp + r.text.len())
+                for _ in 0u64..sp {
+                    pad.push_byte(' ')
+                }
+                pad.push_str(r.text)
+                lines_out.push(std.bytes.Bytes.into_str_lossy(move pad))
+            } else {
+                lines_out.push(r.text.clone())
+            }
+        }
+        return std.text.join(lines_out, "\n")
+    }
+
+    // MergeParagraphs mode.
+    let left_edge = merged[0].min_x
+    let right_edge = merged[0].max_x
+    for r in merged {
+        left_edge = pr_min_f64(left_edge, r.min_x)
+        right_edge = pr_max_f64(right_edge, r.max_x)
+    }
+    let span_w = pr_max_f64(0.1, right_edge - left_edge)
+    let paras = Vec.new<str>()
+    paras.push(merged[0].text.clone())
+    for i in 1u64..merged.len() {
+        let prev = merged[i - 1]
+        let curr = merged[i]
+        let v_gap = prev.min_y - curr.max_y
+        let avg_h = (pr_max_f64(0.005, prev.max_y - prev.min_y) + pr_max_f64(0.005, curr.max_y - curr.min_y)) * 0.5
+        let large_gap = v_gap > avg_h * 0.85
+        let prev_short = (right_edge - prev.max_x) > span_w * 0.22
+        let curr_indented = (curr.min_x - left_edge) > span_w * 0.06 || pr_is_list_or_heading_prefix(curr.text)
+        let prev_stop = pr_ends_with_sentence_stop(prev.text)
+        if large_gap || pr_is_list_or_heading_prefix(curr.text) || (prev_short && (prev_stop || curr_indented)) {
+            paras.push(curr.text.clone())
+        } else {
+            let last_i = paras.len() - 1
+            let p = paras[last_i].clone()
+            pr_append_joined_line(mut p, curr.text)
+            paras[last_i] = p
+        }
+    }
+    std.text.join(paras, "\n\n")
+}
+
+/// Formats OCR observations into reading-order text (supporting two-column split in MergeParagraphs mode).
+pub fn ocr_format_text(items: Vec<OcrLineObservation>, mode: OcrLayoutMode) -> str {
+    let cleaned = Vec.with_capacity<OcrLineObservation>(items.len())
+    for item in items {
+        let s = ocr_sanitize_line(item.text)
+        if !s.is_empty() {
+            cleaned.push(OcrLineObservation { box_norm: item.box_norm, text: s, char_edges: [] })
+        }
+    }
+    if cleaned.is_empty() {
+        return ""
+    }
+    if mode is .MergeParagraphs && cleaned.len() >= 6 {
+        let probe: f64 = 0.38
+        while probe <= 0.621 {
+            let g_lo = probe - 0.018
+            let g_hi = probe + 0.018
+            let spanning = false
+            let left = Vec.new<OcrLineObservation>()
+            let right = Vec.new<OcrLineObservation>()
+            for it in cleaned {
+                let x0 = it.box_norm.x
+                let x1 = it.box_norm.x + it.box_norm.w
+                if x0 < g_lo && x1 > g_hi {
+                    spanning = true
+                    break
+                }
+                if x1 <= g_hi {
+                    left.push(it.clone())
+                } else if x0 >= g_lo {
+                    right.push(it.clone())
+                }
+            }
+            if !spanning && left.len() >= 3 && right.len() >= 3 {
+                let l_top = left[0].box_norm.y + left[0].box_norm.h
+                let l_bot = left[0].box_norm.y
+                for it in left {
+                    l_top = pr_max_f64(l_top, it.box_norm.y + it.box_norm.h)
+                    l_bot = pr_min_f64(l_bot, it.box_norm.y)
+                }
+                let r_top = right[0].box_norm.y + right[0].box_norm.h
+                let r_bot = right[0].box_norm.y
+                for it in right {
+                    r_top = pr_max_f64(r_top, it.box_norm.y + it.box_norm.h)
+                    r_bot = pr_min_f64(r_bot, it.box_norm.y)
+                }
+                if pr_min_f64(l_top, r_top) - pr_max_f64(l_bot, r_bot) > 0.18 {
+                    let ls = pr_format_single_region(left, mode)
+                    let rs = pr_format_single_region(right, mode)
+                    if ls.is_empty() { return rs }
+                    if rs.is_empty() { return ls }
+                    return "$ls\n\n$rs"
+                }
+            }
+            probe += 0.04
+        }
+    }
+    pr_format_single_region(cleaned, mode)
+}
+
+// --- Sensitive PII Redaction Detector ---
+
+@derive(Copy, Eq, Show)
+pub enum SensitiveMatchKind {
+    ApiKey,
+    Email,
+    Phone,
+    IdCard,
+    Ipv4,
+    BankCard,
+}
+
+@derive(Eq, Show)
+pub struct SensitiveTextMatch {
+    pub kind: SensitiveMatchKind
+    pub start_byte: u64
+    pub end_byte: u64
+    pub matched_text: str
+}
+
+priv fn pr_is_ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn pr_is_ascii_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn pr_is_ascii_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn pr_is_ascii_alpha(c: u8) -> bool { pr_is_ascii_upper(c) || pr_is_ascii_lower(c) }
+priv fn pr_is_ascii_alnum(c: u8) -> bool { pr_is_ascii_alpha(c) || pr_is_ascii_digit(c) }
+priv fn pr_is_token_char(c: u8) -> bool { pr_is_ascii_alnum(c) || c == '_' || c == '-' }
+priv fn pr_is_email_local(c: u8) -> bool {
+    pr_is_ascii_alnum(c) || c == '.' || c == '_' || c == '%' || c == '+' || c == '-'
+}
+priv fn pr_is_domain_char(c: u8) -> bool { pr_is_ascii_alnum(c) || c == '-' }
+
+priv fn pr_match_prefix_at(b: [u8], pos: u64, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if pos + pb.len() > b.len() {
+        return false
+    }
+    for i in 0u64..pb.len() {
+        if b[pos + i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pr_match_prefix_ci(b: [u8], pos: u64, lower_prefix: str) -> bool {
+    let pb: [u8] = lower_prefix
+    if pos + pb.len() > b.len() {
+        return false
+    }
+    for i in 0u64..pb.len() {
+        let c = b[pos + i]
+        let lc = if pr_is_ascii_upper(c) { c + 32u8 } else { c }
+        if lc != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pr_slice_owned(text: str, s: u64, e: u64) -> str {
+    let view_s: view str = text[s..e]
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    out.push_str(view_s)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn pr_kind_priority(k: SensitiveMatchKind) -> u8 {
+    match k {
+        .ApiKey => 0u8,
+        .Email => 1u8,
+        .IdCard => 2u8,
+        .BankCard => 3u8,
+        .Phone => 4u8,
+        .Ipv4 => 5u8,
+    }
+}
+
+priv fn pr_scan_api_keys(text: str, b: [u8], mut out: Vec<SensitiveTextMatch>) {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let word_start = i == 0 || !pr_is_ascii_alnum(b[i - 1])
+        if !word_start {
+            i += 1
+            continue
+        }
+        // sk-proj- / sk-ant- / sk-live- / sk-test- / sk- + >=14 token chars
+        if pr_match_prefix_ci(b, i, "sk-") {
+            let p = i + 3
+            if pr_match_prefix_ci(b, p, "proj-") { p += 5 }
+            else if pr_match_prefix_ci(b, p, "ant-") { p += 4 }
+            else if pr_match_prefix_ci(b, p, "live-") { p += 5 }
+            else if pr_match_prefix_ci(b, p, "test-") { p += 5 }
+            let end = p
+            while end < n && pr_is_token_char(b[end]) { end += 1 }
+            if end - p >= 14 {
+                out.push(SensitiveTextMatch { kind: .ApiKey, start_byte: i, end_byte: end, matched_text: pr_slice_owned(text, i, end) })
+                i = end
+                continue
+            }
+        }
+        // GitHub ghp_/gho_/ghu_/ghs_/ghr_ + >=18 alnum
+        if pr_match_prefix_ci(b, i, "gh") && i + 4 <= n && b[i + 3] == '_' {
+            let c2 = if pr_is_ascii_upper(b[i + 2]) { b[i + 2] + 32u8 } else { b[i + 2] }
+            if c2 == 'p' || c2 == 'o' || c2 == 'u' || c2 == 's' || c2 == 'r' {
+                let p = i + 4
+                let end = p
+                while end < n && pr_is_ascii_alnum(b[end]) { end += 1 }
+                if end - p >= 18 {
+                    out.push(SensitiveTextMatch { kind: .ApiKey, start_byte: i, end_byte: end, matched_text: pr_slice_owned(text, i, end) })
+                    i = end
+                    continue
+                }
+            }
+        }
+        // AWS AKIA + 16 uppercase/digits
+        if pr_match_prefix_at(b, i, "AKIA") && i + 20 <= n {
+            let ok = for k in 4u64..20u64 {
+                if !pr_is_ascii_upper(b[i + k]) && !pr_is_ascii_digit(b[i + k]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok && (i + 20 == n || !pr_is_ascii_alnum(b[i + 20])) {
+                out.push(SensitiveTextMatch { kind: .ApiKey, start_byte: i, end_byte: i + 20, matched_text: pr_slice_owned(text, i, i + 20) })
+                i += 20
+                continue
+            }
+        }
+        // Google AIza + >=28 token chars
+        if pr_match_prefix_at(b, i, "AIza") {
+            let p = i + 4
+            let end = p
+            while end < n && pr_is_token_char(b[end]) { end += 1 }
+            if end - p >= 28 {
+                out.push(SensitiveTextMatch { kind: .ApiKey, start_byte: i, end_byte: end, matched_text: pr_slice_owned(text, i, end) })
+                i = end
+                continue
+            }
+        }
+        // Slack xox[baprs]- + >=10 chars
+        if pr_match_prefix_ci(b, i, "xox") && i + 5 <= n && b[i + 4] == '-' {
+            let c3 = if pr_is_ascii_upper(b[i + 3]) { b[i + 3] + 32u8 } else { b[i + 3] }
+            if c3 == 'b' || c3 == 'a' || c3 == 'p' || c3 == 'r' || c3 == 's' {
+                let p = i + 5
+                let end = p
+                while end < n && (pr_is_ascii_alnum(b[end]) || b[end] == '-') { end += 1 }
+                if end - p >= 10 {
+                    out.push(SensitiveTextMatch { kind: .ApiKey, start_byte: i, end_byte: end, matched_text: pr_slice_owned(text, i, end) })
+                    i = end
+                    continue
+                }
+            }
+        }
+        // Bearer <token>=16+
+        if pr_match_prefix_ci(b, i, "bearer ") {
+            let p = i + 7
+            while p < n && b[p] == ' ' { p += 1 }
+            let end = p
+            while end < n && (pr_is_token_char(b[end]) || b[end] == '.') { end += 1 }
+            if end - p >= 16 {
+                out.push(SensitiveTextMatch { kind: .ApiKey, start_byte: i, end_byte: end, matched_text: pr_slice_owned(text, i, end) })
+                i = end
+                continue
+            }
+        }
+        // JWT eyJ... . ... . ...
+        if pr_match_prefix_at(b, i, "eyJ") {
+            let p1 = i
+            while p1 < n && pr_is_token_char(b[p1]) { p1 += 1 }
+            if p1 - i >= 10 && p1 < n && b[p1] == '.' {
+                let p2 = p1 + 1
+                while p2 < n && pr_is_token_char(b[p2]) { p2 += 1 }
+                if p2 - (p1 + 1) >= 10 && p2 < n && b[p2] == '.' {
+                    let p3 = p2 + 1
+                    while p3 < n && pr_is_token_char(b[p3]) { p3 += 1 }
+                    if p3 - (p2 + 1) >= 10 {
+                        out.push(SensitiveTextMatch { kind: .ApiKey, start_byte: i, end_byte: p3, matched_text: pr_slice_owned(text, i, p3) })
+                        i = p3
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn pr_scan_emails(text: str, b: [u8], mut out: Vec<SensitiveTextMatch>) {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let at_len: u64 = if b[i] == '@' {
+            1
+        } else if i + 2 < n && b[i] == 0xEFu8 && b[i + 1] == 0xBCu8 && b[i + 2] == 0xA0u8 {
+            3 // fullwidth ＠
+        } else {
+            0
+        }
+        if at_len == 0 {
+            i += 1
+            continue
+        }
+        // Scan backwards for local part (allowing 1 optional OCR space before @).
+        let loc_end = i
+        if loc_end > 0 && b[loc_end - 1] == ' ' {
+            loc_end -= 1
+        }
+        let loc_start = loc_end
+        while loc_start > 0 && pr_is_email_local(b[loc_start - 1]) {
+            loc_start -= 1
+        }
+        if loc_start == loc_end {
+            i += at_len
+            continue
+        }
+        // Scan forwards for domain (allowing 1 optional OCR space after @).
+        let dom_start = i + at_len
+        if dom_start < n && b[dom_start] == ' ' {
+            dom_start += 1
+        }
+        let p = dom_start
+        let labels: u64 = 0
+        let last_label_len: u64 = 0
+        let last_label_alpha = true
+        while p < n {
+            let ls = p
+            let all_alpha = true
+            while p < n && pr_is_domain_char(b[p]) {
+                if !pr_is_ascii_alpha(b[p]) { all_alpha = false }
+                p += 1
+            }
+            if p == ls {
+                break
+            }
+            labels += 1
+            last_label_len = p - ls
+            last_label_alpha = all_alpha
+            if p < n && b[p] == '.' {
+                p += 1
+            } else {
+                break
+            }
+        }
+        let dom_end = if p > dom_start && b[p - 1] == '.' { p - 1 } else { p }
+        if labels >= 2 && last_label_len >= 2 && last_label_alpha && dom_end > dom_start {
+            out.push(SensitiveTextMatch {
+                kind: .Email,
+                start_byte: loc_start,
+                end_byte: dom_end,
+                matched_text: pr_slice_owned(text, loc_start, dom_end),
+            })
+            i = dom_end
+            continue
+        }
+        i += at_len
+    }
+}
+
+priv fn pr_scan_numeric_pii(text: str, b: [u8], mut out: Vec<SensitiveTextMatch>) {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        // 1) 18-char CN ID card.
+        let prev_is_digit = i > 0 && pr_is_ascii_digit(b[i - 1])
+        if !prev_is_digit && i + 18 <= n && b[i] >= '1' && b[i] <= '9' {
+            let ok = for k in 1u64..17u64 {
+                if !pr_is_ascii_digit(b[i + k]) { break false }
+            } else {
+                true
+            }
+            let last = b[i + 17]
+            let last_ok = pr_is_ascii_digit(last) || last == 'X' || last == 'x'
+            let after_ok = i + 18 == n || !pr_is_ascii_digit(b[i + 18])
+            if ok && last_ok && after_ok {
+                let y_hi = (b[i + 6] - '0').to_u32() * 10 + (b[i + 7] - '0').to_u32()
+                let mm = (b[i + 10] - '0').to_u32() * 10 + (b[i + 11] - '0').to_u32()
+                let dd = (b[i + 12] - '0').to_u32() * 10 + (b[i + 13] - '0').to_u32()
+                if (y_hi == 19 || y_hi == 20) && mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31 {
+                    out.push(SensitiveTextMatch {
+                        kind: .IdCard,
+                        start_byte: i,
+                        end_byte: i + 18,
+                        matched_text: pr_slice_owned(text, i, i + 18),
+                    })
+                }
+            }
+        }
+
+        // 2) Bank card: 16..19 digits grouped by 4 with optional space or '-'.
+        if !prev_is_digit && pr_is_ascii_digit(b[i]) {
+            let p = i
+            let groups_ok = true
+            for g in 0u64..3u64 {
+                if p + 4 > n { groups_ok = false; break }
+                for d in 0u64..4u64 {
+                    if !pr_is_ascii_digit(b[p + d]) { groups_ok = false; break }
+                }
+                if !groups_ok { break }
+                p += 4
+                if p < n && (b[p] == ' ' || b[p] == '-') {
+                    p += 1
+                }
+            }
+            if groups_ok {
+                let tail_digits: u64 = 0
+                while p < n && pr_is_ascii_digit(b[p]) && tail_digits < 7 {
+                    p += 1
+                    tail_digits += 1
+                }
+                let end_ok = p == n || !pr_is_ascii_digit(b[p])
+                if tail_digits >= 4 && tail_digits <= 7 && end_ok {
+                    out.push(SensitiveTextMatch {
+                        kind: .BankCard,
+                        start_byte: i,
+                        end_byte: p,
+                        matched_text: pr_slice_owned(text, i, p),
+                    })
+                }
+            }
+        }
+
+        // 3) CN 11-digit mobile phone (with optional +86 / 86 prefix and 3-4-4 separators).
+        let cn_start = i
+        let cn_p = i
+        let cn_prefix_ok = !prev_is_digit
+        if cn_prefix_ok {
+            if b[cn_p] == '+' && cn_p + 3 <= n && b[cn_p + 1] == '8' && b[cn_p + 2] == '6' {
+                cn_p += 3
+                if cn_p < n && (b[cn_p] == ' ' || b[cn_p] == '-') { cn_p += 1 }
+            } else if cn_p + 2 <= n && b[cn_p] == '8' && b[cn_p + 1] == '6' && (cn_p + 2 < n && (b[cn_p + 2] == ' ' || b[cn_p + 2] == '-')) {
+                cn_p += 3
+            }
+            if cn_p + 3 <= n && b[cn_p] == '1' && b[cn_p + 1] >= '3' && b[cn_p + 1] <= '9' && pr_is_ascii_digit(b[cn_p + 2]) {
+                let q = cn_p + 3
+                if q < n && (b[q] == ' ' || b[q] == '-') { q += 1 }
+                if q + 4 <= n && pr_is_ascii_digit(b[q]) && pr_is_ascii_digit(b[q + 1]) && pr_is_ascii_digit(b[q + 2]) && pr_is_ascii_digit(b[q + 3]) {
+                    q += 4
+                    if q < n && (b[q] == ' ' || b[q] == '-') { q += 1 }
+                    if q + 4 <= n && pr_is_ascii_digit(b[q]) && pr_is_ascii_digit(b[q + 1]) && pr_is_ascii_digit(b[q + 2]) && pr_is_ascii_digit(b[q + 3]) {
+                        q += 4
+                        if q == n || !pr_is_ascii_digit(b[q]) {
+                            out.push(SensitiveTextMatch {
+                                kind: .Phone,
+                                start_byte: cn_start,
+                                end_byte: q,
+                                matched_text: pr_slice_owned(text, cn_start, q),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4) US/international formatted phone `xxx-xxx-xxxx` or `+1-xxx-xxx-xxxx`.
+        if !prev_is_digit {
+            let up = i
+            if b[up] == '+' && up + 2 < n && b[up + 1] == '1' && (b[up + 2] == '-' || b[up + 2] == ' ') {
+                up += 3
+            }
+            if up + 12 <= n
+                && pr_is_ascii_digit(b[up]) && pr_is_ascii_digit(b[up + 1]) && pr_is_ascii_digit(b[up + 2])
+                && (b[up + 3] == '-' || b[up + 3] == '.')
+                && pr_is_ascii_digit(b[up + 4]) && pr_is_ascii_digit(b[up + 5]) && pr_is_ascii_digit(b[up + 6])
+                && b[up + 7] == b[up + 3]
+                && pr_is_ascii_digit(b[up + 8]) && pr_is_ascii_digit(b[up + 9]) && pr_is_ascii_digit(b[up + 10]) && pr_is_ascii_digit(b[up + 11])
+                && (up + 12 == n || !pr_is_ascii_digit(b[up + 12]))
+            {
+                out.push(SensitiveTextMatch {
+                    kind: .Phone,
+                    start_byte: i,
+                    end_byte: up + 12,
+                    matched_text: pr_slice_owned(text, i, up + 12),
+                })
+            }
+        }
+
+        // 5) IPv4 (4 octets 0..255, excluding 127.0.0.1 and 0.0.0.0).
+        let prev_ip = i > 0 && (pr_is_ascii_digit(b[i - 1]) || b[i - 1] == '.')
+        if !prev_ip && pr_is_ascii_digit(b[i]) {
+            let p = i
+            let octets_ok = for oc in 0u64..4u64 {
+                let d_cnt: u64 = 0
+                let val: u32 = 0
+                let lead_zero = p < n && b[p] == '0'
+                while p < n && pr_is_ascii_digit(b[p]) && d_cnt < 4 {
+                    val = val * 10 + (b[p] - '0').to_u32()
+                    p += 1
+                    d_cnt += 1
+                }
+                if d_cnt == 0 || d_cnt > 3 || val > 255 || (lead_zero && d_cnt > 1) {
+                    break false
+                }
+                if oc < 3 {
+                    if p >= n || b[p] != '.' {
+                        break false
+                    }
+                    p += 1
+                }
+            } else {
+                true
+            }
+            if octets_ok && (p == n || (!pr_is_ascii_digit(b[p]) && b[p] != '.')) {
+                let sub = pr_slice_owned(text, i, p)
+                if sub != "127.0.0.1" && sub != "0.0.0.0" {
+                    out.push(SensitiveTextMatch {
+                        kind: .Ipv4,
+                        start_byte: i,
+                        end_byte: p,
+                        matched_text: sub,
+                    })
+                }
+            }
+        }
+
+        i += 1
+    }
+}
+
+/// Scans `text` for sensitive PII (API keys/JWTs, emails, phones, CN ID cards, bank cards, IPv4),
+/// merging overlapping spans sorted left-to-right by priority.
+pub fn detect_sensitive_pii(text: str) -> Vec<SensitiveTextMatch> {
+    if text.len() < 6 {
+        return []
+    }
+    let b: [u8] = text
+    let raw = Vec.new<SensitiveTextMatch>()
+    pr_scan_api_keys(text, b, mut raw)
+    pr_scan_emails(text, b, mut raw)
+    pr_scan_numeric_pii(text, b, mut raw)
+    if raw.is_empty() {
+        return []
+    }
+    raw.sort_by { (a: SensitiveTextMatch, c: SensitiveTextMatch) -> Ordering =>
+        if a.start_byte != c.start_byte {
+            if a.start_byte < c.start_byte { .Less } else { .Greater }
+        } else if a.end_byte != c.end_byte {
+            if a.end_byte > c.end_byte { .Less } else { .Greater }
+        } else if pr_kind_priority(a.kind) < pr_kind_priority(c.kind) {
+            .Less
+        } else if pr_kind_priority(a.kind) > pr_kind_priority(c.kind) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let merged = Vec.with_capacity<SensitiveTextMatch>(raw.len())
+    for m in raw {
+        if merged.is_empty() {
+            merged.push(m.clone())
+        } else {
+            let last_i = merged.len() - 1
+            let last = merged[last_i]
+            if m.start_byte < last.end_byte {
+                if m.end_byte > last.end_byte {
+                    let s = last.start_byte
+                    let e = m.end_byte
+                    merged[last_i] = SensitiveTextMatch {
+                        kind: last.kind,
+                        start_byte: s,
+                        end_byte: e,
+                        matched_text: pr_slice_owned(text, s, e),
+                    }
+                }
+            } else {
+                merged.push(m.clone())
+            }
+        }
+    }
+    merged
+}
+
+// ============================================================================
+// 4. LiveTextLayout (aspect-fit mapping, char edges, hit-test, drag selection)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct LiveTextPosition {
+    pub line: u64
+    pub char_idx: u64
+}
+
+pub fn live_text_pos_lt(a: LiveTextPosition, b: LiveTextPosition) -> bool {
+    if a.line != b.line { a.line < b.line } else { a.char_idx < b.char_idx }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LiveTextSelection {
+    pub anchor: LiveTextPosition
+    pub head: LiveTextPosition
+}
+
+pub fn live_text_selection_start(sel: LiveTextSelection) -> LiveTextPosition {
+    if live_text_pos_lt(sel.anchor, sel.head) { sel.anchor } else { sel.head }
+}
+
+pub fn live_text_selection_end(sel: LiveTextSelection) -> LiveTextPosition {
+    if live_text_pos_lt(sel.anchor, sel.head) { sel.head } else { sel.anchor }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LiveTextHit {
+    None,
+    Text { line: u64, char_idx: u64 },
+    Barcode { index: u64 },
+}
+
+@derive(Eq)
+pub struct LiveTextLine {
+    pub box_norm: Rect
+    pub text: str
+    pub char_edges: Vec<f32>
+    pub row_index: u64
+    pub char_count: u64
+}
+
+@derive(Eq)
+pub struct LiveTextDocument {
+    pub lines: Vec<LiveTextLine>
+    pub barcodes: Vec<DetectedBarcode>
+}
+
+priv fn pr_uniform_char_edges(box_norm: Rect, count: u64) -> Vec<f32> {
+    if count == 0 {
+        return []
+    }
+    let lo = pr_max_f64(0.0, pr_min_f64(1.0, box_norm.x))
+    let hi = pr_max_f64(lo, pr_min_f64(1.0, box_norm.x + box_norm.w))
+    let step = (hi - lo) / count.to_f64()
+    let out = Vec.with_capacity<f32>(count + 1)
+    for i in 0u64..=count {
+        out.push((lo + step * i.to_f64()).to_f32())
+    }
+    out
+}
+
+/// Computes the centered aspect-fit sub-rectangle of `image_size` inside `view_bounds`.
+pub fn live_text_aspect_fit_rect(image_size: Size, view_bounds: Rect) -> Rect {
+    if image_size.w <= 0.0 || image_size.h <= 0.0 || view_bounds.w <= 0.0 || view_bounds.h <= 0.0 {
+        return Rect { x: view_bounds.x, y: view_bounds.y, w: 0.0, h: 0.0 }
+    }
+    let scale_x = view_bounds.w / image_size.w
+    let scale_y = view_bounds.h / image_size.h
+    let scale = pr_min_f64(scale_x, scale_y)
+    let fit_w = image_size.w * scale
+    let fit_h = image_size.h * scale
+    Rect {
+        x: view_bounds.x + (view_bounds.w - fit_w) * 0.5,
+        y: view_bounds.y + (view_bounds.h - fit_h) * 0.5,
+        w: fit_w,
+        h: fit_h,
+    }
+}
+
+/// Converts a Vision bottom-left normalized box `[0, 1]` to top-left logical view coordinates
+/// inside the aspect-fit rectangle of `image_size` within `view_bounds`.
+pub fn live_text_norm_box_to_view_rect(
+    norm_box: Rect,
+    image_size: Size,
+    view_bounds: Rect
+) -> Rect {
+    let fit = live_text_aspect_fit_rect(image_size, view_bounds)
+    let top_norm = 1.0 - (norm_box.y + norm_box.h)
+    Rect {
+        x: fit.x + norm_box.x * fit.w,
+        y: fit.y + top_norm * fit.h,
+        w: norm_box.w * fit.w,
+        h: norm_box.h * fit.h,
+    }
+}
+
+/// Converts a top-left view point into Vision bottom-left normalized `[0, 1]` coordinates.
+/// Returns `.None` if `image_size` or `view_bounds` is degenerate.
+pub fn live_text_view_point_to_norm(
+    view_pt: Point,
+    image_size: Size,
+    view_bounds: Rect
+) -> Option<Point> {
+    let fit = live_text_aspect_fit_rect(image_size, view_bounds)
+    if fit.w <= 0.0 || fit.h <= 0.0 {
+        return .None
+    }
+    let nx = (view_pt.x - fit.x) / fit.w
+    let ny = 1.0 - (view_pt.y - fit.y) / fit.h
+    .Some(Point { x: nx, y: ny })
+}
+
+/// Builds a `LiveTextDocument` in reading order with monotonic character edges.
+pub fn live_text_build(
+    observations: Vec<OcrLineObservation>,
+    barcodes: Vec<DetectedBarcode>
+) -> LiveTextDocument {
+    let rows = ocr_group_visual_rows(observations)
+    let lines = Vec.new<LiveTextLine>()
+    for row_idx in 0u64..rows.len() {
+        for obs in rows[row_idx] {
+            let n_chars = std.text.char_count(obs.text)
+            if n_chars == 0 {
+                continue
+            }
+            let edges = if obs.char_edges.len() == n_chars + 1 {
+                obs.char_edges.clone()
+            } else {
+                pr_uniform_char_edges(obs.box_norm, n_chars)
+            }
+            lines.push(LiveTextLine {
+                box_norm: obs.box_norm,
+                text: obs.text.clone(),
+                char_edges: edges,
+                row_index: row_idx,
+                char_count: n_chars,
+            })
+        }
+    }
+    LiveTextDocument { lines, barcodes: barcodes.clone() }
+}
+
+priv fn pr_line_caret_for_x(line: LiveTextLine, nx: f64) -> u64 {
+    if line.char_count == 0 || line.char_edges.len() != line.char_count + 1 {
+        return 0
+    }
+    let fx = nx.to_f32()
+    if fx <= line.char_edges[0] {
+        return 0
+    }
+    if fx >= line.char_edges[line.char_count] {
+        return line.char_count
+    }
+    for i in 0u64..line.char_count {
+        let mid = (line.char_edges[i].to_f64() + line.char_edges[i + 1].to_f64()) * 0.5
+        if nx < mid {
+            return i
+        }
+    }
+    line.char_count
+}
+
+priv fn pr_line_span_rect(line: LiveTextLine, lo: u64, hi: u64) -> Rect {
+    let a = if lo > line.char_count { line.char_count } else { lo }
+    let b = if hi < a { a } else if hi > line.char_count { line.char_count } else { hi }
+    if b <= a || line.char_edges.len() != line.char_count + 1 {
+        return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let x0 = line.char_edges[a].to_f64()
+    let x1 = line.char_edges[b].to_f64()
+    Rect { x: x0, y: line.box_norm.y, w: pr_max_f64(0.001, x1 - x0), h: line.box_norm.h }
+}
+
+priv fn pr_substring_chars(s: str, lo: u64, hi: u64) -> str {
+    if hi <= lo {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let idx: u64 = 0
+    let n = s.len()
+    while at < n && idx < hi {
+        let dec = std.text.decode_char(s, at)
+        if idx >= lo {
+            let _ = out.push_scalar(dec.c)
+        }
+        at += dec.len
+        idx += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Hit-tests a normalized bottom-left point against text lines and barcodes.
+pub fn live_text_hit_test(
+    doc: LiveTextDocument,
+    norm_pt: Point,
+    pad_x: f64,
+    pad_y: f64
+) -> LiveTextHit {
+    let best_line: Option<u64> = .None
+    let best_dist = std.f64.INFINITY
+    for i in 0u64..doc.lines.len() {
+        let b = doc.lines[i].box_norm
+        if norm_pt.x >= b.x - pad_x && norm_pt.x <= b.x + b.w + pad_x
+            && norm_pt.y >= b.y - pad_y && norm_pt.y <= b.y + b.h + pad_y
+        {
+            let dx = norm_pt.x - (b.x + b.w * 0.5)
+            let dy = (norm_pt.y - (b.y + b.h * 0.5)) * 2.0
+            let d = (dx * dx + dy * dy).sqrt()
+            if d < best_dist {
+                best_dist = d
+                best_line = .Some(i)
+            }
+        }
+    }
+    if best_line is .Some(idx) {
+        return .Text { line: idx, char_idx: pr_line_caret_for_x(doc.lines[idx], norm_pt.x) }
+    }
+    for i in 0u64..doc.barcodes.len() {
+        let b = doc.barcodes[i].box_norm
+        if norm_pt.x >= b.x - pad_x && norm_pt.x <= b.x + b.w + pad_x
+            && norm_pt.y >= b.y - pad_y && norm_pt.y <= b.y + b.h + pad_y
+        {
+            return .Barcode { index: i }
+        }
+    }
+    .None
+}
+
+/// Hit-tests a top-left logical view point using aspect-fit mapping.
+pub fn live_text_hit_test_view(
+    doc: LiveTextDocument,
+    view_pt: Point,
+    image_size: Size,
+    view_bounds: Rect
+) -> LiveTextHit {
+    let .Some(np) = live_text_view_point_to_norm(view_pt, image_size, view_bounds) else { return .None }
+    live_text_hit_test(doc, np, 0.0, 0.0)
+}
+
+/// Finds the nearest text caret position for drag selection (smooth across inter-line gaps and margins).
+pub fn live_text_nearest_position(doc: LiveTextDocument, norm_pt: Point) -> Option<LiveTextPosition> {
+    if doc.lines.is_empty() {
+        return .None
+    }
+    let top_max_y = doc.lines[0].box_norm.y + doc.lines[0].box_norm.h
+    let bot_min_y = doc.lines[0].box_norm.y
+    for line in doc.lines {
+        top_max_y = pr_max_f64(top_max_y, line.box_norm.y + line.box_norm.h)
+        bot_min_y = pr_min_f64(bot_min_y, line.box_norm.y)
+    }
+    if norm_pt.y > top_max_y + 0.02 {
+        return .Some(LiveTextPosition { line: 0, char_idx: 0 })
+    }
+    if norm_pt.y < bot_min_y - 0.02 {
+        let last = doc.lines.len() - 1
+        return .Some(LiveTextPosition { line: last, char_idx: doc.lines[last].char_count })
+    }
+
+    let best_line: u64 = 0
+    let best_v = std.f64.INFINITY
+    let best_h = std.f64.INFINITY
+    for i in 0u64..doc.lines.len() {
+        let b = doc.lines[i].box_norm
+        let v_dist = if norm_pt.y >= b.y && norm_pt.y <= b.y + b.h {
+            0.0
+        } else if norm_pt.y < b.y {
+            b.y - norm_pt.y
+        } else {
+            norm_pt.y - (b.y + b.h)
+        }
+        let h_dist = if norm_pt.x >= b.x && norm_pt.x <= b.x + b.w {
+            0.0
+        } else if norm_pt.x < b.x {
+            b.x - norm_pt.x
+        } else {
+            norm_pt.x - (b.x + b.w)
+        }
+        if v_dist + 0.0005 < best_v || ((v_dist - best_v).abs() <= 0.0005 && h_dist < best_h) {
+            best_v = v_dist
+            best_h = h_dist
+            best_line = i
+        }
+    }
+    .Some(LiveTextPosition {
+        line: best_line,
+        char_idx: pr_line_caret_for_x(doc.lines[best_line], norm_pt.x),
+    })
+}
+
+/// Computes drag selection between two top-left view points.
+pub fn live_text_drag_selection(
+    doc: LiveTextDocument,
+    start_view: Point,
+    end_view: Point,
+    image_size: Size,
+    view_bounds: Rect
+) -> Option<LiveTextSelection> {
+    let .Some(np0) = live_text_view_point_to_norm(start_view, image_size, view_bounds) else { return .None }
+    let .Some(np1) = live_text_view_point_to_norm(end_view, image_size, view_bounds) else { return .None }
+    let .Some(a) = live_text_nearest_position(doc, np0) else { return .None }
+    let .Some(h) = live_text_nearest_position(doc, np1) else { return .None }
+    .Some(LiveTextSelection { anchor: a, head: h })
+}
+
+/// Returns normalized highlight rectangles for `sel`.
+pub fn live_text_selection_rects(doc: LiveTextDocument, sel: LiveTextSelection) -> Vec<Rect> {
+    if sel.anchor == sel.head || doc.lines.is_empty() {
+        return []
+    }
+    let st = live_text_selection_start(sel)
+    let en = live_text_selection_end(sel)
+    let max_i = doc.lines.len() - 1
+    let first = if st.line > max_i { max_i } else { st.line }
+    let last = if en.line > max_i { max_i } else if en.line < first { first } else { en.line }
+    let out = Vec.with_capacity<Rect>(last - first + 1)
+    for idx in first..=last {
+        let line = doc.lines[idx]
+        let lo = if idx == first { st.char_idx } else { 0u64 }
+        let hi = if idx == last { en.char_idx } else { line.char_count }
+        let r = pr_line_span_rect(line, lo, hi)
+        if r.w > 0.0005 && r.h > 0.0005 {
+            out.push(r)
+        }
+    }
+    out
+}
+
+/// Extracts selected text across lines, joining same-visual-row spans cleanly.
+pub fn live_text_selected_text(doc: LiveTextDocument, sel: LiveTextSelection) -> str {
+    if sel.anchor == sel.head || doc.lines.is_empty() {
+        return ""
+    }
+    let st = live_text_selection_start(sel)
+    let en = live_text_selection_end(sel)
+    let max_i = doc.lines.len() - 1
+    let first = if st.line > max_i { max_i } else { st.line }
+    let last = if en.line > max_i { max_i } else if en.line < first { first } else { en.line }
+    let out: str = ""
+    let has_prev = false
+    let prev_row: u64 = 0
+    for idx in first..=last {
+        let line = doc.lines[idx]
+        let lo = if idx == first { st.char_idx } else { 0u64 }
+        let hi = if idx == last { en.char_idx } else { line.char_count }
+        let seg = pr_substring_chars(line.text, lo, hi)
+        if seg.is_empty() {
+            continue
+        }
+        if has_prev {
+            if prev_row == line.row_index {
+                out.push(ocr_smart_inline_joiner(out, seg))
+                out.push(seg)
+            } else {
+                out.push("\n")
+                out.push(seg)
+            }
+        } else {
+            out = seg
+            has_prev = true
+        }
+        prev_row = line.row_index
+    }
+    out
+}
+
+// ============================================================================
+// 5. LLMProtocolHelpers (request JSON builders, SSE chunk parser, think strip, ⟦N⟧ batch)
+// ============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LlmProviderKind {
+    OpenAIChat,
+    OpenAIResponses,
+    AnthropicMessages,
+    GeminiNative,
+}
+
+priv fn pr_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for c in b {
+        out.push_byte(if pr_is_ascii_upper(c) { c + 32u8 } else { c })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn pr_strip_trailing_slashes(raw: str) -> str {
+    let t = raw.trim()
+    let end = t.len()
+    let b: [u8] = t
+    while end > 0 && b[end - 1] == '/' {
+        end -= 1
+    }
+    pr_slice_owned(t, 0, end)
+}
+
+priv fn pr_has_version_suffix(path: str) -> bool {
+    let b: [u8] = path
+    let n = b.len()
+    let slash: Option<u64> = .None
+    let i = n
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' {
+            slash = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = slash else { return false }
+    let seg_len = n - (pos + 1)
+    if seg_len < 2 {
+        return false
+    }
+    let c0 = b[pos + 1]
+    if c0 != 'v' && c0 != 'V' {
+        return false
+    }
+    let tail = pr_ascii_lower(pr_slice_owned(path, pos + 2, n))
+    let tb: [u8] = tail
+    let end = tb.len()
+    if tail.ends_with("beta") {
+        end -= 4
+    } else if tail.ends_with("alpha") {
+        end -= 5
+    }
+    if end == 0 {
+        return false
+    }
+    for k in 0u64..end {
+        if !pr_is_ascii_digit(tb[k]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pr_drop_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) {
+        pr_slice_owned(s, 0, s.len() - suffix.len())
+    } else {
+        s.clone()
+    }
+}
+
+pub fn resolve_openai_chat_url(raw: str) -> str {
+    let base = pr_strip_trailing_slashes(raw)
+    if base.is_empty() { return "" }
+    if base.ends_with("/chat/completions") { return base }
+    if base.ends_with("/responses") { base = pr_drop_suffix(base, "/responses") }
+    if pr_has_version_suffix(base) { return "$base/chat/completions" }
+    "$base/v1/chat/completions"
+}
+
+pub fn resolve_openai_responses_url(raw: str) -> str {
+    let base = pr_strip_trailing_slashes(raw)
+    if base.is_empty() { return "" }
+    if base.ends_with("/responses") { return base }
+    if base.ends_with("/chat/completions") { base = pr_drop_suffix(base, "/chat/completions") }
+    if pr_has_version_suffix(base) { return "$base/responses" }
+    "$base/v1/responses"
+}
+
+pub fn resolve_anthropic_messages_url(raw: str) -> str {
+    let base = pr_strip_trailing_slashes(raw)
+    if base.is_empty() { return "https://api.anthropic.com/v1/messages" }
+    if base.ends_with("/messages") { return base }
+    if pr_has_version_suffix(base) { return "$base/messages" }
+    "$base/v1/messages"
+}
+
+pub fn resolve_gemini_generate_url(endpoint: str, model: str, stream: bool) -> str {
+    let raw = pr_strip_trailing_slashes(endpoint)
+    if raw.contains(":generateContent") || raw.contains(":streamGenerateContent") {
+        return raw
+    }
+    let base = if raw.is_empty() {
+        "https://generativelanguage.googleapis.com/v1beta"
+    } else {
+        let stripped = pr_drop_suffix(raw, "/models")
+        if pr_has_version_suffix(stripped) { stripped } else { "$stripped/v1beta" }
+    }
+    let clean_m = model.trim()
+    let m = if clean_m.starts_with("models/") { pr_slice_owned(clean_m, 7, clean_m.len()) } else { clean_m }
+    let action = if stream { "streamGenerateContent?alt=sse" } else { "generateContent" }
+    "$base/models/$m:$action"
+}
+
+priv fn pr_model_leaf_lower(model: str) -> str {
+    let low = pr_ascii_lower(model.trim())
+    let parts = low.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+pub fn model_disallows_system_role(model: str) -> bool {
+    let leaf = pr_model_leaf_lower(model)
+    leaf.starts_with("o1-mini") || leaf.starts_with("o1-preview") || leaf.starts_with("qwen-mt")
+}
+
+/// Returns true for localhost or RFC1918 private LAN endpoints (no API key required).
+pub fn is_local_or_private_endpoint(raw: str) -> bool {
+    let low = pr_ascii_lower(raw.trim())
+    if low.is_empty() {
+        return false
+    }
+    if low.contains(":11434") {
+        return true
+    }
+    let after_scheme = if std.text.find_sub_in(low, 0, low.len(), "://") is .Some(pos) {
+        pr_slice_owned(low, pos + 3, low.len())
+    } else {
+        low
+    }
+    let host_port = match std.text.find_sub_in(after_scheme, 0, after_scheme.len(), "/") {
+        .Some(pos) => pr_slice_owned(after_scheme, 0, pos),
+        .None => after_scheme,
+    }
+    let host = if host_port.starts_with("[::1]") {
+        "::1"
+    } else {
+        match std.text.find_sub_in(host_port, 0, host_port.len(), ":") {
+            .Some(pos) => pr_slice_owned(host_port, 0, pos),
+            .None => host_port,
+        }
+    }
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0" {
+        return true
+    }
+    if host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".internal") {
+        return true
+    }
+    let parts = host.split(".")
+    if parts.len() == 4 {
+        let p0: Option<u64> = try std.num.parse_u64(parts[0])
+        let p1: Option<u64> = try std.num.parse_u64(parts[1])
+        let p2: Option<u64> = try std.num.parse_u64(parts[2])
+        let p3: Option<u64> = try std.num.parse_u64(parts[3])
+        if p0 is .Some(a) && p1 is .Some(b) && p2 is .Some(c) && p3 is .Some(d) {
+            if a <= 255 && b <= 255 && c <= 255 && d <= 255 {
+                if a == 10 { return true }
+                if a == 192 && b == 168 { return true }
+                if a == 172 && b >= 16 && b <= 31 { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Builds a valid RFC 8259 JSON request payload for any of the 4 supported LLM protocols.
+pub fn build_llm_request_json(
+    kind: LlmProviderKind,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    stream: bool,
+    disable_thinking: bool
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + system_prompt.len() + user_prompt.len())
+    let leaf = pr_model_leaf_lower(model)
+    match kind {
+        .OpenAIChat => {
+            out.push_str("{\"model\":")
+            std.json.push_str(mut out, model)
+            out.push_str(",\"messages\":[")
+            if !system_prompt.is_empty() && !model_disallows_system_role(model) {
+                out.push_str("{\"role\":\"system\",\"content\":")
+                std.json.push_str(mut out, system_prompt)
+                out.push_str("},{\"role\":\"user\",\"content\":")
+                std.json.push_str(mut out, user_prompt)
+                out.push_str("}]")
+            } else {
+                let merged = if system_prompt.is_empty() { user_prompt.clone() } else { "$system_prompt\n\n$user_prompt" }
+                out.push_str("{\"role\":\"user\",\"content\":")
+                std.json.push_str(mut out, merged)
+                out.push_str("}]")
+            }
+            out.push_str(if stream { ",\"stream\":true" } else { ",\"stream\":false" })
+            if disable_thinking {
+                let may_think = leaf.contains("deepseek") || leaf.starts_with("qwen3")
+                    || leaf.starts_with("qwen-plus") || leaf.starts_with("qwen-turbo")
+                    || leaf.starts_with("qwen-max") || leaf.starts_with("qwq")
+                    || leaf == "gpt-5" || leaf.starts_with("gpt-5-") || leaf.starts_with("gpt-5.")
+                    || leaf.contains("gemini-2.5") || leaf.contains("gemini-3")
+                    || leaf.contains("claude-sonnet-4") || leaf.contains("claude-opus-4")
+                if may_think {
+                    out.push_str(",\"reasoning_effort\":\"none\"")
+                }
+            }
+            out.push_byte('}')
+        }
+        .OpenAIResponses => {
+            out.push_str("{\"model\":")
+            std.json.push_str(mut out, model)
+            if !system_prompt.is_empty() {
+                out.push_str(",\"instructions\":")
+                std.json.push_str(mut out, system_prompt)
+            }
+            out.push_str(",\"input\":")
+            std.json.push_str(mut out, user_prompt)
+            out.push_str(if stream { ",\"stream\":true" } else { ",\"stream\":false" })
+            if disable_thinking {
+                if leaf == "gpt-5" || leaf.starts_with("gpt-5-") || leaf.starts_with("gpt-5.") {
+                    out.push_str(",\"reasoning\":{\"effort\":\"minimal\"}")
+                } else if leaf == "o1" || leaf.starts_with("o1-") || leaf == "o3" || leaf.starts_with("o3-")
+                    || leaf == "o4" || leaf.starts_with("o4-")
+                {
+                    out.push_str(",\"reasoning\":{\"effort\":\"low\"}")
+                }
+            }
+            out.push_byte('}')
+        }
+        .AnthropicMessages => {
+            out.push_str("{\"model\":")
+            std.json.push_str(mut out, model)
+            out.push_str(",\"max_tokens\":4096")
+            if !system_prompt.is_empty() {
+                out.push_str(",\"system\":")
+                std.json.push_str(mut out, system_prompt)
+            }
+            out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":")
+            std.json.push_str(mut out, user_prompt)
+            out.push_str("}]")
+            out.push_str(if stream { ",\"stream\":true" } else { ",\"stream\":false" })
+            if disable_thinking {
+                out.push_str(",\"thinking\":{\"type\":\"disabled\"}")
+            }
+            out.push_byte('}')
+        }
+        .GeminiNative => {
+            out.push_byte('{')
+            if !system_prompt.is_empty() {
+                out.push_str("\"systemInstruction\":{\"parts\":[{\"text\":")
+                std.json.push_str(mut out, system_prompt)
+                out.push_str("}]},")
+            }
+            out.push_str("\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":")
+            std.json.push_str(mut out, user_prompt)
+            out.push_str("}]}]")
+            if disable_thinking && leaf.contains("flash") && (leaf.contains("gemini-2.5") || leaf.contains("gemini-3")) {
+                out.push_str(",\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":0}}")
+            }
+            out.push_byte('}')
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn pr_parse_openai_chat_payload(payload: str) -> Option<str> {
+    let root = std.json.Cursor.new(payload)
+    let .Ok(.Some(choices)) = try root.get_field("choices") else { return .None }
+    let .Ok(first) = try choices.index(0) else { return .None }
+    let .Ok(.Some(delta)) = try first.get_field("delta") else { return .None }
+    let .Ok(.Some(content_cur)) = try delta.get_field("content") else { return .None }
+    let .Ok(txt) = try content_cur.as_str() else { return .None }
+    if txt.is_empty() { .None } else { .Some(txt) }
+}
+
+priv fn pr_parse_openai_responses_payload(payload: str) -> Option<str> {
+    let root = std.json.Cursor.new(payload)
+    let .Ok(.Some(typ_cur)) = try root.get_field("type") else { return .None }
+    let .Ok(typ) = try typ_cur.as_str() else { return .None }
+    if typ != "response.output_text.delta" {
+        return .None
+    }
+    let .Ok(.Some(delta_cur)) = try root.get_field("delta") else { return .None }
+    let .Ok(txt) = try delta_cur.as_str() else { return .None }
+    if txt.is_empty() { .None } else { .Some(txt) }
+}
+
+priv fn pr_parse_anthropic_payload(payload: str) -> Option<str> {
+    let root = std.json.Cursor.new(payload)
+    if (try root.get_field("type")).ok() is .Some(.Some(typ_cur)) {
+        let .Ok(typ) = try typ_cur.as_str() else { return .None }
+        if typ == "content_block_delta" {
+            let .Ok(.Some(delta)) = try root.get_field("delta") else { return .None }
+            if (try delta.get_field("type")).ok() is .Some(.Some(dt_cur)) {
+                if (try dt_cur.as_str()).ok() is .Some(dt) {
+                    let low = pr_ascii_lower(dt)
+                    if low == "thinking_delta" || low == "signature_delta" || low == "input_json_delta" {
+                        return .None
+                    }
+                }
+            }
+            let .Ok(.Some(txt_cur)) = try delta.get_field("text") else { return .None }
+            let .Ok(txt) = try txt_cur.as_str() else { return .None }
+            return if txt.is_empty() { .None } else { .Some(txt) }
+        }
+        if typ == "content_block_start" {
+            let .Ok(.Some(blk)) = try root.get_field("content_block") else { return .None }
+            let .Ok(.Some(bt_cur)) = try blk.get_field("type") else { return .None }
+            let .Ok(bt) = try bt_cur.as_str() else { return .None }
+            if pr_ascii_lower(bt) != "text" {
+                return .None
+            }
+            let .Ok(.Some(txt_cur)) = try blk.get_field("text") else { return .None }
+            let .Ok(txt) = try txt_cur.as_str() else { return .None }
+            return if txt.is_empty() { .None } else { .Some(txt) }
+        }
+    }
+    // Proxy relays occasionally emit OpenAI choices chunks under Anthropic mode.
+    if (try root.get_field("choices")).ok() is .Some(.Some(_)) {
+        return pr_parse_openai_chat_payload(payload)
+    }
+    .None
+}
+
+priv fn pr_parse_gemini_payload(payload: str) -> Option<str> {
+    let root = std.json.Cursor.new(payload)
+    let .Ok(.Some(cands)) = try root.get_field("candidates") else { return .None }
+    let .Ok(first) = try cands.index(0) else { return .None }
+    let .Ok(.Some(content)) = try first.get_field("content") else { return .None }
+    let .Ok(.Some(parts)) = try content.get_field("parts") else { return .None }
+    let out = std.bytes.Bytes.new()
+    while true {
+        let .Ok(opt_part) = try parts.next_elem() else { break }
+        let .Some(part) = opt_part else { break }
+        let is_thought = if (try part.get_field("thought")).ok() is .Some(.Some(tc)) {
+            (try tc.as_bool()).ok() ?? false
+        } else {
+            false
+        }
+        if is_thought {
+            continue
+        }
+        if (try part.get_field("text")).ok() is .Some(.Some(txt_c)) {
+            if (try txt_c.as_str()).ok() is .Some(t) {
+                out.push_str(t)
+            }
+        }
+    }
+    if out.is_empty() {
+        return .None
+    }
+    let .Ok(s) = try out.to_str() else { return .None }
+    .Some(s)
+}
+
+/// Parses a single SSE `data:` JSON payload for the specified LLM protocol.
+pub fn parse_sse_data_payload(kind: LlmProviderKind, payload: str) -> Option<str> {
+    let trimmed = payload.trim()
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return .None
+    }
+    match kind {
+        .OpenAIChat => pr_parse_openai_chat_payload(trimmed),
+        .OpenAIResponses => pr_parse_openai_responses_payload(trimmed),
+        .AnthropicMessages => pr_parse_anthropic_payload(trimmed),
+        .GeminiNative => pr_parse_gemini_payload(trimmed),
+    }
+}
+
+/// Incremental SSE stream parser that handles arbitrary chunk splits, `\r\n` / `\n` endings,
+/// multi-line `data:` events, `[DONE]` termination, and all 4 LLM wire formats.
+pub struct SseChunkParser {
+    pub kind: LlmProviderKind
+    pub done: bool
+    priv line_buf: std.bytes.Bytes
+    priv data_lines: Vec<str>
+}
+
+pub fn sse_parser_new(kind: LlmProviderKind) -> SseChunkParser {
+    SseChunkParser {
+        kind,
+        done: false,
+        line_buf: std.bytes.Bytes.new(),
+        data_lines: [],
+    }
+}
+
+priv fn pr_sse_dispatch_event(mut p: SseChunkParser, mut deltas: Vec<str>) {
+    if p.data_lines.is_empty() {
+        return
+    }
+    let payload = std.text.join(p.data_lines, "\n")
+    p.data_lines.clear()
+    let trimmed = payload.trim()
+    if trimmed == "[DONE]" {
+        p.done = true
+        return
+    }
+    if parse_sse_data_payload(p.kind, trimmed) is .Some(delta) {
+        deltas.push(delta)
+    }
+}
+
+priv fn pr_sse_process_line(mut p: SseChunkParser, line: str, mut deltas: Vec<str>) {
+    // Strip trailing '\r' if present.
+    let clean = if line.ends_with("\r") { pr_slice_owned(line, 0, line.len() - 1) } else { line.clone() }
+    if clean.is_empty() {
+        pr_sse_dispatch_event(mut p, mut deltas)
+        return
+    }
+    if clean.starts_with(":") {
+        return
+    }
+    if clean.starts_with("data:") {
+        let rest_start: u64 = if clean.len() > 5 && clean.byte(5) == ' ' { 6 } else { 5 }
+        p.data_lines.push(pr_slice_owned(clean, rest_start, clean.len()))
+    }
+}
+
+/// Feeds an arbitrary chunk of UTF-8 SSE bytes into the parser and returns extracted text deltas.
+pub fn sse_parser_feed(mut p: SseChunkParser, chunk: str) -> Vec<str> {
+    let deltas = Vec.new<str>()
+    if p.done || chunk.is_empty() {
+        return deltas
+    }
+    p.line_buf.push_str(chunk)
+    let consumed: u64 = 0
+    let total = p.line_buf.len()
+    let i: u64 = 0
+    while i < total {
+        if p.line_buf.byte(i) == '\n' {
+            let line = std.text.from_utf8_lossy(p.line_buf.view_range(consumed, i))
+            pr_sse_process_line(mut p, line, mut deltas)
+            consumed = i + 1
+            if p.done {
+                break
+            }
+        }
+        i += 1
+    }
+    if consumed > 0 {
+        p.line_buf.consume(consumed)
+    }
+    deltas
+}
+
+/// Flushes any trailing buffered SSE line/event when the HTTP stream closes.
+pub fn sse_parser_flush(mut p: SseChunkParser) -> Vec<str> {
+    let deltas = Vec.new<str>()
+    if p.done {
+        return deltas
+    }
+    if !p.line_buf.is_empty() {
+        let tail = std.text.from_utf8_lossy(p.line_buf.view_of())
+        p.line_buf.clear()
+        pr_sse_process_line(mut p, tail, mut deltas)
+    }
+    pr_sse_dispatch_event(mut p, mut deltas)
+    deltas
+}
+
+priv fn pr_find_ci(hay: str, needle_lower: str, from: u64) -> Option<u64> {
+    let hb: [u8] = hay
+    let nb: [u8] = needle_lower
+    if nb.is_empty() || from + nb.len() > hb.len() {
+        return .None
+    }
+    let last = hb.len() - nb.len()
+    let i = from
+    while i <= last {
+        if pr_match_prefix_ci(hb, i, needle_lower) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pr_strip_tag_pair(raw: str, open_lower: str, close_lower: str) -> str {
+    let text = raw.clone()
+    let search_from: u64 = 0
+    while pr_find_ci(text, open_lower, search_from) is .Some(s) {
+        let after_open = s + open_lower.len()
+        if pr_find_ci(text, close_lower, after_open) is .Some(e) {
+            let after_close = e + close_lower.len()
+            let pre = pr_slice_owned(text, 0, s)
+            let post = pr_slice_owned(text, after_close, text.len())
+            text = "$pre$post"
+            search_from = s
+        } else if pr_slice_owned(text, 0, s).trim().is_empty() {
+            // Unclosed thinking tag at start of streaming response: hide until closed.
+            text = pr_slice_owned(text, 0, s)
+            break
+        } else {
+            search_from = after_open
+        }
+    }
+    if pr_find_ci(text, close_lower, 0) is .Some(orphan) {
+        text = pr_slice_owned(text, orphan + close_lower.len(), text.len())
+    }
+    text
+}
+
+/// Strips inline `<think>...</think>`, `<thought>...</thought>`, unclosed leading think tags,
+/// and orphan closing tags from reasoning model outputs.
+pub fn strip_thinking_tags(raw: str) -> str {
+    let t1 = pr_strip_tag_pair(raw, "<think>", "</think>")
+    let t2 = pr_strip_tag_pair(t1, "<thought>", "</thought>")
+    t2.trim()
+}
+
+// --- ⟦N⟧ Numbered Batch Line Packing & Unpacking ---
+
+@derive(Eq, Show)
+pub struct PartialBatchParse {
+    pub slots: Vec<Option<str>>
+    pub ready_count: u64
+    pub completed_count: u64
+}
+
+pub fn pack_numbered_lines(lines: Vec<str>) -> str {
+    let out = Vec.with_capacity<str>(lines.len())
+    for i in 0u64..lines.len() {
+        let idx = i + 1
+        let item = lines[i]
+        out.push("⟦$idx⟧ $item")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn pr_find_last_sub(hay: str, needle: str) -> Option<u64> {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.is_empty() || nb.len() > hb.len() {
+        return .None
+    }
+    let i = hb.len() - nb.len()
+    while true {
+        if pr_match_prefix_at(hb, i, needle) {
+            return .Some(i)
+        }
+        if i == 0 {
+            break
+        }
+        i -= 1
+    }
+    .None
+}
+
+priv fn pr_trim_unclosed_marker(s: str) -> str {
+    if pr_find_last_sub(s, "⟦") is .Some(pos) {
+        let tail = pr_slice_owned(s, pos, s.len())
+        if !tail.contains("⟧") {
+            return pr_slice_owned(s, 0, pos).trim()
+        }
+    }
+    s.clone()
+}
+
+/// Incrementally unpacks streaming `⟦1⟧ ...` numbered lines while skipping incomplete trailing
+/// markers (like `"⟦2"`) and honoring optional source-line continuation bounds.
+pub fn unpack_partial_numbered_lines(
+    raw: str,
+    count: u64,
+    sources: Option<Vec<str>>
+) -> PartialBatchParse {
+    if count == 0 {
+        return PartialBatchParse { slots: [], ready_count: 0, completed_count: 0 }
+    }
+    if count == 1 {
+        let t = raw.trim()
+        if t.is_empty() {
+            return PartialBatchParse { slots: [.None], ready_count: 0, completed_count: 0 }
+        }
+        return PartialBatchParse { slots: [.Some(t)], ready_count: 1, completed_count: 0 }
+    }
+
+    let slots = Vec.filled<Option<str>>(count, .None)
+    let completed = Vec.filled<bool>(count, false)
+    let cont_left = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        let allowed = match sources {
+            .Some(srcs) => {
+                if i < srcs.len() {
+                    let non_empty: u64 = 0
+                    for ln in srcs[i].lines() {
+                        if !ln.trim().is_empty() { non_empty += 1 }
+                    }
+                    if non_empty > 1 { non_empty - 1 } else { 0u64 }
+                } else {
+                    1_000_000u64
+                }
+            }
+            .None => 1_000_000u64,
+        }
+        cont_left.push(allowed)
+    }
+
+    let open_mark = "⟦"
+    let close_mark = "⟧"
+    let open_len = open_mark.len()
+    let close_len = close_mark.len()
+    let active_idx: Option<u64> = .None
+
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue
+        }
+        if trimmed.starts_with(open_mark) {
+            if active_idx is .Some(prev) {
+                if slots[prev].is_some() {
+                    completed[prev] = true
+                }
+            }
+            let close_pos = std.text.find_sub_in(trimmed, open_len, trimmed.len(), close_mark)
+            let .Some(cpos) = close_pos else {
+                active_idx = .None
+                continue
+            }
+            let num_str = pr_slice_owned(trimmed, open_len, cpos)
+            let n_opt: Option<u64> = try std.num.parse_u64(num_str)
+            let .Some(n_val) = n_opt else {
+                active_idx = .None
+                continue
+            }
+            if n_val < 1 || n_val > count {
+                active_idx = .None
+                continue
+            }
+            let slot_idx = n_val - 1
+            active_idx = .Some(slot_idx)
+            let rest = pr_slice_owned(trimmed, cpos + close_len, trimmed.len()).trim()
+            let content = pr_trim_unclosed_marker(rest)
+            if !content.is_empty() {
+                slots[slot_idx] = .Some(content)
+            }
+        } else if active_idx is .Some(cur) {
+            if cont_left[cur] > 0 {
+                cont_left[cur] -= 1
+                let piece = pr_trim_unclosed_marker(trimmed)
+                if !piece.is_empty() {
+                    let updated = match slots[cur] {
+                        .Some(prev_s) => "$prev_s\n$piece",
+                        .None => piece,
+                    }
+                    slots[cur] = .Some(updated)
+                }
+            }
+        }
+    }
+
+    let ready: u64 = 0
+    let done_cnt: u64 = 0
+    for i in 0u64..count {
+        if slots[i].is_some() { ready += 1 }
+        if completed[i] { done_cnt += 1 }
+    }
+    PartialBatchParse { slots, ready_count: ready, completed_count: done_cnt }
+}
+
+/// Unpacks numbered `⟦N⟧` batch translation lines, preserving alignment with `original`.
+pub fn unpack_numbered_lines(raw: str, original: Vec<str>) -> Vec<str> {
+    if original.is_empty() {
+        return []
+    }
+    let parsed = unpack_partial_numbered_lines(raw, original.len(), .Some(original.clone()))
+    let out = original.clone()
+    if parsed.ready_count > 0 {
+        for i in 0u64..out.len() {
+            if parsed.slots[i] is .Some(txt) {
+                if !txt.is_empty() {
+                    out[i] = txt.clone()
+                }
+            }
+        }
+        return out
+    }
+    let fallback = Vec.new<str>()
+    for ln in raw.lines() {
+        let t = ln.trim()
+        if !t.is_empty() && !t.starts_with("```") {
+            fallback.push(t)
+        }
+    }
+    let n = if out.len() < fallback.len() { out.len() } else { fallback.len() }
+    for i in 0u64..n {
+        out[i] = fallback[i].clone()
+    }
+    out
+}
+
+// ============================================================================
+// 6. AppConfig (@derive(std.Json), no plaintext secrets) & Localization
+// ============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum InterfaceLanguage {
+    ZhHans,
+    ZhHant,
+    En,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExportFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Tiff,
+    Gif,
+    Mp4,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutBinding {
+    pub action: str
+    pub key_code: u32
+    pub modifiers: u32
+    pub double_tap: bool
+    pub enabled: bool
+}
+
+/// Translation provider profile stored in `AppConfig`.
+/// Never contains plaintext API keys: secrets live exclusively in macOS Keychain indexed by `keychain_account`.
+@derive(Eq, Show, std.Json)
+pub struct TranslationProfile {
+    pub id: str
+    pub name: str
+    pub kind: LlmProviderKind
+    pub endpoint: str
+    pub model: str
+    pub enabled: bool
+    pub keychain_account: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AppConfig {
+    pub version: u32
+    pub interface_language: InterfaceLanguage
+    pub default_capture_format: ExportFormat
+    pub default_record_format: ExportFormat
+    pub jpeg_quality: u8
+    pub history_limit: u32
+    pub auto_copy_on_capture: bool
+    pub shortcuts: Vec<ShortcutBinding>
+    pub active_translation_profile_id: str
+    pub translation_profiles: Vec<TranslationProfile>
+}
+
+pub fn default_app_config() -> AppConfig {
+    let shortcuts: Vec<ShortcutBinding> = [
+        ShortcutBinding { action: "capture", key_code: 0, modifiers: 2048, double_tap: false, enabled: true },
+        ShortcutBinding { action: "pin", key_code: 17, modifiers: 2048, double_tap: false, enabled: true },
+        ShortcutBinding { action: "ocr", key_code: 14, modifiers: 2048, double_tap: false, enabled: true },
+        ShortcutBinding { action: "translate", key_code: 2, modifiers: 2048, double_tap: false, enabled: true },
+        ShortcutBinding { action: "longShot", key_code: 3, modifiers: 2048, double_tap: false, enabled: true },
+        ShortcutBinding { action: "record", key_code: 15, modifiers: 2048, double_tap: false, enabled: true },
+    ]
+    let profiles: Vec<TranslationProfile> = [
+        TranslationProfile {
+            id: "openai-default",
+            name: "OpenAI",
+            kind: .OpenAIChat,
+            endpoint: "https://api.openai.com/v1",
+            model: "gpt-4o-mini",
+            enabled: true,
+            keychain_account: "myss.translation.openai-default",
+        },
+        TranslationProfile {
+            id: "ollama-local",
+            name: "Ollama Local",
+            kind: .OpenAIChat,
+            endpoint: "http://127.0.0.1:11434/v1",
+            model: "qwen2.5:7b",
+            enabled: false,
+            keychain_account: "",
+        },
+    ]
+    AppConfig {
+        version: 1,
+        interface_language: .ZhHans,
+        default_capture_format: .Png,
+        default_record_format: .Mp4,
+        jpeg_quality: 90,
+        history_limit: 15,
+        auto_copy_on_capture: true,
+        shortcuts,
+        active_translation_profile_id: "openai-default",
+        translation_profiles: profiles,
+    }
+}
+
+pub fn encode_app_config(cfg: AppConfig) -> str {
+    std.json.encode(cfg)
+}
+
+pub fn decode_app_config(json: str) -> AppConfig fails { std.json.Bad } {
+    std.json.decode<AppConfig>(json)?
+}
+
+// --- Localization ---
+
+/// Looks up localized UI copy for `key` in `ZhHans`, `ZhHant`, or `En`.
+/// Falls back to `key` verbatim when no catalog entry exists.
+pub fn localize(key: str, lang: InterfaceLanguage) -> str {
+    match lang {
+        .ZhHans => match key {
+            "capture.area" => "区域截图",
+            "capture.fullscreen" => "截取当前全屏",
+            "capture.window" => "窗口截图",
+            "capture.longshot" => "滚动长截图",
+            "capture.record" => "区域录屏",
+            "capture.ocr" => "快捷识字 (OCR)",
+            "capture.translate" => "截图翻译",
+            "capture.pin" => "桌面贴图",
+            "action.copy" => "复制",
+            "action.save" => "保存",
+            "action.cancel" => "取消",
+            "action.undo" => "撤销",
+            "action.redo" => "重做",
+            "action.quit" => "退出 MySs",
+            "status.copied_items" => "已复制 %@ 项",
+            "status.saved_to" => "已保存至 %@",
+            "status.ocr_lines" => "已识别 %@ 行文字",
+            "status.stitch_height" => "已拼接 %@ px",
+            "error.permission_denied" => "请先授予屏幕录制权限",
+            "error.ocr_empty" => "未识别到文字",
+            "settings.title" => "偏好设置",
+            "settings.language" => "界面语言",
+            "settings.shortcuts" => "快捷键",
+            "settings.translation" => "翻译服务",
+            _ => key.clone(),
+        },
+        .ZhHant => match key {
+            "capture.area" => "區域截圖",
+            "capture.fullscreen" => "截取目前全螢幕",
+            "capture.window" => "視窗截圖",
+            "capture.longshot" => "捲動長截圖",
+            "capture.record" => "區域錄影",
+            "capture.ocr" => "快速辨識文字 (OCR)",
+            "capture.translate" => "截圖翻譯",
+            "capture.pin" => "桌面貼圖",
+            "action.copy" => "複製",
+            "action.save" => "儲存",
+            "action.cancel" => "取消",
+            "action.undo" => "還原",
+            "action.redo" => "重做",
+            "action.quit" => "結束 MySs",
+            "status.copied_items" => "已複製 %@ 項",
+            "status.saved_to" => "已儲存至 %@",
+            "status.ocr_lines" => "已辨識 %@ 行文字",
+            "status.stitch_height" => "已拼接 %@ px",
+            "error.permission_denied" => "請先授予螢幕錄製權限",
+            "error.ocr_empty" => "未辨識到文字",
+            "settings.title" => "偏好設定",
+            "settings.language" => "介面語言",
+            "settings.shortcuts" => "快捷鍵",
+            "settings.translation" => "翻譯服務",
+            _ => key.clone(),
+        },
+        .En => match key {
+            "capture.area" => "Area Capture",
+            "capture.fullscreen" => "Capture Fullscreen",
+            "capture.window" => "Capture Window",
+            "capture.longshot" => "Scrolling Capture",
+            "capture.record" => "Screen Recording",
+            "capture.ocr" => "Quick OCR",
+            "capture.translate" => "Screenshot Translate",
+            "capture.pin" => "Pin to Desktop",
+            "action.copy" => "Copy",
+            "action.save" => "Save",
+            "action.cancel" => "Cancel",
+            "action.undo" => "Undo",
+            "action.redo" => "Redo",
+            "action.quit" => "Quit MySs",
+            "status.copied_items" => "Copied %@ item(s)",
+            "status.saved_to" => "Saved to %@",
+            "status.ocr_lines" => "Recognized %@ line(s)",
+            "status.stitch_height" => "Stitched %@ px",
+            "error.permission_denied" => "Screen Recording permission required",
+            "error.ocr_empty" => "No text recognized",
+            "settings.title" => "Preferences",
+            "settings.language" => "Interface Language",
+            "settings.shortcuts" => "Shortcuts",
+            "settings.translation" => "Translation",
+            _ => key.clone(),
+        },
+    }
+}
+
+priv fn pr_resolve_plural(text: str, count_opt: Option<str>) -> str {
+    if !text.contains("(s)") {
+        return text.clone()
+    }
+    let .Some(raw_cnt) = count_opt else { return text.clone() }
+    let clean = raw_cnt.trim().replace(",", "")
+    let .Ok(val) = try std.num.parse_f64(clean) else { return text.clone() }
+    let repl = if (val - 1.0).abs() < 0.000001 { "" } else { "s" }
+    text.replace("(s)", repl)
+}
+
+/// Formats localized templates supporting `%@`, positional `%1$@`..`%9$@`, `%%`,
+/// and English `(s)` singular/pluralization driven by the preceding numeric argument.
+pub fn format_l10n(template: str, args: Vec<str>) -> str {
+    if !template.contains("%") {
+        let first_arg: Option<str> = if args.is_empty() { .None } else { .Some(args[0].clone()) }
+        return pr_resolve_plural(template, first_arg)
+    }
+    let out = std.bytes.Bytes.with_capacity(template.len() + 16)
+    let b: [u8] = template
+    let n = b.len()
+    let lit_start: u64 = 0
+    let i: u64 = 0
+    let seq: u64 = 0
+    let last_arg: Option<str> = .None
+
+    while i < n {
+        if b[i] != '%' {
+            i += 1
+            continue
+        }
+        if i + 1 < n && b[i + 1] == '@' {
+            if lit_start < i {
+                let seg = pr_slice_owned(template, lit_start, i)
+                let cnt: Option<str> = if last_arg.is_some() { last_arg.clone() } else if !args.is_empty() { .Some(args[0].clone()) } else { .None }
+                out.push_str(pr_resolve_plural(seg, cnt))
+            }
+            if seq < args.len() {
+                last_arg = .Some(args[seq].clone())
+                out.push_str(args[seq])
+            } else {
+                last_arg = .None
+            }
+            seq += 1
+            i += 2
+            lit_start = i
+        } else if i + 1 < n && b[i + 1] == '%' {
+            if lit_start < i {
+                let seg = pr_slice_owned(template, lit_start, i)
+                let cnt: Option<str> = if last_arg.is_some() { last_arg.clone() } else if !args.is_empty() { .Some(args[0].clone()) } else { .None }
+                out.push_str(pr_resolve_plural(seg, cnt))
+            }
+            out.push_byte('%')
+            i += 2
+            lit_start = i
+        } else if i + 3 < n && b[i + 1] >= '1' && b[i + 1] <= '9' && b[i + 2] == '$' && b[i + 3] == '@' {
+            if lit_start < i {
+                let seg = pr_slice_owned(template, lit_start, i)
+                let cnt: Option<str> = if last_arg.is_some() { last_arg.clone() } else if !args.is_empty() { .Some(args[0].clone()) } else { .None }
+                out.push_str(pr_resolve_plural(seg, cnt))
+            }
+            let pos = (b[i + 1] - '1').to_u64()
+            if pos < args.len() {
+                last_arg = .Some(args[pos].clone())
+                out.push_str(args[pos])
+            } else {
+                last_arg = .None
+            }
+            i += 4
+            lit_start = i
+        } else {
+            i += 1
+        }
+    }
+    if lit_start < n {
+        let seg = pr_slice_owned(template, lit_start, n)
+        let cnt: Option<str> = if last_arg.is_some() { last_arg.clone() } else if !args.is_empty() { .Some(args[0].clone()) } else { .None }
+        out.push_str(pr_resolve_plural(seg, cnt))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

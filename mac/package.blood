@@ -13,7 +13,12 @@ Package {
         symbols: ["myss_mac_*"]
         common: Link { include_dirs: ["."] }
         macos: Link {
-            c_sources: ["mac_boot.m"]
+            c_sources: [
+                "mac_app.m",
+                "mac_capture.m",
+                "mac_overlay.m",
+                "mac_vision_net.m",
+            ]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: [
                 "Accelerate",

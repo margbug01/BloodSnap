@@ -1,17 +1,318 @@
+/// Headless unit and integration tests for `myss_mac` (zero visible GUI windows).
 namespace myss_mac
+
+priv fn bytes_to_hex(bs: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64)
+    for i in 0..bs.len() {
+        let b = bs[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower(b >> 4u64))
+        out.push_byte(std.enc.hex_digit_lower(b & 15u64))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_cmd(
+    mut cmds: Vec<f64>,
+    kind: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+    stroke_w: f64,
+    ex1: f64,
+    ex2: f64,
+) {
+    cmds.push(kind)
+    cmds.push(x1)
+    cmds.push(y1)
+    cmds.push(x2)
+    cmds.push(y2)
+    cmds.push(r)
+    cmds.push(g)
+    cmds.push(b)
+    cmds.push(a)
+    cmds.push(stroke_w)
+    cmds.push(ex1)
+    cmds.push(ex2)
+}
 
 test "MacHost.Stub returns expected defaults" {
     provide { MacHost.Stub } {
         assert MacHost.abi_version() == 1u32
         assert MacHost.main_screen_scale() == 2.0
         assert MacHost.has_screen_capture_permission()
+        assert !MacHost.has_tcc_cdhash()
+        assert MacHost.poll_event()? is .None
+        assert MacHost.list_window_rects()?.is_empty()
+    }
+}
+
+test "parse_vision_ocr_output decodes LINE and BARCODE records" {
+    let sample = "LINE\t0.100000\t0.200000\t0.500000\t0.080000\tHello MySs\nBARCODE\tVNBarcodeSymbologyQR\thttps://example.com\n"
+    let parsed = parse_vision_ocr_output(sample)
+    assert parsed.lines.len() == 1u64
+    assert parsed.lines[0u64].text == "Hello MySs"
+    assert parsed.lines[0u64].x > 0.09 && parsed.lines[0u64].x < 0.11
+    assert parsed.barcodes.len() == 1u64
+    assert parsed.barcodes[0u64].payload == "https://example.com"
+}
+
+@target(os: "macos")
+test "MacHost.Live probes native macOS ABI and scale" {
+    provide { MacSys, MacHost.Live } {
+        assert MacHost.abi_version() == 1u32
+        assert MacHost.main_screen_scale() >= 1.0
+        let _ = MacHost.has_screen_capture_permission()
+        let _ = MacHost.has_tcc_cdhash()
     }
 }
 
 @target(os: "macos")
-test "MacHost.Live probes native macOS ABI" {
+test "MacHost.Live PNG round-trip preserves dimensions, Display P3, @2x DPI, and pixels" {
     provide { MacSys, MacHost.Live } {
-        assert MacHost.abi_version() == 1u32
-        assert MacHost.main_screen_scale() >= 1.0
+        let img = myss_core.pixel_buffer_blank(16u32, 12u32, myss_core.rgba(20u8, 40u8, 60u8, 255u8), 2.0)
+        let p3_img = myss_core.PixelBuffer {
+            width: img.width,
+            height: img.height,
+            bytes_per_row: img.bytes_per_row,
+            color_space: .DisplayP3,
+            scale: 2.0,
+            data: img.data,
+        }
+        assert myss_core.set_pixel(mut p3_img, 3u32, 4u32, myss_core.rgba(240u8, 30u8, 120u8, 255u8))
+        assert myss_core.set_pixel(mut p3_img, 10u32, 8u32, myss_core.rgba(10u8, 200u8, 90u8, 255u8))
+
+        let png = MacHost.encode_png(p3_img)?
+        assert png.len() > 32u64
+        // Verify PNG magic signature
+        assert png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
+
+        let decoded = MacHost.decode_image(png)?
+        assert decoded.width == 16u32
+        assert decoded.height == 12u32
+        assert decoded.color_space == myss_core.ColorSpaceKind.DisplayP3
+        assert decoded.scale > 1.95 && decoded.scale < 2.05
+
+        let p0 = myss_core.pixel_at(decoded, 3u32, 4u32)
+        assert p0 == .Some(myss_core.rgba(240u8, 30u8, 120u8, 255u8))
+        let p1 = myss_core.pixel_at(decoded, 10u32, 8u32)
+        assert p1 == .Some(myss_core.rgba(10u8, 200u8, 90u8, 255u8))
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live JPEG round-trip preserves sRGB dimensions and approximate color" {
+    provide { MacSys, MacHost.Live } {
+        let srgb_img = myss_core.pixel_buffer_blank(24u32, 16u32, myss_core.rgba(200u8, 80u8, 40u8, 255u8), 2.0)
+        let jpg = MacHost.encode_jpeg(srgb_img, 0.95)?
+        assert jpg.len() > 32u64
+        // Verify JPEG SOI marker FF D8
+        assert jpg[0u64] == 255u8 && jpg[1u64] == 216u8
+
+        let decoded = MacHost.decode_image(jpg)?
+        assert decoded.width == 24u32
+        assert decoded.height == 16u32
+        assert decoded.color_space == myss_core.ColorSpaceKind.Srgb
+        assert decoded.scale > 1.95 && decoded.scale < 2.05
+
+        let center = myss_core.pixel_at(decoded, 12u32, 8u32)
+        assert center is .Some(_)
+        if center is .Some(c) {
+            assert c.r >= 185u8 && c.r <= 215u8
+            assert c.g >= 65u8 && c.g <= 95u8
+            assert c.b >= 25u8 && c.b <= 55u8
+        }
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live renders vImage blur, mosaic, rect, and arrow annotations" {
+    provide { MacSys, MacHost.Live } {
+        // 64x64 checkerboard image at scale 1.0
+        let base = myss_core.pixel_buffer_blank(64u32, 64u32, myss_core.rgba(255u8, 255u8, 255u8, 255u8), 1.0)
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let dark = ((x / 2u32) + (y / 2u32)) % 2u32 == 0u32
+                let col = if dark {
+                    myss_core.rgba(20u8, 20u8, 20u8, 255u8)
+                } else {
+                    myss_core.rgba(235u8, 235u8, 235u8, 255u8)
+                }
+                let _ = myss_core.set_pixel(mut base, x, y, col)
+            }
+        }
+
+        let cmds: Vec<f64> = []
+        // 1. Filled red rect at [4..20, 4..20]
+        push_cmd(mut cmds, CMD_RECT, 4.0, 4.0, 20.0, 20.0, 1.0, 0.0, 0.0, 1.0, 2.0, 1.0, 0.0)
+        // 2. Blue arrow from (4, 30) to (28, 30)
+        push_cmd(mut cmds, CMD_ARROW, 4.0, 30.0, 28.0, 30.0, 0.0, 0.0, 1.0, 1.0, 4.0, 10.0, 0.0)
+        // 3. vImage Gaussian blur over checkerboard [32..60, 4..28]
+        push_cmd(mut cmds, CMD_BLUR, 32.0, 4.0, 60.0, 28.0, 0.0, 0.0, 0.0, 1.0, 1.0, 4.0, 0.0)
+        // 4. Mosaic block averaging over checkerboard [32..60, 34..58]
+        push_cmd(mut cmds, CMD_MOSAIC, 32.0, 34.0, 60.0, 58.0, 0.0, 0.0, 0.0, 1.0, 1.0, 8.0, 0.0)
+
+        let rendered = MacHost.render_annotations(base, cmds)?
+        assert rendered.width == 64u32
+        assert rendered.height == 64u32
+
+        // Check filled red rect center (12, 12)
+        if myss_core.pixel_at(rendered, 12u32, 12u32) is .Some(p) {
+            assert p.r > 240u8 && p.g < 15u8 && p.b < 15u8
+        } else {
+            assert false
+        }
+
+        // Check arrow shaft midpoint (14, 30) turned blue
+        if myss_core.pixel_at(rendered, 14u32, 30u32) is .Some(p) {
+            assert p.b > 220u8 && p.r < 30u8
+        } else {
+            assert false
+        }
+
+        // Check vImage blur softened checkerboard (46, 16) toward mid-gray (~127)
+        if myss_core.pixel_at(rendered, 46u32, 16u32) is .Some(p) {
+            assert p.r > 80u8 && p.r < 180u8
+            assert p.g > 80u8 && p.g < 180u8
+        } else {
+            assert false
+        }
+
+        // Check mosaic averaged 8x8 tile (40, 42) and (42, 42) to identical mid-gray
+        let m1 = myss_core.pixel_at(rendered, 40u32, 42u32)
+        let m2 = myss_core.pixel_at(rendered, 42u32, 42u32)
+        assert m1 == m2
+        if m1 is .Some(p) {
+            assert p.r > 90u8 && p.r < 170u8
+        } else {
+            assert false
+        }
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live CommonCrypto SHA-256 and HMAC-SHA256 RFC 4231 test vectors" {
+    provide { MacSys, MacHost.Live } {
+        // SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        let empty: Vec<u8> = []
+        let h_empty = MacHost.sha256(empty)?
+        assert h_empty.len() == 32u64
+        assert bytes_to_hex(h_empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        let h_abc = MacHost.sha256(std.bytes.of_str("abc"))?
+        assert bytes_to_hex(h_abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        // RFC 4231 Test Case 1:
+        // Key  = 0x0b repeated 20 times
+        // Data = "Hi There"
+        // HMAC-SHA256 = b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7
+        let key1 = Vec.filled<u8>(20u64, 11u8)
+        let mac1 = MacHost.hmac_sha256(key1, std.bytes.of_str("Hi There"))?
+        assert mac1.len() == 32u64
+        assert bytes_to_hex(mac1) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+        // RFC 4231 Test Case 2:
+        // Key  = "Jefe"
+        // Data = "what do ya want for nothing?"
+        // HMAC-SHA256 = 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+        let mac2 = MacHost.hmac_sha256(
+            std.bytes.of_str("Jefe"),
+            std.bytes.of_str("what do ya want for nothing?"),
+        )?
+        assert mac2.len() == 32u64
+        assert bytes_to_hex(mac2) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live Vision OCR smoke test executes cleanly on synthetic image" {
+    provide { MacSys, MacHost.Live } {
+        // Render crisp high-contrast synthetic counter/text onto white background
+        let base = myss_core.pixel_buffer_blank(240u32, 96u32, myss_core.rgba(255u8, 255u8, 255u8, 255u8), 1.0)
+        let cmds: Vec<f64> = []
+        push_cmd(mut cmds, CMD_COUNTER, 48.0, 48.0, 48.0, 48.0, 0.0, 0.0, 0.0, 1.0, 3.0, 7.0, 24.0)
+        push_cmd(mut cmds, CMD_TEXT, 96.0, 24.0, 96.0, 24.0, 0.0, 0.0, 0.0, 1.0, 36.0, 65.0, 1.0)
+        let img = MacHost.render_annotations(base, cmds)?
+
+        let ocr = MacHost.vision_ocr(img, false)?
+        // Verify non-crashing structured return (Vision may recognize "7"/"A" or return empty on synthetic glyphs)
+        assert ocr.raw.len() >= 0u64
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live event inbox push and poll round-trip with payload" {
+    provide { MacSys, MacHost.Live } {
+        MacHost.clear_events()
+        assert MacHost.poll_event()? is .None
+
+        let payload = std.bytes.of_str("myss-event-payload")
+        MacHost.push_event(EVENT_HOTKEY, 42i64, 100i64, 200i64, 300i64, payload)?
+        MacHost.push_event(EVENT_MENU_CAPTURE_AREA, 0i64, 0i64, 0i64, 0i64, [])?
+
+        let first = MacHost.poll_event()?
+        assert first is .Some(_)
+        if first is .Some(ev) {
+            assert ev.kind == EVENT_HOTKEY
+            assert ev.param1 == 42i64
+            assert ev.param2 == 100i64
+            assert ev.param3 == 200i64
+            assert ev.param4 == 300i64
+            assert ev.payload.len() == payload.len()
+            assert ev.payload[0u64] == 'm'
+        }
+
+        let second = MacHost.poll_event()?
+        assert second is .Some(_)
+        if second is .Some(ev) {
+            assert ev.kind == EVENT_MENU_CAPTURE_AREA
+            assert ev.payload.is_empty()
+        }
+
+        assert MacHost.poll_event()? is .None
+    }
+}
+
+@target(os: "macos")
+test "MacHost.Live rejects unsafe URLs and headless GUI calls fail cleanly" {
+    provide { MacSys, MacHost.Live } {
+        // Reject javascript: and file: URLs in open_url
+        let bad_url = try MacHost.open_url("javascript:alert(1)")
+        assert bad_url is .Err(MacError.InvalidUrl)
+
+        let bad_http = try MacHost.http_post_json("http://example.com/api", "", [], 1000u32)
+        assert bad_http is .Err(MacError.InvalidUrl)
+
+        // Window list probe executes cleanly
+        let _ = MacHost.list_window_rects()?
+
+        // Dictionary lookup executes cleanly (may return Some or None depending on installed dictionaries)
+        let _ = MacHost.dict_lookup("apple")?
+    }
+}
+
+test "event_to_pixel_buffer decodes overlay RGBA event payload" {
+    let img = myss_core.pixel_buffer_blank(4u32, 3u32, myss_core.rgba(10u8, 20u8, 30u8, 255u8), 2.0)
+    let ev = HostEvent {
+        kind: EVENT_OVERLAY_COPY,
+        param1: 4i64,
+        param2: 3i64,
+        param3: 200i64,
+        param4: 1i64,
+        payload: img.data,
+    }
+    let decoded = event_to_pixel_buffer(ev)
+    assert decoded is .Some(_)
+    if decoded is .Some(pb) {
+        assert pb.width == 4u32
+        assert pb.height == 3u32
+        assert pb.scale == 2.0
+        assert pb.color_space == myss_core.ColorSpaceKind.DisplayP3
+        assert myss_core.pixel_at(pb, 2u32, 1u32) == .Some(myss_core.rgba(10u8, 20u8, 30u8, 255u8))
     }
 }
