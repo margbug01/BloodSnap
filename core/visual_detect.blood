@@ -1,0 +1,1076 @@
+/// Pure-Blood visual boundary detection, panel snapping, backdrop beautification,
+/// multi-image collage layout/compositing, and watermark/QR classification.
+/// Zero FFI and zero platform dependencies; operates directly on `PixelBuffer`.
+namespace myss_core
+
+priv fn vd_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn vd_abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn vd_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn vd_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn vd_min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn vd_max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn vd_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn vd_clamp_u8_f64(v: f64) -> u8 {
+    if v <= 0.0 { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    (v + 0.5).to_u8()
+}
+
+priv fn vd_round_i32(v: f64) -> i32 {
+    if v >= 0.0 { (v + 0.5).to_i32() } else { (v - 0.5).to_i32() }
+}
+
+priv fn vd_sample_rgb_diff(buf: PixelBuffer, x1: i32, y1: i32, x2: i32, y2: i32) -> i32 {
+    if x1 < 0i32 || y1 < 0i32 || x2 < 0i32 || y2 < 0i32 {
+        return 0i32
+    }
+    let ux1 = x1.to_u32()
+    let uy1 = y1.to_u32()
+    let ux2 = x2.to_u32()
+    let uy2 = y2.to_u32()
+    let .Some(c1) = pixel_at(buf, ux1, uy1) else { return 0i32 }
+    let .Some(c2) = pixel_at(buf, ux2, uy2) else { return 0i32 }
+    let dr = vd_abs_i32(c1.r.to_i32() - c2.r.to_i32())
+    let dg = vd_abs_i32(c1.g.to_i32() - c2.g.to_i32())
+    let db = vd_abs_i32(c1.b.to_i32() - c2.b.to_i32())
+    let m1 = vd_max_i32(dr, dg)
+    vd_max_i32(m1, db)
+}
+
+priv fn vd_edge_strength_v(buf: PixelBuffer, x: i32, y: i32, sharp: i32, wide: i32) -> i32 {
+    let d1 = vd_sample_rgb_diff(buf, x - sharp, y, x + sharp, y)
+    let d2 = vd_sample_rgb_diff(buf, x - wide, y, x + wide, y)
+    vd_max_i32(d1, d2)
+}
+
+priv fn vd_edge_strength_h(buf: PixelBuffer, x: i32, y: i32, sharp: i32, wide: i32) -> i32 {
+    let d1 = vd_sample_rgb_diff(buf, x, y - sharp, x, y + sharp)
+    let d2 = vd_sample_rgb_diff(buf, x, y - wide, x, y + wide)
+    vd_max_i32(d1, d2)
+}
+
+priv fn vd_check_horizontal_edge(
+    buf: PixelBuffer,
+    y: i32,
+    lx: i32,
+    rx: i32,
+    sharp: i32,
+    wide: i32,
+    min_strength: i32,
+    inset_px: i32,
+) -> bool {
+    let x0 = lx + inset_px
+    let x1 = rx - inset_px
+    if x1 - x0 < 6i32 {
+        return false
+    }
+    let samples = vd_min_i32(32i32, vd_max_i32(8i32, (x1 - x0) / 4i32))
+    let hits: i32 = 0i32
+    for i in 0..samples {
+        let x = x0 + ((x1 - x0) * i) / vd_max_i32(1i32, samples - 1i32)
+        let s = vd_edge_strength_h(buf, x, y, sharp, wide)
+        let s_up = vd_edge_strength_h(buf, x, y - 1i32, sharp, wide)
+        let s_dn = vd_edge_strength_h(buf, x, y + 1i32, sharp, wide)
+        let best = vd_max_i32(s, vd_max_i32(s_up, s_dn))
+        if best >= min_strength {
+            hits += 1i32
+        }
+    }
+    hits * 100i32 >= samples * 72i32
+}
+
+priv fn vd_check_vertical_edge(
+    buf: PixelBuffer,
+    x: i32,
+    ty: i32,
+    by: i32,
+    sharp: i32,
+    wide: i32,
+    min_strength: i32,
+    inset_px: i32,
+) -> bool {
+    let y0 = ty + inset_px
+    let y1 = by - inset_px
+    if y1 - y0 < 6i32 {
+        return false
+    }
+    let samples = vd_min_i32(32i32, vd_max_i32(8i32, (y1 - y0) / 4i32))
+    let hits: i32 = 0i32
+    for i in 0..samples {
+        let y = y0 + ((y1 - y0) * i) / vd_max_i32(1i32, samples - 1i32)
+        let s = vd_edge_strength_v(buf, x, y, sharp, wide)
+        let s_l = vd_edge_strength_v(buf, x - 1i32, y, sharp, wide)
+        let s_r = vd_edge_strength_v(buf, x + 1i32, y, sharp, wide)
+        let best = vd_max_i32(s, vd_max_i32(s_l, s_r))
+        if best >= min_strength {
+            hits += 1i32
+        }
+    }
+    hits * 100i32 >= samples * 72i32
+}
+
+priv fn vd_scan_vertical_candidates(
+    buf: PixelBuffer,
+    from_x: i32,
+    to_x: i32,
+    dir: i32,
+    at_y: i32,
+    gap: i32,
+    sharp: i32,
+    wide: i32,
+) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let x = from_x + dir * 2i32
+    let last_found = from_x
+    while (dir < 0i32 && x >= to_x) || (dir > 0i32 && x <= to_x) {
+        let s = vd_edge_strength_v(buf, x, at_y, sharp, wide)
+        if s >= 18i32 {
+            // Peak refine within +/- 2px
+            let best_x = x
+            let best_s = s
+            for off in -2i32..=2i32 {
+                let cx = x + off
+                if (dir < 0i32 && cx >= to_x && cx < from_x)
+                    || (dir > 0i32 && cx <= to_x && cx > from_x)
+                {
+                    let cs = vd_edge_strength_v(buf, cx, at_y, sharp, wide)
+                    if cs > best_s {
+                        best_s = cs
+                        best_x = cx
+                    }
+                }
+            }
+            if out.is_empty() || vd_abs_i32(best_x - last_found) >= gap {
+                out.push(best_x)
+                last_found = best_x
+                if out.len() >= 8u64 {
+                    break
+                }
+            }
+            x = best_x + dir * gap
+        } else {
+            x += dir
+        }
+    }
+    out
+}
+
+priv fn vd_scan_horizontal_candidates(
+    buf: PixelBuffer,
+    from_y: i32,
+    to_y: i32,
+    dir: i32,
+    at_x: i32,
+    gap: i32,
+    sharp: i32,
+    wide: i32,
+) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let y = from_y + dir * 2i32
+    let last_found = from_y
+    while (dir < 0i32 && y >= to_y) || (dir > 0i32 && y <= to_y) {
+        let s = vd_edge_strength_h(buf, at_x, y, sharp, wide)
+        if s >= 18i32 {
+            let best_y = y
+            let best_s = s
+            for off in -2i32..=2i32 {
+                let cy = y + off
+                if (dir < 0i32 && cy >= to_y && cy < from_y)
+                    || (dir > 0i32 && cy <= to_y && cy > from_y)
+                {
+                    let cs = vd_edge_strength_h(buf, at_x, cy, sharp, wide)
+                    if cs > best_s {
+                        best_s = cs
+                        best_y = cy
+                    }
+                }
+            }
+            if out.is_empty() || vd_abs_i32(best_y - last_found) >= gap {
+                out.push(best_y)
+                last_found = best_y
+                if out.len() >= 8u64 {
+                    break
+                }
+            }
+            y = best_y + dir * gap
+        } else {
+            y += dir
+        }
+    }
+    out
+}
+
+/// Computes Intersection-over-Union of two normalized rectangles in `[0.0, 1.0]`.
+pub fn rect_iou(a: Rect, b: Rect) -> f64 {
+    let na = rect_normalize(a)
+    let nb = rect_normalize(b)
+    let .Some(inter) = rect_intersect(na, nb) else { return 0.0 }
+    let inter_area = inter.w * inter.h
+    let union_area = na.w * na.h + nb.w * nb.h - inter_area
+    if union_area <= 0.0 { 0.0 } else { inter_area / union_area }
+}
+
+/// Normalizes candidate visual rectangles sorted smallest-to-largest, removing duplicates
+/// within 5pt edge tolerance or IoU >= 0.86 (matches MSnip `VisualDetector.normalizeHierarchy`).
+pub fn visual_normalize_hierarchy(rects: [Rect], min_size: f64) -> Vec<Rect> {
+    let valid: Vec<Rect> = []
+    for i in 0..rects.len() {
+        let r = rect_normalize(rects[i])
+        if r.w >= min_size && r.h >= min_size {
+            valid.push(r)
+        }
+    }
+    // Insertion sort by ascending area
+    let n = valid.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = valid[i]
+        let key_area = key.w * key.h
+        let j = i
+        while j > 0u64 {
+            let prev = valid[j - 1u64]
+            if prev.w * prev.h <= key_area {
+                break
+            }
+            valid[j] = prev
+            j -= 1u64
+        }
+        valid[j] = key
+        i += 1u64
+    }
+
+    let out: Vec<Rect> = []
+    for k in 0..valid.len() {
+        let r = valid[k]
+        let rounded = Rect {
+            x: vd_round_i32(r.x).to_f64(),
+            y: vd_round_i32(r.y).to_f64(),
+            w: vd_round_i32(r.w).to_f64(),
+            h: vd_round_i32(r.h).to_f64(),
+        }
+        let redundant = for m in 0..out.len() {
+            let ex = out[m]
+            let close_edges = vd_abs_f64(ex.x - rounded.x) <= 5.0
+                && vd_abs_f64(ex.y - rounded.y) <= 5.0
+                && vd_abs_f64((ex.x + ex.w) - (rounded.x + rounded.w)) <= 5.0
+                && vd_abs_f64((ex.y + ex.h) - (rounded.y + rounded.h)) <= 5.0
+            if close_edges || rect_iou(ex, rounded) >= 0.86 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !redundant {
+            out.push(rounded)
+        }
+    }
+    out
+}
+
+/// Detects closed 4-edge UI visual rectangles containing `pt` inside `limit_rect` (logical pt)
+/// without Accessibility permissions (port of MSnip `VisualDetector.detectVisualRects`).
+pub fn detect_visual_rects(
+    buf: PixelBuffer,
+    pt: Point,
+    limit_rect: Rect,
+    scale: f64,
+) -> Vec<Rect> {
+    if scale <= 0.0 || !rect_contains(limit_rect, pt) || buf.width < 16u32 || buf.height < 16u32 {
+        return []
+    }
+    let px = vd_round_i32(pt.x * scale)
+    let py = vd_round_i32(pt.y * scale)
+    let min_x = vd_max_i32(0i32, vd_round_i32(limit_rect.x * scale))
+    let max_x = vd_min_i32(buf.width.to_i32() - 1i32, vd_round_i32((limit_rect.x + limit_rect.w) * scale))
+    let min_y = vd_max_i32(0i32, vd_round_i32(limit_rect.y * scale))
+    let max_y = vd_min_i32(buf.height.to_i32() - 1i32, vd_round_i32((limit_rect.y + limit_rect.h) * scale))
+    let min_w = vd_max_i32(16i32, vd_round_i32(24.0 * scale))
+    let min_h = vd_max_i32(12i32, vd_round_i32(18.0 * scale))
+    if max_x - min_x < min_w || max_y - min_y < min_h || px <= min_x || px >= max_x || py <= min_y || py >= max_y {
+        return []
+    }
+
+    let sharp = vd_max_i32(1i32, vd_round_i32(scale))
+    let wide = vd_max_i32(2i32, vd_round_i32(1.5 * scale))
+    let gap = vd_max_i32(6i32, vd_round_i32(7.0 * scale))
+
+    let lefts = vd_scan_vertical_candidates(buf, px, min_x, -1i32, py, gap, sharp, wide)
+    let rights = vd_scan_vertical_candidates(buf, px, max_x, 1i32, py, gap, sharp, wide)
+    let tops = vd_scan_horizontal_candidates(buf, py, min_y, -1i32, px, gap, sharp, wide)
+    let bottoms = vd_scan_horizontal_candidates(buf, py, max_y, 1i32, px, gap, sharp, wide)
+
+    if lefts.is_empty() || lefts[lefts.len() - 1u64] != min_x { lefts.push(min_x) }
+    if rights.is_empty() || rights[rights.len() - 1u64] != max_x { rights.push(max_x) }
+    if tops.is_empty() || tops[tops.len() - 1u64] != min_y { tops.push(min_y) }
+    if bottoms.is_empty() || bottoms[bottoms.len() - 1u64] != max_y { bottoms.push(max_y) }
+
+    let verified: Vec<Rect> = []
+    for li in 0..lefts.len() {
+        let lx = lefts[li]
+        let left_is_limit = lx <= min_x + 2i32
+        for ri in 0..rights.len() {
+            let rx = rights[ri]
+            let w = rx - lx
+            if w < min_w { continue }
+            let right_is_limit = rx >= max_x - 2i32
+            let h_min = if left_is_limit && right_is_limit { 24i32 } else { 18i32 }
+            let h_inset = if left_is_limit && right_is_limit { 2i32 } else { vd_min_i32(w / 6i32, vd_round_i32(10.0 * scale)) }
+
+            for ti in 0..tops.len() {
+                let ty = tops[ti]
+                let top_is_limit = ty <= min_y + 2i32
+                if !top_is_limit && !vd_check_horizontal_edge(buf, ty, lx, rx, sharp, wide, h_min, h_inset) {
+                    continue
+                }
+                for bi in 0..bottoms.len() {
+                    let by = bottoms[bi]
+                    let h = by - ty
+                    if h < min_h { continue }
+                    let bottom_is_limit = by >= max_y - 2i32
+                    if left_is_limit && right_is_limit && top_is_limit && bottom_is_limit {
+                        continue
+                    }
+                    if w > h * 24i32 || h > w * 16i32 { continue }
+                    if !bottom_is_limit && !vd_check_horizontal_edge(buf, by, lx, rx, sharp, wide, h_min, h_inset) {
+                        continue
+                    }
+                    let v_min = if top_is_limit && bottom_is_limit { 24i32 } else { 18i32 }
+                    let v_inset = if top_is_limit && bottom_is_limit { 2i32 } else { vd_min_i32(h / 6i32, vd_round_i32(10.0 * scale)) }
+                    if !left_is_limit && !vd_check_vertical_edge(buf, lx, ty, by, sharp, wide, v_min, v_inset) {
+                        continue
+                    }
+                    if !right_is_limit && !vd_check_vertical_edge(buf, rx, ty, by, sharp, wide, v_min, v_inset) {
+                        continue
+                    }
+                    let candidate = Rect {
+                        x: lx.to_f64() / scale,
+                        y: ty.to_f64() / scale,
+                        w: w.to_f64() / scale,
+                        h: h.to_f64() / scale,
+                    }
+                    if rect_intersect(candidate, limit_rect) is .Some(clipped) {
+                        if rect_contains(clipped, pt) {
+                            verified.push(clipped)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    visual_normalize_hierarchy(verified.view_of(), 16.0)
+}
+
+/// Validates whether a candidate AX/DOM rectangle actually has visible boundaries in pixels
+/// (port of MSnip `VisualDetector.hasVisualBoundary`).
+pub fn has_visual_boundary(
+    buf: PixelBuffer,
+    target: Rect,
+    limit_rect: Rect,
+    scale: f64,
+) -> bool {
+    if scale <= 0.0 || target.w < 20.0 || target.h < 18.0 {
+        return false
+    }
+    let lx = vd_max_i32(0i32, vd_round_i32(target.x * scale))
+    let rx = vd_min_i32(buf.width.to_i32() - 1i32, vd_round_i32((target.x + target.w) * scale))
+    let ty = vd_max_i32(0i32, vd_round_i32(target.y * scale))
+    let by = vd_min_i32(buf.height.to_i32() - 1i32, vd_round_i32((target.y + target.h) * scale))
+    if rx - lx < 14i32 || by - ty < 12i32 {
+        return false
+    }
+    let sharp = vd_max_i32(1i32, vd_round_i32(scale))
+    let wide = vd_max_i32(2i32, vd_round_i32(1.5 * scale))
+    let tol = 3.5
+
+    let touches_top = vd_abs_f64(target.y - limit_rect.y) <= tol
+    let touches_bot = vd_abs_f64((target.y + target.h) - (limit_rect.y + limit_rect.h)) <= tol
+    let touches_left = vd_abs_f64(target.x - limit_rect.x) <= tol
+    let touches_right = vd_abs_f64((target.x + target.w) - (limit_rect.x + limit_rect.w)) <= tol
+
+    let interior: i32 = 0i32
+    let visible: i32 = 0i32
+    let h_inset = vd_min_i32((rx - lx) / 6i32, vd_round_i32(8.0 * scale))
+    let v_inset = vd_min_i32((by - ty) / 6i32, vd_round_i32(8.0 * scale))
+
+    if !touches_top {
+        interior += 1i32
+        if vd_check_horizontal_edge(buf, ty, lx, rx, sharp, wide, 18i32, h_inset)
+            || vd_check_horizontal_edge(buf, ty + sharp, lx, rx, sharp, wide, 18i32, h_inset)
+        {
+            visible += 1i32
+        }
+    }
+    if !touches_bot {
+        interior += 1i32
+        if vd_check_horizontal_edge(buf, by, lx, rx, sharp, wide, 18i32, h_inset)
+            || vd_check_horizontal_edge(buf, by - sharp, lx, rx, sharp, wide, 18i32, h_inset)
+        {
+            visible += 1i32
+        }
+    }
+    if !touches_left {
+        interior += 1i32
+        if vd_check_vertical_edge(buf, lx, ty, by, sharp, wide, 18i32, v_inset)
+            || vd_check_vertical_edge(buf, lx + sharp, ty, by, sharp, wide, 18i32, v_inset)
+        {
+            visible += 1i32
+        }
+    }
+    if !touches_right {
+        interior += 1i32
+        if vd_check_vertical_edge(buf, rx, ty, by, sharp, wide, 18i32, v_inset)
+            || vd_check_vertical_edge(buf, rx - sharp, ty, by, sharp, wide, 18i32, v_inset)
+        {
+            visible += 1i32
+        }
+    }
+    if interior <= 0i32 { return false }
+    if interior <= 3i32 { return visible == interior }
+    visible >= 3i32
+}
+
+/// Detects narrow vertical split panels (sidebars/inspectors) inside a window frame
+/// (port of MSnip `VisualPanelDetector`).
+pub fn detect_visual_panels(
+    buf: PixelBuffer,
+    window_rect: Rect,
+    scale: f64,
+) -> Vec<Rect> {
+    if scale <= 0.0 || window_rect.w < 240.0 || window_rect.h < 120.0 {
+        return []
+    }
+    let min_x = vd_max_i32(0i32, vd_round_i32(window_rect.x * scale))
+    let max_x = vd_min_i32(buf.width.to_i32() - 1i32, vd_round_i32((window_rect.x + window_rect.w) * scale))
+    let min_y = vd_max_i32(0i32, vd_round_i32(window_rect.y * scale))
+    let max_y = vd_min_i32(buf.height.to_i32() - 1i32, vd_round_i32((window_rect.y + window_rect.h) * scale))
+    let w = max_x - min_x
+    let h = max_y - min_y
+    if w < 120i32 || h < 80i32 {
+        return []
+    }
+    let sharp = vd_max_i32(1i32, vd_round_i32(scale))
+    let wide = vd_max_i32(2i32, vd_round_i32(1.5 * scale))
+    let step = vd_max_i32(2i32, vd_round_i32(2.0 * scale))
+    let dividers: Vec<i32> = []
+    let x = min_x + vd_max_i32(40i32, w / 10i32)
+    let x_end = max_x - vd_max_i32(40i32, w / 10i32)
+    while x <= x_end {
+        if vd_check_vertical_edge(buf, x, min_y, max_y, sharp, wide, 16i32, h / 10i32) {
+            if dividers.is_empty() || x - dividers[dividers.len() - 1u64] >= vd_round_i32(36.0 * scale) {
+                dividers.push(x)
+            }
+        }
+        x += step
+    }
+    let panels: Vec<Rect> = []
+    let prev = min_x
+    for i in 0..dividers.len() {
+        let div = dividers[i]
+        if div - prev >= vd_round_i32(80.0 * scale) {
+            panels.push(Rect {
+                x: prev.to_f64() / scale,
+                y: window_rect.y,
+                w: (div - prev).to_f64() / scale,
+                h: window_rect.h,
+            })
+        }
+        prev = div
+    }
+    if !dividers.is_empty() && max_x - prev >= vd_round_i32(80.0 * scale) {
+        panels.push(Rect {
+            x: prev.to_f64() / scale,
+            y: window_rect.y,
+            w: (max_x - prev).to_f64() / scale,
+            h: window_rect.h,
+        })
+    }
+    panels
+}
+
+// ============================================================================
+// BackdropBeautifier (padding, gradient, rounded corners, soft shadow)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum BackdropGradientPreset {
+    Aurora,
+    Sunset,
+    Ocean,
+    Graphite,
+    Paper,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BackdropStyle {
+    pub preset: BackdropGradientPreset
+    pub padding_px: u32
+    pub corner_radius_px: u32
+    pub shadow_radius_px: u32
+    pub shadow_offset_y: i32
+    pub solid_override: Option<Rgba>
+}
+
+pub fn backdrop_style_default() -> BackdropStyle {
+    BackdropStyle {
+        preset: .Aurora,
+        padding_px: 48u32,
+        corner_radius_px: 16u32,
+        shadow_radius_px: 18u32,
+        shadow_offset_y: 8i32,
+        solid_override: .None,
+    }
+}
+
+pub fn backdrop_gradient_stops(preset: BackdropGradientPreset) -> (Rgba, Rgba) {
+    match preset {
+        .Aurora => (rgba(32u8, 44u8, 92u8, 255u8), rgba(46u8, 168u8, 162u8, 255u8)),
+        .Sunset => (rgba(232u8, 92u8, 112u8, 255u8), rgba(246u8, 178u8, 96u8, 255u8)),
+        .Ocean => (rgba(20u8, 62u8, 128u8, 255u8), rgba(74u8, 154u8, 226u8, 255u8)),
+        .Graphite => (rgba(30u8, 33u8, 40u8, 255u8), rgba(62u8, 68u8, 82u8, 255u8)),
+        .Paper => (rgba(245u8, 246u8, 250u8, 255u8), rgba(232u8, 236u8, 244u8, 255u8)),
+    }
+}
+
+pub fn backdrop_output_size(src_w: u32, src_h: u32, style: BackdropStyle) -> (u32, u32) {
+    let pad = if style.padding_px > 240u32 { 240u32 } else { style.padding_px }
+    (src_w + pad * 2u32, src_h + pad * 2u32)
+}
+
+priv fn vd_lerp_rgba(a: Rgba, b: Rgba, t: f64) -> Rgba {
+    let u = vd_min_f64(1.0, vd_max_f64(0.0, t))
+    let inv = 1.0 - u
+    Rgba {
+        r: vd_clamp_u8_f64(a.r.to_f64() * inv + b.r.to_f64() * u),
+        g: vd_clamp_u8_f64(a.g.to_f64() * inv + b.g.to_f64() * u),
+        b: vd_clamp_u8_f64(a.b.to_f64() * inv + b.b.to_f64() * u),
+        a: vd_clamp_u8_f64(a.a.to_f64() * inv + b.a.to_f64() * u),
+    }
+}
+
+priv fn vd_blend_over(dst: Rgba, src: Rgba, alpha_scale: f64) -> Rgba {
+    let sa = (src.a.to_f64() / 255.0) * vd_min_f64(1.0, vd_max_f64(0.0, alpha_scale))
+    let inv = 1.0 - sa
+    Rgba {
+        r: vd_clamp_u8_f64(src.r.to_f64() * sa + dst.r.to_f64() * inv),
+        g: vd_clamp_u8_f64(src.g.to_f64() * sa + dst.g.to_f64() * inv),
+        b: vd_clamp_u8_f64(src.b.to_f64() * sa + dst.b.to_f64() * inv),
+        a: 255u8,
+    }
+}
+
+priv fn vd_rounded_box_coverage(lx: f64, ly: f64, w: f64, h: f64, r: f64) -> f64 {
+    if r <= 0.5 {
+        return if lx >= 0.0 && lx < w && ly >= 0.0 && ly < h { 1.0 } else { 0.0 }
+    }
+    let cr = vd_min_f64(r, vd_min_f64(w * 0.5, h * 0.5))
+    let cx = if lx < cr {
+        cr - lx
+    } else if lx > w - cr {
+        lx - (w - cr)
+    } else {
+        0.0
+    }
+    let cy = if ly < cr {
+        cr - ly
+    } else if ly > h - cr {
+        ly - (h - cr)
+    } else {
+        0.0
+    }
+    if cx <= 0.0 && cy <= 0.0 {
+        return 1.0
+    }
+    let d = std.f64.sqrt(cx * cx + cy * cy) - cr
+    if d <= -0.5 { 1.0 } else if d >= 0.5 { 0.0 } else { 0.5 - d }
+}
+
+/// Renders a beautified screenshot onto a gradient/solid backdrop with rounded corners and shadow.
+pub fn render_backdrop(src: PixelBuffer, style: BackdropStyle) -> PixelBuffer {
+    if src.width == 0u32 || src.height == 0u32 {
+        return src.clone()
+    }
+    let pad = if style.padding_px > 240u32 { 240u32 } else { style.padding_px }
+    let (out_w, out_h) = backdrop_output_size(src.width, src.height, style)
+    let out = pixel_buffer_blank(out_w, out_h, rgba(0u8, 0u8, 0u8, 255u8), src.scale)
+    out.color_space = src.color_space
+    let (c0, c1) = backdrop_gradient_stops(style.preset)
+    let wf = vd_max_f64(1.0, (out_w - 1u32).to_f64())
+    let hf = vd_max_f64(1.0, (out_h - 1u32).to_f64())
+    let pad_i = pad.to_i32()
+    let sw = src.width.to_i32()
+    let sh = src.height.to_i32()
+    let cr = style.corner_radius_px.to_f64()
+    let sr = style.shadow_radius_px.to_f64()
+
+    for y in 0..out_h {
+        let yi = y.to_i32()
+        for x in 0..out_w {
+            let xi = x.to_i32()
+            let bg = match style.solid_override {
+                .Some(solid) => solid,
+                .None => {
+                    let t = 0.5 * (x.to_f64() / wf) + 0.5 * (y.to_f64() / hf)
+                    vd_lerp_rgba(c0, c1, t)
+                },
+            }
+            let pixel = bg
+            // Soft drop shadow outside the source card
+            if sr > 0.0 {
+                let sdx = if xi < pad_i {
+                    (pad_i - xi).to_f64()
+                } else if xi >= pad_i + sw {
+                    (xi - (pad_i + sw - 1i32)).to_f64()
+                } else {
+                    0.0
+                }
+                let sy = yi - style.shadow_offset_y
+                let sdy = if sy < pad_i {
+                    (pad_i - sy).to_f64()
+                } else if sy >= pad_i + sh {
+                    (sy - (pad_i + sh - 1i32)).to_f64()
+                } else {
+                    0.0
+                }
+                let dist = std.f64.sqrt(sdx * sdx + sdy * sdy)
+                if dist < sr {
+                    let falloff = 1.0 - (dist / sr)
+                    let shadow_alpha = 0.28 * falloff * falloff
+                    pixel = vd_blend_over(pixel, rgba(0u8, 0u8, 0u8, 255u8), shadow_alpha)
+                }
+            }
+            // Foreground rounded image blit
+            if xi >= pad_i && xi < pad_i + sw && yi >= pad_i && yi < pad_i + sh {
+                let lx = (xi - pad_i).to_f64() + 0.5
+                let ly = (yi - pad_i).to_f64() + 0.5
+                let cov = vd_rounded_box_coverage(lx, ly, src.width.to_f64(), src.height.to_f64(), cr)
+                if cov > 0.0 {
+                    if pixel_at(src, (xi - pad_i).to_u32(), (yi - pad_i).to_u32()) is .Some(fg) {
+                        pixel = vd_blend_over(pixel, fg, cov)
+                    }
+                }
+            }
+            let _ = set_pixel(mut out, x, y, pixel)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// ImageCollageStitcher (horizontal, vertical, grid, masonry + WYSIWYG export sizing)
+// ============================================================================
+
+pub const COLLAGE_MIN_SCALE: f64 = 0.25
+pub const COLLAGE_MAX_SCALE: f64 = 2.0
+pub const COLLAGE_MAX_OUTPUT_SIDE: u32 = 16384u32
+
+@derive(Copy, Eq, Show)
+pub enum CollageLayoutMode {
+    Horizontal,
+    Vertical,
+    Grid,
+    Masonry,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CollageBackgroundKind {
+    LightGray,
+    White,
+    Dark,
+    Gradient,
+    Transparent,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CollageBadgeKind {
+    None,
+    NumericCircle,
+    LetterPill,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CollageOptions {
+    pub layout: CollageLayoutMode
+    pub grid_columns: u32
+    pub gap_px: u32
+    pub pad_px: u32
+    pub corner_radius_px: u32
+    pub background: CollageBackgroundKind
+    pub gradient_preset: BackdropGradientPreset
+    pub badge: CollageBadgeKind
+    pub export_scale: f64
+}
+
+@derive(Eq, Show)
+pub struct CollagePlacement {
+    pub canvas_w: u32
+    pub canvas_h: u32
+    pub cells: Vec<IntRect>
+    pub badge_centers: Vec<Point>
+}
+
+pub fn collage_options_default() -> CollageOptions {
+    CollageOptions {
+        layout: .Horizontal,
+        grid_columns: 2u32,
+        gap_px: 24u32,
+        pad_px: 32u32,
+        corner_radius_px: 14u32,
+        background: .LightGray,
+        gradient_preset: .Aurora,
+        badge: .None,
+        export_scale: 1.0,
+    }
+}
+
+/// Computes clamped WYSIWYG collage export dimensions (`0.25x..2.0x`, capped at `16384px`).
+pub fn collage_export_scaled_size(width: u32, height: u32, scale: f64) -> (u32, u32) {
+    let s = vd_min_f64(COLLAGE_MAX_SCALE, vd_max_f64(COLLAGE_MIN_SCALE, scale))
+    let longest = if width > height { width.to_f64() } else { height.to_f64() }
+    if longest * s > COLLAGE_MAX_OUTPUT_SIDE.to_f64() && longest > 0.0 {
+        s = COLLAGE_MAX_OUTPUT_SIDE.to_f64() / longest
+    }
+    let w = vd_max_i32(1i32, vd_round_i32(width.to_f64() * s)).to_u32()
+    let h = vd_max_i32(1i32, vd_round_i32(height.to_f64() * s)).to_u32()
+    (w, h)
+}
+
+/// Computes exact cell rectangles and badge centers for a collage without allocating pixels.
+pub fn collage_compute_layout(sizes: [(u32, u32)], opts: CollageOptions) -> CollagePlacement {
+    if sizes.is_empty() {
+        return CollagePlacement { canvas_w: 0u32, canvas_h: 0u32, cells: [], badge_centers: [] }
+    }
+    let gap = if opts.gap_px > 120u32 { 120u32 } else { opts.gap_px }
+    let pad = if opts.pad_px > 160u32 { 160u32 } else { opts.pad_px }
+    let cols = if opts.grid_columns < 2u32 { 2u32 } else if opts.grid_columns > 4u32 { 4u32 } else { opts.grid_columns }
+    let cells: Vec<IntRect> = []
+    let badges: Vec<Point> = []
+    let cw: u32 = 0u32
+    let ch: u32 = 0u32
+
+    match opts.layout {
+        .Horizontal => {
+            let ref_h: u32 = 0u32
+            for i in 0..sizes.len() {
+                if sizes[i].1 > ref_h { ref_h = sizes[i].1 }
+            }
+            if ref_h == 0u32 { ref_h = 1u32 }
+            let cur_x = pad
+            for i in 0..sizes.len() {
+                let (iw, ih) = sizes[i]
+                let sw = if ih > 0u32 {
+                    vd_max_i32(1i32, vd_round_i32(iw.to_f64() * (ref_h.to_f64() / ih.to_f64()))).to_u32()
+                } else {
+                    iw
+                }
+                cells.push(IntRect { x: cur_x.to_i32(), y: pad.to_i32(), w: sw.to_i32(), h: ref_h.to_i32() })
+                badges.push(point(cur_x.to_f64() + 18.0, pad.to_f64() + 18.0))
+                cur_x += sw
+                if i + 1u64 < sizes.len() { cur_x += gap }
+            }
+            cw = cur_x + pad
+            ch = ref_h + pad * 2u32
+        },
+        .Vertical => {
+            let ref_w: u32 = 0u32
+            for i in 0..sizes.len() {
+                if sizes[i].0 > ref_w { ref_w = sizes[i].0 }
+            }
+            if ref_w == 0u32 { ref_w = 1u32 }
+            let cur_y = pad
+            for i in 0..sizes.len() {
+                let (iw, ih) = sizes[i]
+                let sh = if iw > 0u32 {
+                    vd_max_i32(1i32, vd_round_i32(ih.to_f64() * (ref_w.to_f64() / iw.to_f64()))).to_u32()
+                } else {
+                    ih
+                }
+                cells.push(IntRect { x: pad.to_i32(), y: cur_y.to_i32(), w: ref_w.to_i32(), h: sh.to_i32() })
+                badges.push(point(pad.to_f64() + 18.0, cur_y.to_f64() + 18.0))
+                cur_y += sh
+                if i + 1u64 < sizes.len() { cur_y += gap }
+            }
+            cw = ref_w + pad * 2u32
+            ch = cur_y + pad
+        },
+        .Grid => {
+            let cell_w: u32 = 0u32
+            let cell_h: u32 = 0u32
+            for i in 0..sizes.len() {
+                if sizes[i].0 > cell_w { cell_w = sizes[i].0 }
+                if sizes[i].1 > cell_h { cell_h = sizes[i].1 }
+            }
+            let n = sizes.len().to_u32()
+            let rows = (n + cols - 1u32) / cols
+            for i in 0..sizes.len() {
+                let idx = i.to_u32()
+                let col = idx % cols
+                let row = idx / cols
+                let cx = pad + col * (cell_w + gap)
+                let cy = pad + row * (cell_h + gap)
+                cells.push(IntRect { x: cx.to_i32(), y: cy.to_i32(), w: cell_w.to_i32(), h: cell_h.to_i32() })
+                badges.push(point(cx.to_f64() + 18.0, cy.to_f64() + 18.0))
+            }
+            let used_cols = if n < cols { n } else { cols }
+            cw = pad * 2u32 + used_cols * cell_w + (if used_cols > 1u32 { (used_cols - 1u32) * gap } else { 0u32 })
+            ch = pad * 2u32 + rows * cell_h + (if rows > 1u32 { (rows - 1u32) * gap } else { 0u32 })
+        },
+        .Masonry => {
+            let col_w: u32 = 0u32
+            for i in 0..sizes.len() {
+                if sizes[i].0 > col_w { col_w = sizes[i].0 }
+            }
+            if col_w == 0u32 { col_w = 1u32 }
+            let col_ys: Vec<u32> = Vec.filled<u32>(cols.to_u64(), pad)
+            for i in 0..sizes.len() {
+                let best_col: u64 = 0u64
+                for c in 1u64..cols.to_u64() {
+                    if col_ys[c] < col_ys[best_col] { best_col = c }
+                }
+                let (iw, ih) = sizes[i]
+                let sh = if iw > 0u32 {
+                    vd_max_i32(1i32, vd_round_i32(ih.to_f64() * (col_w.to_f64() / iw.to_f64()))).to_u32()
+                } else {
+                    ih
+                }
+                let cx = pad + best_col.to_u32() * (col_w + gap)
+                let cy = col_ys[best_col]
+                cells.push(IntRect { x: cx.to_i32(), y: cy.to_i32(), w: col_w.to_i32(), h: sh.to_i32() })
+                badges.push(point(cx.to_f64() + 18.0, cy.to_f64() + 18.0))
+                col_ys[best_col] = cy + sh + gap
+            }
+            let max_y = pad
+            for c in 0u64..cols.to_u64() {
+                let end_y = if col_ys[c] > pad + gap { col_ys[c] - gap } else { col_ys[c] }
+                if end_y > max_y { max_y = end_y }
+            }
+            let used_cols = if sizes.len().to_u32() < cols { sizes.len().to_u32() } else { cols }
+            cw = pad * 2u32 + used_cols * col_w + (if used_cols > 1u32 { (used_cols - 1u32) * gap } else { 0u32 })
+            ch = max_y + pad
+        },
+    }
+
+    CollagePlacement { canvas_w: cw, canvas_h: ch, cells, badge_centers: badges }
+}
+
+/// Bilinearly resamples `src` into `(dst_w, dst_h)` in pure Blood.
+pub fn pixel_buffer_resize_bilinear(src: PixelBuffer, dst_w: u32, dst_h: u32) -> PixelBuffer {
+    if dst_w == 0u32 || dst_h == 0u32 || src.width == 0u32 || src.height == 0u32 {
+        return pixel_buffer_blank(dst_w, dst_h, rgba(0u8, 0u8, 0u8, 0u8), src.scale)
+    }
+    if dst_w == src.width && dst_h == src.height {
+        return src.clone()
+    }
+    let out = pixel_buffer_blank(dst_w, dst_h, rgba(0u8, 0u8, 0u8, 255u8), src.scale)
+    out.color_space = src.color_space
+    let sx_ratio = src.width.to_f64() / dst_w.to_f64()
+    let sy_ratio = src.height.to_f64() / dst_h.to_f64()
+    let max_x = (src.width - 1u32).to_i32()
+    let max_y = (src.height - 1u32).to_i32()
+
+    for y in 0..dst_h {
+        let fy = (y.to_f64() + 0.5) * sy_ratio - 0.5
+        let y0 = vd_clamp_i32(fy.to_i32(), 0i32, max_y)
+        let y1 = vd_clamp_i32(y0 + 1i32, 0i32, max_y)
+        let wy = vd_min_f64(1.0, vd_max_f64(0.0, fy - y0.to_f64()))
+        for x in 0..dst_w {
+            let fx = (x.to_f64() + 0.5) * sx_ratio - 0.5
+            let x0 = vd_clamp_i32(fx.to_i32(), 0i32, max_x)
+            let x1 = vd_clamp_i32(x0 + 1i32, 0i32, max_x)
+            let wx = vd_min_f64(1.0, vd_max_f64(0.0, fx - x0.to_f64()))
+            let c00 = pixel_at(src, x0.to_u32(), y0.to_u32()) ?? rgba(0u8, 0u8, 0u8, 255u8)
+            let c10 = pixel_at(src, x1.to_u32(), y0.to_u32()) ?? c00
+            let c01 = pixel_at(src, x0.to_u32(), y1.to_u32()) ?? c00
+            let c11 = pixel_at(src, x1.to_u32(), y1.to_u32()) ?? c00
+            let top = vd_lerp_rgba(c00, c10, wx)
+            let bot = vd_lerp_rgba(c01, c11, wx)
+            let _ = set_pixel(mut out, x, y, vd_lerp_rgba(top, bot, wy))
+        }
+    }
+    out
+}
+
+/// Composes multiple `PixelBuffer` images into a single collage image in pure Blood.
+pub fn stitch_collage(images: [PixelBuffer], opts: CollageOptions) -> Option<PixelBuffer> {
+    if images.is_empty() {
+        return .None
+    }
+    let sizes: Vec<(u32, u32)> = []
+    for i in 0..images.len() {
+        sizes.push((images[i].width, images[i].height))
+    }
+    let plan = collage_compute_layout(sizes.view_of(), opts)
+    if plan.canvas_w == 0u32 || plan.canvas_h == 0u32 {
+        return .None
+    }
+    let bg_fill = match opts.background {
+        .LightGray => rgba(244u8, 246u8, 250u8, 255u8),
+        .White => rgba(255u8, 255u8, 255u8, 255u8),
+        .Dark => rgba(24u8, 26u8, 32u8, 255u8),
+        .Transparent => rgba(0u8, 0u8, 0u8, 0u8),
+        .Gradient => rgba(32u8, 44u8, 92u8, 255u8),
+    }
+    let canvas = pixel_buffer_blank(plan.canvas_w, plan.canvas_h, bg_fill, images[0u64].scale)
+    canvas.color_space = images[0u64].color_space
+    if opts.background is .Gradient {
+        let (c0, c1) = backdrop_gradient_stops(opts.gradient_preset)
+        let wf = vd_max_f64(1.0, (plan.canvas_w - 1u32).to_f64())
+        let hf = vd_max_f64(1.0, (plan.canvas_h - 1u32).to_f64())
+        for y in 0..plan.canvas_h {
+            for x in 0..plan.canvas_w {
+                let t = 0.5 * (x.to_f64() / wf) + 0.5 * (y.to_f64() / hf)
+                let _ = set_pixel(mut canvas, x, y, vd_lerp_rgba(c0, c1, t))
+            }
+        }
+    }
+    let cr = opts.corner_radius_px.to_f64()
+    for i in 0..images.len() {
+        let cell = plan.cells[i]
+        let resized = pixel_buffer_resize_bilinear(images[i], cell.w.to_u32(), cell.h.to_u32())
+        for ly in 0..resized.height {
+            let dy = (cell.y + ly.to_i32()).to_u32()
+            for lx in 0..resized.width {
+                let dx = (cell.x + lx.to_i32()).to_u32()
+                let cov = vd_rounded_box_coverage(
+                    lx.to_f64() + 0.5,
+                    ly.to_f64() + 0.5,
+                    resized.width.to_f64(),
+                    resized.height.to_f64(),
+                    cr,
+                )
+                if cov > 0.0 {
+                    let fg = pixel_at(resized, lx, ly) ?? rgba(0u8, 0u8, 0u8, 255u8)
+                    let dst = pixel_at(canvas, dx, dy) ?? bg_fill
+                    let _ = set_pixel(mut canvas, dx, dy, vd_blend_over(dst, fg, cov))
+                }
+            }
+        }
+    }
+    let (final_w, final_h) = collage_export_scaled_size(plan.canvas_w, plan.canvas_h, opts.export_scale)
+    if final_w != canvas.width || final_h != canvas.height {
+        return .Some(pixel_buffer_resize_bilinear(canvas, final_w, final_h))
+    }
+    .Some(canvas)
+}
+
+// ============================================================================
+// CaptureWatermarkAndQR (watermark placement + QR payload classification)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WatermarkAnchor {
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+    TiledDiagonal,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WatermarkPlacement {
+    pub x: f64
+    pub y: f64
+    pub angle_deg: f64
+    pub opacity: f64
+}
+
+pub fn compute_watermark_placements(
+    canvas_w: f64,
+    canvas_h: f64,
+    text_w: f64,
+    text_h: f64,
+    anchor: WatermarkAnchor,
+    margin: f64,
+) -> Vec<WatermarkPlacement> {
+    if canvas_w <= 0.0 || canvas_h <= 0.0 {
+        return []
+    }
+    let out: Vec<WatermarkPlacement> = []
+    match anchor {
+        .BottomRight => out.push(WatermarkPlacement {
+            x: vd_max_f64(margin, canvas_w - text_w - margin),
+            y: vd_max_f64(margin, canvas_h - text_h - margin),
+            angle_deg: 0.0,
+            opacity: 0.55,
+        }),
+        .BottomLeft => out.push(WatermarkPlacement {
+            x: margin,
+            y: vd_max_f64(margin, canvas_h - text_h - margin),
+            angle_deg: 0.0,
+            opacity: 0.55,
+        }),
+        .TopRight => out.push(WatermarkPlacement {
+            x: vd_max_f64(margin, canvas_w - text_w - margin),
+            y: margin,
+            angle_deg: 0.0,
+            opacity: 0.55,
+        }),
+        .TopLeft => out.push(WatermarkPlacement {
+            x: margin,
+            y: margin,
+            angle_deg: 0.0,
+            opacity: 0.55,
+        }),
+        .TiledDiagonal => {
+            let step_x = vd_max_f64(140.0, text_w + 80.0)
+            let step_y = vd_max_f64(100.0, text_h + 72.0)
+            let y = margin
+            while y < canvas_h {
+                let x = margin
+                while x < canvas_w {
+                    out.push(WatermarkPlacement { x, y, angle_deg: -28.0, opacity: 0.16 })
+                    x += step_x
+                }
+                y += step_y
+            }
+        },
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum QrActionKind {
+    OpenUrl,
+    JoinWifi,
+    ComposeEmail,
+    DialPhone,
+    CopyText,
+}
+
+/// Classifies a decoded QR/barcode payload into the primary action offered in MySs UI.
+pub fn classify_qr_payload(raw: str) -> QrActionKind {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return .OpenUrl
+    }
+    if trimmed.starts_with("WIFI:") || trimmed.starts_with("wifi:") {
+        return .JoinWifi
+    }
+    if trimmed.starts_with("mailto:") || trimmed.starts_with("MATMSG:") {
+        return .ComposeEmail
+    }
+    if trimmed.starts_with("tel:") {
+        return .DialPhone
+    }
+    .CopyText
+}

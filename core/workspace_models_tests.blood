@@ -1,0 +1,150 @@
+/// Unit tests for `workspace_models.blood`.
+namespace myss_core
+
+test "smart clipboard projection routes terminal finder editor and normal apps" {
+    let term = plan_clipboard_projection("com.mitchellh.ghostty", "/tmp/myss", 7u64, true)
+    assert(term.app_kind is .Terminal && term.mode is .TempPngPathText)
+    assert(term.temp_path == "/tmp/myss/myss-clip-7.png")
+
+    let finder = plan_clipboard_projection("com.apple.finder", "/tmp/myss", 8u64, true)
+    assert(finder.app_kind is .Finder && finder.mode is .ImageAndFileUrl)
+
+    let editor = plan_clipboard_projection("dev.zed.Zed", "/tmp/myss", 9u64, true)
+    assert(editor.app_kind is .CodeEditor && editor.mode is .LazyImagePromise && editor.should_borrow_restore)
+
+    let normal = plan_clipboard_projection("com.apple.Safari", "/tmp/myss", 10u64, false)
+    assert(normal.app_kind is .Normal && normal.mode is .ImageOnly)
+}
+
+test "transactional credential commit strips plaintext in keychain mode and reverses rollback" {
+    let updates: Vec<CredentialUpdate> = [
+        CredentialUpdate { account: "openai", new_secret: "sk-live-123", previous_loaded: .None },
+        CredentialUpdate { account: "deepl", new_secret: "", previous_loaded: .Some("old-key") },
+    ]
+    let plan = plan_credential_commit(updates.view_of(), .KeychainPreferred)
+    assert(plan.keychain_writes.len() == 1u64 && plan.keychain_writes[0u64].0 == "openai")
+    assert(plan.keychain_deletes.len() == 1u64 && plan.keychain_deletes[0u64] == "deepl")
+    assert(plan.sanitized_secrets[0u64] == "" && plan.sanitized_secrets[1u64] == "")
+
+    // Migration out with unknown previous value guards against blind overwrite
+    let mig: Vec<CredentialUpdate> = [
+        CredentialUpdate { account: "anthropic", new_secret: "", previous_loaded: .None },
+    ]
+    let mplan = plan_credential_commit(mig.view_of(), .MigratingToLocalFile)
+    assert(mplan.verify_absent_before_migrate.len() == 1u64)
+
+    let applied: Vec<str> = ["a", "b", "c"]
+    let (outcome, rev) = verify_credential_rollback_order(applied.view_of(), false)
+    assert(outcome is .RolledBackWriteFailed)
+    assert(rev.len() == 3u64 && rev[0u64] == "c" && rev[2u64] == "a")
+}
+
+test "settings persistence dirty merge preserves untouched concurrent edits" {
+    let disk = default_app_config()
+    disk.history_limit = 64u32
+    disk.jpeg_quality = 80u8
+
+    let local = default_app_config()
+    local.history_limit = 10u32
+    local.jpeg_quality = 95u8
+    local.auto_copy_on_capture = false
+
+    let tracker = settings_tracker_new()
+    settings_tracker_mark(mut tracker, SETTING_BIT_QUALITY)
+    settings_tracker_mark(mut tracker, SETTING_BIT_AUTO_COPY)
+
+    let merged = settings_merge_dirty(disk, local, mut tracker)
+    assert(merged.history_limit == 64u32)
+    assert(merged.jpeg_quality == 95u8)
+    assert(!merged.auto_copy_on_capture)
+    assert(tracker.dirty_mask == 0u64 && tracker.save_count == 1u64)
+}
+
+test "translation patch layout grows into whitespace without hitting sibling obstacles" {
+    let initial = rect(20.0, 20.0, 60.0, 20.0)
+    let bounds = rect(0.0, 0.0, 300.0, 200.0)
+    let obstacle = rect(140.0, 15.0, 80.0, 40.0)
+    let obstacles: Vec<Rect> = [obstacle]
+    let grown = translation_patch_grow(initial, bounds, obstacles.view_of(), 8.0, 30.0, 14.0)
+    assert(grown.w > initial.w)
+    assert(grown.x + grown.w <= obstacle.x + 0.5)
+
+    // Vertical overlap resolution splits touching boxes
+    let padded: Vec<Rect> = [rect(10.0, 10.0, 100.0, 30.0), rect(10.0, 32.0, 100.0, 30.0)]
+    let raw: Vec<Rect> = [rect(10.0, 14.0, 100.0, 18.0), rect(10.0, 38.0, 100.0, 18.0)]
+    let fixed = translation_resolve_vertical_overlaps(padded.view_of(), raw.view_of(), 2.0)
+    assert((fixed[0u64].y + fixed[0u64].h) <= fixed[1u64].y)
+}
+
+test "selection bubble input replacement shelf and vision timeouts" {
+    let origin = selection_bubble_origin(point(50.0, 12.0), size(180.0, 34.0), rect(0.0, 0.0, 1440.0, 900.0), 8.0)
+    assert(origin.x >= 8.0 && origin.y > 12.0)
+
+    let acts = selection_available_actions("hello", true)
+    assert(acts.len() >= 4u64 && acts[1u64] is .ReplaceInPlace)
+
+    let sess = input_replace_begin(42i32, "hello", .Some("prev clip"), 1000i64)
+    assert(!input_replace_ready_to_paste(mut sess, "你好", 99i32, 1500i64))
+    assert(sess.state is .Aborted)
+
+    let sess2 = input_replace_begin(42i32, "hello", .Some("prev clip"), 1000i64)
+    assert(input_replace_ready_to_paste(mut sess2, "你好", 42i32, 1500i64))
+    let restored = input_replace_finish(mut sess2, true)
+    assert(restored is .Some("prev clip"))
+
+    let shelf = shelf_store_new(2u64)
+    let s1 = shelf_store_add(mut shelf, "one", "/tmp/1.png", 100u32, 80u32, 1i64)
+    let _ = shelf_store_toggle_pin(mut shelf, s1.id)
+    let _ = shelf_store_add(mut shelf, "two", "/tmp/2.png", 100u32, 80u32, 2i64)
+    let _ = shelf_store_add(mut shelf, "three", "/tmp/3.png", 100u32, 80u32, 3i64)
+    // Pinned s1 survived eviction while unpinned s2 was evicted
+    assert(shelf.items.len() == 2u64 && shelf.items[0u64].id == s1.id)
+
+    assert(row_label_matches("Screenshot Quality", "jpeg png compression", "JPEG"))
+    assert(!row_label_matches("Screenshot Quality", "jpeg png", "microphone"))
+
+    assert(vision_request_timeout_ms(.None, "27D50", true) == VISION_WORKER_COLD_TIMEOUT_MS)
+    let rec = VisionModelPrepRecord { macos_build: "27D50", prepared_at_ms: 100i64, accurate_ready: true }
+    assert(vision_request_timeout_ms(.Some(rec.clone()), "27D50", true) == VISION_WORKER_WARM_TIMEOUT_MS)
+    assert(vision_request_timeout_ms(.Some(rec), "27E10", true) == VISION_WORKER_COLD_TIMEOUT_MS)
+}
+
+test "cloud translate signing hex ocr table markdown and latex html" {
+    let hex = bytes_to_hex_lower([0x0au8, 0xffu8, 0x00u8, 0x7bu8])
+    assert(hex == "0aff007b")
+
+    let req = build_cloud_translate_request(CloudTranslateInput {
+        provider: .DeepL,
+        endpoint: "",
+        api_key: "abc:fx",
+        source_lang: "EN",
+        target_lang: "ZH",
+        text: "Hello \"World\"",
+    })
+    assert(req.url.contains("api-free.deepl.com"))
+    assert(req.auth_header == "DeepL-Auth-Key abc:fx")
+    assert(req.body_json.contains("\\\"World\\\""))
+
+    let auth = format_tencent_tc3_auth(TencentTc3Params {
+        secret_id: "AKID",
+        date_utc: "2026-12-27",
+        service_name: "tmt",
+        signature_hex: "deadbeef",
+    })
+    assert(auth.starts_with("TC3-HMAC-SHA256 Credential=AKID/2026-12-27/tmt/tc3_request"))
+
+    let obs: Vec<OcrLineObservation> = [
+        OcrLineObservation { box_norm: rect(0.05, 0.10, 0.30, 0.08), text: "Name", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.55, 0.10, 0.30, 0.08), text: "Score", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.05, 0.30, 0.30, 0.08), text: "Alice", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.55, 0.30, 0.30, 0.08), text: "98", char_edges: [] },
+    ]
+    let .Some(md) = ocr_format_table_markdown(obs) else {
+        assert(false)
+        return
+    }
+    assert(md.contains("| Name | Score |") && md.contains("| --- | --- |") && md.contains("| Alice | 98 |"))
+
+    let html = build_latex_preview_html("E = mc^2 < 1", true)
+    assert(html.contains("E = mc^2 &lt; 1") && html.contains("#1b1d24"))
+}

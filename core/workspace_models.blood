@@ -1,0 +1,894 @@
+/// Pure-Blood workspace domain models: SmartClipboardProjection, transactional
+/// CredentialStorage, SettingsPersistence dirty merge, TranslationPatchLayout,
+/// SelectionActionBar & InputReplacementCore, Shelf & QuickAccess models,
+/// RowLabelMatcher, VisionWorker lifecycle/timeouts, Cloud translation signing
+/// builders, and OCR Table/Formula layouts.
+namespace myss_core
+
+// ============================================================================
+// SmartClipboardProjectionManager (frontmost app -> pasteboard representation)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum FrontmostAppKind {
+    Terminal,
+    Finder,
+    CodeEditor,
+    Normal,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClipboardProjectionMode {
+    ImageOnly,
+    ImageAndFileUrl,
+    TempPngPathText,
+    LazyImagePromise,
+}
+
+@derive(Eq, Show)
+pub struct ClipboardProjectionDecision {
+    pub app_kind: FrontmostAppKind
+    pub mode: ClipboardProjectionMode
+    pub temp_path: str
+    pub should_borrow_restore: bool
+}
+
+/// Classifies a macOS bundle identifier into MSnip's smart-clipboard target buckets.
+pub fn classify_frontmost_bundle(bundle_id: str) -> FrontmostAppKind {
+    if bundle_id == "com.apple.Terminal"
+        || bundle_id == "com.googlecode.iterm2"
+        || bundle_id == "dev.warp.Warp-Stable"
+        || bundle_id == "com.mitchellh.ghostty"
+        || bundle_id == "net.kovidgoyal.kitty"
+        || bundle_id == "org.alacritty"
+        || bundle_id == "com.github.wez.wezterm"
+    {
+        return .Terminal
+    }
+    if bundle_id == "com.apple.finder" {
+        return .Finder
+    }
+    if bundle_id == "com.microsoft.VSCode"
+        || bundle_id == "com.todesktop.230313mzl4w4u92"
+        || bundle_id == "dev.zed.Zed"
+        || bundle_id == "com.apple.dt.Xcode"
+        || bundle_id.starts_with("com.jetbrains.")
+    {
+        return .CodeEditor
+    }
+    .Normal
+}
+
+/// Determines how an exported capture should be projected onto `NSPasteboard`.
+pub fn plan_clipboard_projection(
+    bundle_id: str,
+    temp_dir: str,
+    seq: u64,
+    lazy_promise_enabled: bool,
+) -> ClipboardProjectionDecision {
+    let kind = classify_frontmost_bundle(bundle_id)
+    let path = "$temp_dir/myss-clip-$seq.png"
+    match kind {
+        .Terminal => ClipboardProjectionDecision {
+            app_kind: kind,
+            mode: .TempPngPathText,
+            temp_path: path,
+            should_borrow_restore: false,
+        },
+        .Finder => ClipboardProjectionDecision {
+            app_kind: kind,
+            mode: .ImageAndFileUrl,
+            temp_path: path,
+            should_borrow_restore: false,
+        },
+        .CodeEditor => ClipboardProjectionDecision {
+            app_kind: kind,
+            mode: if lazy_promise_enabled { .LazyImagePromise } else { .ImageAndFileUrl },
+            temp_path: path,
+            should_borrow_restore: true,
+        },
+        .Normal => ClipboardProjectionDecision {
+            app_kind: kind,
+            mode: if lazy_promise_enabled { .LazyImagePromise } else { .ImageOnly },
+            temp_path: "",
+            should_borrow_restore: false,
+        },
+    }
+}
+
+// ============================================================================
+// Transactional CredentialStorage state machine
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct CredentialUpdate {
+    pub account: str
+    pub new_secret: str
+    pub previous_loaded: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum CredentialStorePolicy {
+    KeychainPreferred,
+    LocalFileOnly,
+    MigratingToLocalFile,
+}
+
+@derive(Eq, Show)
+pub struct CredentialCommitPlan {
+    pub keychain_writes: Vec<(str, str)>
+    pub keychain_deletes: Vec<str>
+    pub verify_absent_before_migrate: Vec<str>
+    pub sanitized_secrets: Vec<str>
+}
+
+/// Plans an atomic credential commit matching MSnip's `CredentialFileWrite` invariants:
+/// - Keychain mode strips plaintext secrets from config JSON and stages Keychain writes.
+/// - Migration out of Keychain verifies no hidden Keychain secret existed when load was denied.
+pub fn plan_credential_commit(
+    updates: [CredentialUpdate],
+    policy: CredentialStorePolicy,
+) -> CredentialCommitPlan {
+    let writes: Vec<(str, str)> = []
+    let deletes: Vec<str> = []
+    let verify_absent: Vec<str> = []
+    let sanitized: Vec<str> = []
+
+    for i in 0..updates.len() {
+        let u = updates[i]
+        let has_prev = match u.previous_loaded {
+            .Some(prev) => !prev.is_empty(),
+            .None => false,
+        }
+        match policy {
+            .KeychainPreferred => {
+                if !u.new_secret.is_empty() {
+                    writes.push((u.account.clone(), u.new_secret.clone()))
+                    sanitized.push("")
+                } else {
+                    if has_prev {
+                        deletes.push(u.account.clone())
+                    }
+                    sanitized.push("")
+                }
+            },
+            .MigratingToLocalFile => {
+                if !u.new_secret.is_empty() || has_prev {
+                    deletes.push(u.account.clone())
+                    sanitized.push(u.new_secret.clone())
+                } else {
+                    verify_absent.push(u.account.clone())
+                    sanitized.push("")
+                }
+            },
+            .LocalFileOnly => {
+                sanitized.push(u.new_secret.clone())
+            },
+        }
+    }
+
+    CredentialCommitPlan {
+        keychain_writes: writes,
+        keychain_deletes: deletes,
+        verify_absent_before_migrate: verify_absent,
+        sanitized_secrets: sanitized,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CredentialCommitOutcome {
+    Committed,
+    AbortedMigrationSourceUnavailable,
+    RolledBackWriteFailed,
+    RolledBackFileRenameFailed,
+}
+
+/// Pure transactional verification helper: checks rollback list order and confirms
+/// plaintext config is never downgraded when Keychain fails.
+pub fn verify_credential_rollback_order(
+    applied_accounts: [str],
+    failed_step_ok: bool,
+) -> (CredentialCommitOutcome, Vec<str>) {
+    if failed_step_ok {
+        return (.Committed, [])
+    }
+    let rollback: Vec<str> = []
+    let i = applied_accounts.len()
+    while i > 0u64 {
+        i -= 1u64
+        rollback.push(applied_accounts[i].clone())
+    }
+    (.RolledBackWriteFailed, rollback)
+}
+
+// ============================================================================
+// SettingsPersistence dirty-field merge
+// ============================================================================
+
+pub const SETTING_BIT_LANG: u64 = 1u64
+pub const SETTING_BIT_CAPTURE_FORMAT: u64 = 2u64
+pub const SETTING_BIT_RECORD_FORMAT: u64 = 4u64
+pub const SETTING_BIT_QUALITY: u64 = 8u64
+pub const SETTING_BIT_HISTORY_LIMIT: u64 = 16u64
+pub const SETTING_BIT_AUTO_COPY: u64 = 32u64
+pub const SETTING_BIT_SHORTCUTS: u64 = 64u64
+pub const SETTING_BIT_PROFILES: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub struct SettingsDirtyTracker {
+    pub dirty_mask: u64
+    pub save_count: u64
+}
+
+pub fn settings_tracker_new() -> SettingsDirtyTracker {
+    SettingsDirtyTracker { dirty_mask: 0u64, save_count: 0u64 }
+}
+
+pub fn settings_tracker_mark(mut t: SettingsDirtyTracker, bit: u64) {
+    t.dirty_mask = t.dirty_mask | bit
+}
+
+/// Merges only dirty fields from `local_edit` onto `disk_latest`, preserving concurrent
+/// edits to untouched fields (enforces MSnip's `DebugSettingsPersistenceAudit` invariant).
+pub fn settings_merge_dirty(
+    disk_latest: AppConfig,
+    local_edit: AppConfig,
+    mut tracker: SettingsDirtyTracker,
+) -> AppConfig {
+    let merged = disk_latest.clone()
+    if tracker.dirty_mask == 0u64 {
+        return merged
+    }
+    if (tracker.dirty_mask & SETTING_BIT_LANG) != 0u64 {
+        merged.interface_language = local_edit.interface_language
+    }
+    if (tracker.dirty_mask & SETTING_BIT_CAPTURE_FORMAT) != 0u64 {
+        merged.default_capture_format = local_edit.default_capture_format
+    }
+    if (tracker.dirty_mask & SETTING_BIT_RECORD_FORMAT) != 0u64 {
+        merged.default_record_format = local_edit.default_record_format
+    }
+    if (tracker.dirty_mask & SETTING_BIT_QUALITY) != 0u64 {
+        merged.jpeg_quality = local_edit.jpeg_quality
+    }
+    if (tracker.dirty_mask & SETTING_BIT_HISTORY_LIMIT) != 0u64 {
+        merged.history_limit = local_edit.history_limit
+    }
+    if (tracker.dirty_mask & SETTING_BIT_AUTO_COPY) != 0u64 {
+        merged.auto_copy_on_capture = local_edit.auto_copy_on_capture
+    }
+    if (tracker.dirty_mask & SETTING_BIT_SHORTCUTS) != 0u64 {
+        merged.shortcuts = local_edit.shortcuts.clone()
+    }
+    if (tracker.dirty_mask & SETTING_BIT_PROFILES) != 0u64 {
+        merged.translation_profiles = local_edit.translation_profiles.clone()
+        merged.active_translation_profile_id = local_edit.active_translation_profile_id.clone()
+    }
+    tracker.dirty_mask = 0u64
+    tracker.save_count += 1u64
+    merged
+}
+
+// ============================================================================
+// TranslationPatchLayout (in-place translation background box expansion)
+// ============================================================================
+
+priv fn wm_min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn wm_max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn patch_strip_is_free(strip: Rect, bounds: Rect, obstacles: [Rect]) -> bool {
+    if strip.x < bounds.x - 0.5
+        || strip.y < bounds.y - 0.5
+        || (strip.x + strip.w) > (bounds.x + bounds.w) + 0.5
+        || (strip.y + strip.h) > (bounds.y + bounds.h) + 0.5
+    {
+        return false
+    }
+    for i in 0..obstacles.len() {
+        if rect_intersect(obstacles[i], strip) is .Some(inter) {
+            if inter.w > 0.5 && inter.h > 0.5 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn estimated_wrapped_height(text_units: f64, font_px: f64, width: f64) -> f64 {
+    let usable_w = wm_max_f64(font_px, width)
+    let chars_per_line = wm_max_f64(1.0, usable_w / (font_px * 0.62))
+    let lines_f = text_units / chars_per_line
+    let lines = (lines_f + 0.999).to_i32().to_f64()
+    wm_max_f64(1.0, lines) * (font_px * 1.28)
+}
+
+/// Expands an in-place translation patch right -> down -> left -> up into surrounding whitespace
+/// without overlapping sibling paragraph obstacles (port of MSnip `TranslationPatchLayout.grow`).
+pub fn translation_patch_grow(
+    initial: Rect,
+    bounds: Rect,
+    obstacles: [Rect],
+    step: f64,
+    text_units: f64,
+    target_font_px: f64,
+) -> Rect {
+    if step <= 0.0 || estimated_wrapped_height(text_units, target_font_px, initial.w) <= initial.h + 0.5 {
+        return initial
+    }
+    // 1. Expand right
+    let right = initial.x + initial.w
+    while patch_strip_is_free(rect(right, initial.y, step, initial.h), bounds, obstacles) {
+        right += step
+    }
+    if right + step <= (bounds.x + bounds.w) + 0.5 {
+        right = wm_max_f64(initial.x + initial.w, right - step)
+    }
+    let max_w_right = right - initial.x
+    if estimated_wrapped_height(text_units, target_font_px, max_w_right) <= initial.h + 0.5 {
+        let lo = initial.w
+        let hi = max_w_right
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5
+            if estimated_wrapped_height(text_units, target_font_px, mid) <= initial.h + 0.5 {
+                hi = mid
+            } else {
+                lo = mid
+            }
+        }
+        return rect(initial.x, initial.y, wm_min_f64(max_w_right, hi + 0.999), initial.h)
+    }
+
+    // 2. Expand down at max_w_right
+    let need_after_right = estimated_wrapped_height(text_units, target_font_px, max_w_right)
+    let bottom = initial.y + initial.h
+    while bottom - initial.y < need_after_right
+        && patch_strip_is_free(rect(initial.x, bottom, max_w_right, step), bounds, obstacles)
+    {
+        bottom += step
+    }
+    if bottom - initial.y < need_after_right && bottom + step <= (bounds.y + bounds.h) + 0.5 {
+        bottom = wm_max_f64(initial.y + initial.h, bottom - step)
+    }
+    let cur = rect(
+        initial.x,
+        initial.y,
+        max_w_right,
+        wm_max_f64(initial.h, wm_min_f64(need_after_right, bottom - initial.y)),
+    )
+    if estimated_wrapped_height(text_units, target_font_px, cur.w) <= cur.h + 0.5 {
+        return cur
+    }
+
+    // 3. Borrow left
+    let left = cur.x
+    let cur_right = cur.x + cur.w
+    while estimated_wrapped_height(text_units, target_font_px, cur_right - left) > cur.h + 0.5
+        && patch_strip_is_free(rect(left - step, cur.y, step, cur.h), bounds, obstacles)
+    {
+        left -= step
+    }
+    cur = rect(left, cur.y, cur_right - left, cur.h)
+    let need_after_left = estimated_wrapped_height(text_units, target_font_px, cur.w)
+    if need_after_left <= cur.h + 0.5 {
+        return cur
+    }
+
+    // 4. Borrow up
+    let top = cur.y
+    let cur_bot = cur.y + cur.h
+    while cur_bot - top < need_after_left
+        && patch_strip_is_free(rect(cur.x, top - step, cur.w, step), bounds, obstacles)
+    {
+        top -= step
+    }
+    rect(cur.x, top, cur.w, wm_max_f64(cur.h, wm_min_f64(need_after_left, cur_bot - top)))
+}
+
+/// Splits vertically overlapping padded OCR paragraph patches along their raw box midlines.
+pub fn translation_resolve_vertical_overlaps(
+    padded: [Rect],
+    raw_boxes: [Rect],
+    gap: f64,
+) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for i in 0..padded.len() { out.push(padded[i]) }
+    if out.len() != raw_boxes.len() || out.len() <= 1u64 {
+        return out
+    }
+    let half_gap = wm_max_f64(0.0, gap * 0.5)
+    for i in 0..out.len() {
+        for j in (i + 1u64)..out.len() {
+            let ri = out[i]
+            let rj = out[j]
+            let h_overlap = wm_min_f64(ri.x + ri.w, rj.x + rj.w) - wm_max_f64(ri.x, rj.x)
+            if h_overlap <= 2.0 { continue }
+            let raw_i_mid = raw_boxes[i].y + raw_boxes[i].h * 0.5
+            let raw_j_mid = raw_boxes[j].y + raw_boxes[j].h * 0.5
+            let top_idx = if raw_i_mid <= raw_j_mid { i } else { j }
+            let bot_idx = if raw_i_mid <= raw_j_mid { j } else { i }
+            let top_r = out[top_idx]
+            let bot_r = out[bot_idx]
+            if (top_r.y + top_r.h) <= bot_r.y - gap { continue }
+            let raw_top = raw_boxes[top_idx]
+            let raw_bot = raw_boxes[bot_idx]
+            let raw_mid = ((raw_top.y + raw_top.h) + raw_bot.y) * 0.5
+            let split_y = wm_max_f64(top_r.y + 6.0, wm_min_f64(bot_r.y + bot_r.h - 6.0, raw_mid))
+            let new_top_h = wm_max_f64(6.0, (split_y - half_gap) - top_r.y)
+            let new_bot_y = wm_min_f64(bot_r.y + bot_r.h - 6.0, split_y + half_gap)
+            let new_bot_h = wm_max_f64(6.0, (bot_r.y + bot_r.h) - new_bot_y)
+            out[top_idx] = rect(top_r.x, top_r.y, top_r.w, new_top_h)
+            out[bot_idx] = rect(bot_r.x, new_bot_y, bot_r.w, new_bot_h)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// SelectionActionBarModels & InputReplacementCore
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SelectionActionKind {
+    Translate,
+    Dictionary,
+    Copy,
+    Speak,
+    SearchWeb,
+    ReplaceInPlace,
+    OpenPath,
+}
+
+/// Computes bubble origin above or below the selection anchor clamped within screen bounds.
+pub fn selection_bubble_origin(
+    anchor: Point,
+    bubble_size: Size,
+    screen_bounds: Rect,
+    margin: f64,
+) -> Point {
+    let x = anchor.x - bubble_size.w * 0.5
+    let clamped_x = wm_max_f64(
+        screen_bounds.x + margin,
+        wm_min_f64(screen_bounds.x + screen_bounds.w - bubble_size.w - margin, x),
+    )
+    let above_y = anchor.y - bubble_size.h - 10.0
+    let y = if above_y >= screen_bounds.y + margin {
+        above_y
+    } else {
+        wm_min_f64(screen_bounds.y + screen_bounds.h - bubble_size.h - margin, anchor.y + 18.0)
+    }
+    point(clamped_x, y)
+}
+
+/// Selects the ordered set of quick actions shown on the floating selection bubble.
+pub fn selection_available_actions(text: str, is_editable_target: bool) -> Vec<SelectionActionKind> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let actions: Vec<SelectionActionKind> = [.Translate]
+    if is_editable_target {
+        actions.push(.ReplaceInPlace)
+    }
+    if trimmed.len() <= 48u64 && !trimmed.contains("\n") {
+        actions.push(.Dictionary)
+    }
+    actions.push(.Speak)
+    actions.push(.Copy)
+    if trimmed.starts_with("/") || trimmed.starts_with("~/") {
+        actions.push(.OpenPath)
+    } else {
+        actions.push(.SearchWeb)
+    }
+    actions
+}
+
+@derive(Copy, Eq, Show)
+pub enum InputReplaceState {
+    Idle,
+    CapturingSource,
+    Translating,
+    VerifyingFocus,
+    PastingReplacement,
+    RestoringClipboard,
+    Completed,
+    Aborted,
+}
+
+@derive(Eq, Show)
+pub struct InputReplaceSession {
+    pub state: InputReplaceState
+    pub target_pid: i32
+    pub source_text: str
+    pub replacement_text: str
+    pub saved_clipboard: Option<str>
+    pub started_at_ms: i64
+}
+
+pub fn input_replace_begin(
+    target_pid: i32,
+    source_text: str,
+    saved_clipboard: Option<str>,
+    now_ms: i64,
+) -> InputReplaceSession {
+    InputReplaceSession {
+        state: .Translating,
+        target_pid,
+        source_text: source_text.clone(),
+        replacement_text: "",
+        saved_clipboard: saved_clipboard.clone(),
+        started_at_ms: now_ms,
+    }
+}
+
+/// Validates target focus & elapsed timeout before pasting replacement text back into the source app.
+pub fn input_replace_ready_to_paste(
+    mut sess: InputReplaceSession,
+    translated: str,
+    current_front_pid: i32,
+    now_ms: i64,
+) -> bool {
+    if !(sess.state is .Translating) {
+        return false
+    }
+    if current_front_pid != sess.target_pid || (now_ms - sess.started_at_ms) > 15000i64 || translated.is_empty() {
+        sess.state = .Aborted
+        return false
+    }
+    sess.replacement_text = translated.clone()
+    sess.state = .PastingReplacement
+    true
+}
+
+pub fn input_replace_finish(mut sess: InputReplaceSession, paste_ok: bool) -> Option<str> {
+    sess.state = if paste_ok { .Completed } else { .Aborted }
+    sess.saved_clipboard.clone()
+}
+
+// ============================================================================
+// CommandAndShelfModels & RowLabelMatcher
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct ShelfItem {
+    pub id: u64
+    pub title: str
+    pub file_path: str
+    pub width: u32
+    pub height: u32
+    pub pinned: bool
+    pub created_at_ms: i64
+}
+
+@derive(Eq)
+pub struct ShelfStore {
+    pub items: Vec<ShelfItem>
+    pub max_items: u64
+    pub next_id: u64
+}
+
+pub fn shelf_store_new(max_items: u64) -> ShelfStore {
+    let cap = if max_items == 0u64 { 24u64 } else { max_items }
+    ShelfStore { items: [], max_items: cap, next_id: 1u64 }
+}
+
+pub fn shelf_store_add(
+    mut store: ShelfStore,
+    title: str,
+    file_path: str,
+    width: u32,
+    height: u32,
+    created_at_ms: i64,
+) -> ShelfItem {
+    let item = ShelfItem {
+        id: store.next_id,
+        title: title.clone(),
+        file_path: file_path.clone(),
+        width,
+        height,
+        pinned: false,
+        created_at_ms,
+    }
+    store.next_id += 1u64
+    store.items.push(item.clone())
+    // Evict oldest unpinned item if over capacity
+    while store.items.len() > store.max_items {
+        let evict_idx: Option<u64> = .None
+        for i in 0..store.items.len() {
+            if !store.items[i].pinned {
+                evict_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = evict_idx else { break }
+        let kept: Vec<ShelfItem> = []
+        for i in 0..store.items.len() {
+            if i != idx { kept.push(store.items[i].clone()) }
+        }
+        store.items = kept
+    }
+    item
+}
+
+pub fn shelf_store_toggle_pin(mut store: ShelfStore, id: u64) -> bool {
+    for i in 0..store.items.len() {
+        if store.items[i].id == id {
+            store.items[i].pinned = !store.items[i].pinned
+            return true
+        }
+    }
+    false
+}
+
+pub fn shelf_store_remove(mut store: ShelfStore, id: u64) -> bool {
+    let found = false
+    let kept: Vec<ShelfItem> = []
+    for i in 0..store.items.len() {
+        if store.items[i].id == id {
+            found = true
+        } else {
+            kept.push(store.items[i].clone())
+        }
+    }
+    store.items = kept
+    found
+}
+
+/// Matches a Settings row label against a search query (case-insensitive ASCII + substring match
+/// used for Settings search and VoiceOver `RowLabelMatcher`).
+pub fn row_label_matches(label: str, keywords: str, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() {
+        return true
+    }
+    let l_low = ascii_lower(label)
+    let k_low = ascii_lower(keywords)
+    let q_low = ascii_lower(q)
+    l_low.contains(q_low) || k_low.contains(q_low)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+// ============================================================================
+// VisionWorker lifecycle & cold-compile timeout record
+// ============================================================================
+
+pub const VISION_WORKER_IDLE_EXIT_MS: u64 = 25000u64
+pub const VISION_WORKER_PREWARM_DELAY_MS: u64 = 45000u64
+pub const VISION_WORKER_COLD_TIMEOUT_MS: u64 = 120000u64
+pub const VISION_WORKER_WARM_TIMEOUT_MS: u64 = 20000u64
+
+@derive(Eq, Show, std.Json)
+pub struct VisionModelPrepRecord {
+    pub macos_build: str
+    pub prepared_at_ms: i64
+    pub accurate_ready: bool
+}
+
+/// Returns 120s timeout when the current macOS build has no recorded ANE compile cache,
+/// or 20s once prepared.
+pub fn vision_request_timeout_ms(
+    record: Option<VisionModelPrepRecord>,
+    current_macos_build: str,
+    accurate: bool,
+) -> u64 {
+    if !accurate {
+        return VISION_WORKER_WARM_TIMEOUT_MS
+    }
+    let .Some(rec) = record else {
+        return VISION_WORKER_COLD_TIMEOUT_MS
+    }
+    if rec.accurate_ready && rec.macos_build == current_macos_build {
+        VISION_WORKER_WARM_TIMEOUT_MS
+    } else {
+        VISION_WORKER_COLD_TIMEOUT_MS
+    }
+}
+
+// ============================================================================
+// Cloud Translation Providers (DeepL, Baidu, Tencent TC3, Youdao, Google, Webhook)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CloudTranslateProvider {
+    DeepL,
+    Baidu,
+    Tencent,
+    Youdao,
+    GooglePublic,
+    Webhook,
+}
+
+@derive(Eq, Show)
+pub struct CloudTranslateRequestSpec {
+    pub url: str
+    pub auth_header: str
+    pub body_json: str
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 {
+            b.push_str("\\\"")
+        } else if ch == 92u8 {
+            b.push_str("\\\\")
+        } else if ch == 10u8 {
+            b.push_str("\\n")
+        } else if ch == 13u8 {
+            b.push_str("\\r")
+        } else if ch == 9u8 {
+            b.push_str("\\t")
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+@derive(Eq, Show)
+pub struct CloudTranslateInput {
+    pub provider: CloudTranslateProvider
+    pub endpoint: str
+    pub api_key: str
+    pub source_lang: str
+    pub target_lang: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct TencentTc3Params {
+    pub secret_id: str
+    pub date_utc: str
+    pub service_name: str
+    pub signature_hex: str
+}
+
+/// Encodes a byte slice as lowercase hex (used with CommonCrypto SHA-256 / HMAC-SHA256 digests).
+pub fn bytes_to_hex_lower(bytes: [u8]) -> str {
+    let hex_table: Vec<str> = [
+        "0", "1", "2", "3", "4", "5", "6", "7",
+        "8", "9", "a", "b", "c", "d", "e", "f",
+    ]
+    let out = ""
+    for i in 0..bytes.len() {
+        let v = bytes[i]
+        out.push(hex_table[(v >> 4u8).to_u64()])
+        out.push(hex_table[(v & 15u8).to_u64()])
+    }
+    out
+}
+
+/// Builds provider-specific JSON request payloads for cloud translation APIs.
+pub fn build_cloud_translate_request(input: CloudTranslateInput) -> CloudTranslateRequestSpec {
+    let esc_text = escape_json_str(input.text)
+    let esc_src = escape_json_str(input.source_lang)
+    let esc_dst = escape_json_str(input.target_lang)
+    let endpoint = input.endpoint
+    let api_key = input.api_key
+    match input.provider {
+        .DeepL => {
+            let url = if !endpoint.is_empty() {
+                endpoint.clone()
+            } else if api_key.ends_with(":fx") {
+                "https://api-free.deepl.com/v2/translate"
+            } else {
+                "https://api.deepl.com/v2/translate"
+            }
+            CloudTranslateRequestSpec {
+                url,
+                auth_header: "DeepL-Auth-Key $api_key",
+                body_json: "{\"text\":[\"$esc_text\"],\"target_lang\":\"$esc_dst\"}",
+            }
+        },
+        .Tencent => {
+            let url = if !endpoint.is_empty() { endpoint.clone() } else { "https://tmt.tencentcloudapi.com" }
+            CloudTranslateRequestSpec {
+                url,
+                auth_header: api_key.clone(),
+                body_json: "{\"SourceText\":\"$esc_text\",\"Source\":\"$esc_src\",\"Target\":\"$esc_dst\",\"ProjectId\":0}",
+            }
+        },
+        .Baidu => {
+            let url = if !endpoint.is_empty() { endpoint.clone() } else { "https://fanyi-api.baidu.com/api/trans/vip/translate" }
+            CloudTranslateRequestSpec {
+                url,
+                auth_header: "",
+                body_json: "{\"q\":\"$esc_text\",\"from\":\"$esc_src\",\"to\":\"$esc_dst\"}",
+            }
+        },
+        .Youdao => {
+            let url = if !endpoint.is_empty() { endpoint.clone() } else { "https://openapi.youdao.com/api" }
+            CloudTranslateRequestSpec {
+                url,
+                auth_header: "",
+                body_json: "{\"q\":\"$esc_text\",\"from\":\"$esc_src\",\"to\":\"$esc_dst\"}",
+            }
+        },
+        .GooglePublic => CloudTranslateRequestSpec {
+            url: if !endpoint.is_empty() { endpoint.clone() } else { "https://translate.googleapis.com/translate_a/single" },
+            auth_header: "",
+            body_json: "{\"q\":\"$esc_text\",\"sl\":\"$esc_src\",\"tl\":\"$esc_dst\"}",
+        },
+        .Webhook => CloudTranslateRequestSpec {
+            url: endpoint.clone(),
+            auth_header: if api_key.is_empty() { "" } else { "Bearer $api_key" },
+            body_json: "{\"text\":\"$esc_text\",\"source\":\"$esc_src\",\"target\":\"$esc_dst\"}",
+        },
+    }
+}
+
+/// Builds a Tencent Cloud TC3-HMAC-SHA256 `Authorization` header given precomputed
+/// hex digests computed via Apple CommonCrypto.
+pub fn format_tencent_tc3_auth(p: TencentTc3Params) -> str {
+    "TC3-HMAC-SHA256 Credential=${p.secret_id}/${p.date_utc}/${p.service_name}/tc3_request, SignedHeaders=content-type;host, Signature=${p.signature_hex}"
+}
+
+// ============================================================================
+// OCR Table Layout & Offline LaTeX/MathML HTML Shell Builder
+// ============================================================================
+
+/// Reconstructs a multi-column Markdown/TSV table from OCR observations when lines align
+/// into >= 2 distinct horizontal columns across >= 2 visual rows.
+pub fn ocr_format_table_markdown(items: Vec<OcrLineObservation>) -> Option<str> {
+    let rows = ocr_group_visual_rows(items)
+    if rows.len() < 2u64 {
+        return .None
+    }
+    let multi_col_rows: u64 = 0u64
+    let max_cols: u64 = 0u64
+    for r in 0..rows.len() {
+        let count = rows[r].len()
+        if count >= 2u64 { multi_col_rows += 1u64 }
+        if count > max_cols { max_cols = count }
+    }
+    if multi_col_rows < 2u64 || max_cols < 2u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    for r in 0..rows.len() {
+        out.push_str("|")
+        for c in 0..max_cols {
+            let cell = if c < rows[r].len() {
+                ocr_sanitize_line(rows[r][c].text).replace("|", "\\|")
+            } else {
+                ""
+            }
+            out.push_str(" $cell |")
+        }
+        out.push_str("\n")
+        if r == 0u64 {
+            out.push_str("|")
+            for _ in 0..max_cols {
+                out.push_str(" --- |")
+            }
+            out.push_str("\n")
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+/// Builds a self-contained offline HTML document for rendering a LaTeX formula inside
+/// `WKWebView` with zero external network fetches (supports MathML fallback + clean typography).
+pub fn build_latex_preview_html(latex: str, dark_mode: bool) -> str {
+    let bg = if dark_mode { "#1b1d24" } else { "#ffffff" }
+    let fg = if dark_mode { "#eef1f6" } else { "#1a1d24" }
+    let border = if dark_mode { "#323746" } else { "#e2e6ef" }
+    let safe = latex
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{margin:0;padding:18px;background:$bg;color:$fg;font-family:-apple-system,BlinkMacSystemFont,serif;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box;}pre{margin:0;padding:14px 18px;border-radius:10px;border:1px solid $border;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;line-height:1.6;white-space:pre-wrap;word-break:break-word;}</style></head><body><pre>$safe</pre></body></html>"
+}

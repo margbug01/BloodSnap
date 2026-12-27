@@ -1,0 +1,99 @@
+/// Unit tests for `visual_detect.blood` (VisualDetector, VisualPanelDetector,
+/// BackdropBeautifier, ImageCollageStitcher, Watermark & QR classification).
+namespace myss_core
+
+priv fn fill_rect_px(mut buf: PixelBuffer, x0: u32, y0: u32, w: u32, h: u32, c: Rgba) {
+    for y in y0..(y0 + h) {
+        for x in x0..(x0 + w) {
+            let _ = set_pixel(mut buf, x, y, c)
+        }
+    }
+}
+
+test "visual detector finds closed interior card and validates boundary" {
+    let img = pixel_buffer_blank(240u32, 180u32, rgba(245u8, 245u8, 248u8, 255u8), 1.0)
+    // Paint a high-contrast dark card at (40, 30, 120, 80)
+    fill_rect_px(mut img, 40u32, 30u32, 120u32, 80u32, rgba(36u8, 42u8, 56u8, 255u8))
+    let limit = rect(0.0, 0.0, 240.0, 180.0)
+    let found = detect_visual_rects(img, point(90.0, 65.0), limit, 1.0)
+    assert(found.len() >= 1u64)
+    let card = found[0u64]
+    assert(card.x >= 36.0 && card.x <= 44.0)
+    assert(card.y >= 26.0 && card.y <= 34.0)
+    assert(card.w >= 112.0 && card.w <= 128.0)
+    assert(card.h >= 72.0 && card.h <= 88.0)
+    assert(has_visual_boundary(img, rect(40.0, 30.0, 120.0, 80.0), limit, 1.0))
+    // Invisible region on uniform background must fail boundary check
+    assert(!has_visual_boundary(img, rect(170.0, 120.0, 50.0, 40.0), limit, 1.0))
+}
+
+test "visual panel detector finds sidebar divider" {
+    let img = pixel_buffer_blank(320u32, 180u32, rgba(250u8, 250u8, 252u8, 255u8), 1.0)
+    fill_rect_px(mut img, 0u32, 0u32, 100u32, 180u32, rgba(210u8, 214u8, 224u8, 255u8))
+    let panels = detect_visual_panels(img, rect(0.0, 0.0, 320.0, 180.0), 1.0)
+    assert(panels.len() == 2u64)
+    assert(panels[0u64].w >= 95.0 && panels[0u64].w <= 105.0)
+}
+
+test "backdrop beautifier pads rounds and preserves color space" {
+    let src = pixel_buffer_blank(40u32, 30u32, rgba(220u8, 60u8, 60u8, 255u8), 2.0)
+    src.color_space = .DisplayP3
+    let style = BackdropStyle {
+        preset: .Ocean,
+        padding_px: 12u32,
+        corner_radius_px: 6u32,
+        shadow_radius_px: 6u32,
+        shadow_offset_y: 2i32,
+        solid_override: .None,
+    }
+    let out = render_backdrop(src, style)
+    assert(out.width == 64u32 && out.height == 54u32)
+    assert(out.color_space is .DisplayP3)
+    // Center pixel belongs to source red card
+    let center = pixel_at(out, 32u32, 27u32) ?? rgba(0u8, 0u8, 0u8, 0u8)
+    assert(center.r > 200u8 && center.g < 80u8)
+    // Top-left corner belongs to Ocean gradient backdrop (blue-dominant)
+    let corner = pixel_at(out, 1u32, 1u32) ?? rgba(0u8, 0u8, 0u8, 0u8)
+    assert(corner.b > corner.r)
+}
+
+test "collage layout and stitcher support horizontal grid masonry and WYSIWYG scale" {
+    let a = pixel_buffer_blank(40u32, 20u32, rgba(200u8, 40u8, 40u8, 255u8), 2.0)
+    let b = pixel_buffer_blank(20u32, 40u32, rgba(40u8, 180u8, 60u8, 255u8), 2.0)
+    let c = pixel_buffer_blank(30u32, 30u32, rgba(40u8, 80u8, 220u8, 255u8), 2.0)
+    let imgs: Vec<PixelBuffer> = [a, b, c]
+
+    let h_opts = collage_options_default()
+    h_opts.gap_px = 10u32
+    h_opts.pad_px = 8u32
+    h_opts.export_scale = 0.5
+    let .Some(stitched) = stitch_collage(imgs.view_of(), h_opts) else {
+        assert(false)
+        return
+    }
+    // Ref height = 40 -> scaled widths 80, 20, 40 + gaps 20 + pads 16 = 176x56 -> 0.5x = 88x28
+    assert(stitched.width == 88u32 && stitched.height == 28u32)
+
+    let m_opts = collage_options_default()
+    m_opts.layout = .Masonry
+    m_opts.grid_columns = 2u32
+    m_opts.gap_px = 6u32
+    m_opts.pad_px = 4u32
+    let sizes: Vec<(u32, u32)> = [(40u32, 20u32), (20u32, 40u32), (30u32, 30u32)]
+    let m_plan = collage_compute_layout(sizes.view_of(), m_opts)
+    assert(m_plan.cells.len() == 3u64)
+    assert(m_plan.canvas_w == 4u32 * 2u32 + 40u32 * 2u32 + 6u32)
+}
+
+test "watermark tiling and QR payload classification" {
+    let tiles = compute_watermark_placements(400.0, 300.0, 80.0, 20.0, .TiledDiagonal, 16.0)
+    assert(tiles.len() >= 4u64)
+    let corner = compute_watermark_placements(400.0, 300.0, 80.0, 20.0, .BottomRight, 16.0)
+    assert(corner.len() == 1u64 && corner[0u64].x > 290.0 && corner[0u64].y > 250.0)
+
+    assert(classify_qr_payload("https://github.com/xy-tuoren/MSnip") is .OpenUrl)
+    assert(classify_qr_payload("WIFI:T:WPA;S:Home;P:12345678;;") is .JoinWifi)
+    assert(classify_qr_payload("mailto:test@example.com") is .ComposeEmail)
+    assert(classify_qr_payload("tel:+8613800138000") is .DialPhone)
+    assert(classify_qr_payload("plain note") is .CopyText)
+}

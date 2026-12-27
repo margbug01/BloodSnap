@@ -1,0 +1,133 @@
+/// Unit tests for `scroll_advanced.blood` (ScrollLandmarks, ScrollSidePanels,
+/// ScrollFloatingOverlays, ScrollInsetPanel, ScrollLayoutGuides, ScrollContextStitcher, ReplayJudge).
+namespace myss_core
+
+priv fn make_rich_scroll_page(width: u32, height: u32, with_left_sidebar: bool) -> PixelBuffer {
+    let buf = pixel_buffer_blank(width, height, rgba(248u8, 248u8, 252u8, 255u8), 1.0)
+    let sidebar_w = if with_left_sidebar { width / 4u32 } else { 0u32 }
+    for y in 0u32..height {
+        let block = y / 7u32
+        let phase = (block * 41u32 + 13u32) % 17u32
+        for x in 0u32..width {
+            if with_left_sidebar && x < sidebar_w {
+                // Stationary sidebar texture repeats only in viewport coordinates when cropped
+                let _ = set_pixel(mut buf, x, y, rgba(226u8, 230u8, 238u8, 255u8))
+            } else {
+                let on_line = (y % 7u32) >= 2u32 && (y % 7u32) <= 4u32
+                let on_ink = ((x + phase * 11u32) % (15u32 + (block % 11u32))) < 6u32
+                if on_line && on_ink {
+                    let r = ((25u32 + block * 23u32) % 210u32).to_u8()
+                    let g = ((35u32 + phase * 17u32) % 200u32).to_u8()
+                    let b = ((55u32 + block * 13u32) % 220u32).to_u8()
+                    let _ = set_pixel(mut buf, x, y, rgba(r, g, b, 255u8))
+                }
+            }
+        }
+    }
+    buf
+}
+
+priv fn stamp_fixed_sidebar(mut frame: PixelBuffer, sidebar_w: u32) {
+    for y in 0u32..frame.height {
+        let row_hit = (y % 12u32) >= 4u32 && (y % 12u32) <= 7u32
+        for x in 0u32..sidebar_w {
+            if row_hit && x >= 6u32 && x + 6u32 < sidebar_w && ((x + y) % 5u32) < 3u32 {
+                let _ = set_pixel(mut frame, x, y, rgba(45u8, 52u8, 68u8, 255u8))
+            } else {
+                let _ = set_pixel(mut frame, x, y, rgba(228u8, 232u8, 240u8, 255u8))
+            }
+        }
+    }
+}
+
+test "scroll landmarks find exact displacement across 16 lanes" {
+    let page = make_rich_scroll_page(192u32, 260u32, false)
+    let f0 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 0i32, w: 192i32, h: 140i32 })
+    let f1 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 36i32, w: 192i32, h: 140i32 })
+    let m0 = build_scroll_landmarks(f0)
+    let m1 = build_scroll_landmarks(f1)
+    let loc = landmarks_find_displacement(m0, m1, 0u32, 140u32, 0u16)
+    assert(loc is .Found { dy: 36i32 })
+}
+
+test "scroll side panels detect fixed left sidebar and exclude bands" {
+    let page = make_rich_scroll_page(240u32, 260u32, true)
+    let f0 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 0i32, w: 240i32, h: 140i32 })
+    let f1 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 32i32, w: 240i32, h: 140i32 })
+    stamp_fixed_sidebar(mut f0, 60u32)
+    stamp_fixed_sidebar(mut f1, 60u32)
+    let d0 = build_frame_digest(f0, false)
+    let d1 = build_frame_digest(f1, false)
+    let .Some(sp) = detect_scroll_side_panels(d0, d1, 32i32, 0u32, 140u32) else {
+        assert(false)
+        return
+    }
+    assert(sp.content_left_px >= 32u32 && sp.ignored_bands != 0u16)
+}
+
+test "scroll floating overlays and animated inset panel detection" {
+    let page = make_rich_scroll_page(192u32, 240u32, false)
+    let f0 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 0i32, w: 192i32, h: 128i32 })
+    let f1 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 32i32, w: 192i32, h: 128i32 })
+    // Stamp a stationary floating FAB at bottom-right (144..176, 80..112)
+    for y in 80u32..112u32 {
+        for x in 144u32..176u32 {
+            let c = if ((x + y) % 3u32) == 0u32 { rgba(255u8, 255u8, 255u8, 255u8) } else { rgba(20u8, 120u8, 240u8, 255u8) }
+            let _ = set_pixel(mut f0, x, y, c)
+            let _ = set_pixel(mut f1, x, y, c)
+        }
+    }
+    let overlays = detect_floating_overlays(f0, f1, 32i32, 0u32, 128u32)
+    assert(overlays.len() >= 1u64)
+
+    // Animated inset card on otherwise identical frame
+    let f0_anim = pixel_buffer_crop(page, IntRect { x: 0i32, y: 0i32, w: 192i32, h: 128i32 })
+    for y in 40u32..72u32 {
+        for x in 60u32..110u32 {
+            let _ = set_pixel(mut f0_anim, x, y, rgba(240u8, 40u8, 40u8, 255u8))
+        }
+    }
+    let inset = detect_animated_inset_panel(f0, f0_anim, 0u32, 128u32)
+    assert(inset is .Some(_))
+}
+
+test "scroll layout guides match non-equidistant dividers" {
+    let page = pixel_buffer_blank(160u32, 220u32, rgba(250u8, 250u8, 250u8, 255u8), 1.0)
+    let ys: Vec<u32> = [40u32, 70u32, 125u32, 165u32]
+    for i in 0..ys.len() {
+        let y = ys[i]
+        for x in 0u32..160u32 {
+            let _ = set_pixel(mut page, x, y, rgba(160u8, 160u8, 170u8, 255u8))
+        }
+    }
+    let f0 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 0i32, w: 160i32, h: 180i32 })
+    let f1 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 20i32, w: 160i32, h: 180i32 })
+    let g0 = extract_horizontal_guides(f0, 0u32, 180u32)
+    let g1 = extract_horizontal_guides(f1, 0u32, 180u32)
+    let matched = match_layout_guides(g0.view_of(), g1.view_of())
+    assert(matched is .Some(20i32))
+}
+
+test "scroll context stitcher and replay judge verify exact golden match" {
+    let page = make_rich_scroll_page(192u32, 240u32, false)
+    let ctx = scroll_context_stitcher_new(4000u32)
+    let f0 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 0i32, w: 192i32, h: 120i32 })
+    let f1 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 40i32, w: 192i32, h: 120i32 })
+    let f2 = pixel_buffer_crop(page, IntRect { x: 0i32, y: 80i32, w: 192i32, h: 120i32 })
+    let _ = scroll_context_push_frame(mut ctx, f0, true)
+    // Inject an idle animated inset frame with input_active=false; must be ignored
+    let f_idle = pixel_buffer_crop(page, IntRect { x: 0i32, y: 0i32, w: 192i32, h: 120i32 })
+    for y in 30u32..54u32 {
+        for x in 50u32..90u32 {
+            let _ = set_pixel(mut f_idle, x, y, rgba(255u8, 20u8, 20u8, 255u8))
+        }
+    }
+    let idle_res = scroll_context_push_frame(mut ctx, f_idle, false)
+    assert(idle_res is .NoMove && ctx.stats.frames_ignored_idle_inset == 1u32)
+    let _ = scroll_context_push_frame(mut ctx, f1, true)
+    let _ = scroll_context_push_frame(mut ctx, f2, true)
+    let actual = scroll_context_export(ctx)
+    let golden = pixel_buffer_crop(page, IntRect { x: 0i32, y: 0i32, w: 192i32, h: 200i32 })
+    let report = judge_stitched_against_golden(actual, golden, 0i32, 0.5)
+    assert(report.passed && report.height_diff_px == 0i32 && report.pixel_rmse < 0.01)
+}

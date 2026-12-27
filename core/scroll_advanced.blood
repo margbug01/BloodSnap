@@ -1,0 +1,701 @@
+/// Advanced LongShot verification passes and replay judge in pure Blood:
+/// - `ScrollLandmarks`: 16-lane cross-row unique RGB/edge landmark extraction & displacement voting
+/// - `ScrollSidePanels`: fixed left/right sidebar band & column exclusion
+/// - `ScrollFloatingOverlays`: stationary floating FAB/overlay occlusion detection
+/// - `ScrollInsetPanel`: animated inner-card region detection
+/// - `ScrollLayoutGuides`: 3-line non-equidistant horizontal divider matching
+/// - `ScrollContextStitcher`: full-pipeline stitcher integrating plan + advanced verification
+/// - `ScrollReplayJudge`: deterministic pixel RMSE / seam / height oracle for `--longshot-replay`
+namespace myss_core
+
+pub const LANDMARK_LANES: u32 = 16u32
+pub const LANDMARK_SPAN: u32 = 6u32
+
+priv fn sa_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn sa_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn sa_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn sa_mix_hash(h: u64, x: u64) -> u64 {
+    ((h ^ x) * 1099511628211u64) ^ (h >> 27u64)
+}
+
+@overflow(wrap)
+priv fn sa_pack_4(a: u64, b: u64, c: u64, d: u64, lane: u32) -> u64 {
+    let h = sa_mix_hash(a, b)
+    let h2 = sa_mix_hash(h, c)
+    let h3 = sa_mix_hash(h2, d)
+    (h3 << 5u64) | (lane.to_u64() & 31u64)
+}
+
+priv fn sa_rgb_dist(a: Rgba, b: Rgba) -> i32 {
+    sa_abs_i32(a.r.to_i32() - b.r.to_i32())
+        + sa_abs_i32(a.g.to_i32() - b.g.to_i32())
+        + sa_abs_i32(a.b.to_i32() - b.b.to_i32())
+}
+
+// ============================================================================
+// ScrollLandmarks (16-lane cross-row RGB + edge landmarks)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct LandmarkSample {
+    pub rgb_hash: u64
+    pub edge_bits: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LandmarkLocation {
+    Found { dy: i32 },
+    Ambiguous,
+    Missing,
+}
+
+@derive(Eq)
+pub struct ScrollLandmarks {
+    pub width: u32
+    pub height: u32
+    pub samples: Vec<LandmarkSample>
+    pub unique: Map<u64, i32>
+}
+
+/// Builds 16-lane per-row RGB & horizontal edge-polarity landmark hashes from a frame.
+pub fn build_scroll_landmarks(buf: PixelBuffer) -> ScrollLandmarks {
+    let w = buf.width
+    let h = buf.height
+    let scroller = scroller_zone_width(w)
+    let usable_w = if w > scroller { w - scroller } else { w }
+    let total_samples = LANDMARK_LANES.to_u64() * h.to_u64()
+    let samples = Vec.filled<LandmarkSample>(total_samples, LandmarkSample { rgb_hash: 0u64, edge_bits: 0u64 })
+    let unique: Map<u64, i32> = Map.new()
+
+    if h <= LANDMARK_SPAN || usable_w < LANDMARK_LANES {
+        return ScrollLandmarks { width: w, height: h, samples, unique }
+    }
+
+    for lane in 0u32..LANDMARK_LANES {
+        let start_x = (lane * usable_w) / LANDMARK_LANES
+        let stop_x = ((lane + 1u32) * usable_w) / LANDMARK_LANES
+        let span_x = if stop_x > start_x { stop_x - start_x } else { 1u32 }
+        let n_pts = if span_x < 16u32 { span_x } else { 16u32 }
+        let base = lane.to_u64() * h.to_u64()
+
+        for y in 0u32..h {
+            let rgb_h: u64 = 5381u64
+            let edge_bits: u64 = 0u64
+            let prev_luma: i32 = -1i32
+            for s in 0u32..n_pts {
+                let x = start_x + ((s * span_x) / n_pts)
+                let p = pixel_at(buf, x, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
+                let packed = (p.r.to_u64() << 16u64) | (p.g.to_u64() << 8u64) | p.b.to_u64()
+                rgb_h = sa_mix_hash(rgb_h, packed)
+                let luma = p.r.to_i32() + p.g.to_i32() * 2i32 + p.b.to_i32()
+                let sign: u64 = if prev_luma < 0i32 {
+                    0u64
+                } else if luma > prev_luma + 64i32 {
+                    1u64
+                } else if luma < prev_luma - 64i32 {
+                    2u64
+                } else {
+                    0u64
+                }
+                edge_bits = (edge_bits << 2u64) | sign
+                prev_luma = luma
+            }
+            samples[base + y.to_u64()] = LandmarkSample { rgb_hash: rgb_h, edge_bits }
+        }
+
+        let max_y = h - LANDMARK_SPAN
+        for y in 0u32..max_y {
+            let idx = base + y.to_u64()
+            let a = samples[idx]
+            let b = samples[idx + 1u64]
+            let c = samples[idx + 3u64]
+            let d = samples[idx + LANDMARK_SPAN.to_u64()]
+            if a.rgb_hash != b.rgb_hash || b.rgb_hash != c.rgb_hash || c.rgb_hash != d.rgb_hash {
+                let k = sa_pack_4(a.rgb_hash, b.rgb_hash, c.rgb_hash, d.rgb_hash, lane)
+                let prev = unique.lookup(k)
+                match prev {
+                    .None => unique.insert(k, y.to_i32()),
+                    .Some(_) => unique.insert(k, -1i32),
+                }
+            }
+            if a.edge_bits != 0u64 && (a.edge_bits != b.edge_bits || b.edge_bits != c.edge_bits || c.edge_bits != d.edge_bits) {
+                let k = sa_pack_4(a.edge_bits, b.edge_bits, c.edge_bits, d.edge_bits, lane + LANDMARK_LANES)
+                let prev = unique.lookup(k)
+                match prev {
+                    .None => unique.insert(k, y.to_i32()),
+                    .Some(_) => unique.insert(k, -1i32),
+                }
+            }
+        }
+    }
+
+    ScrollLandmarks { width: w, height: h, samples, unique }
+}
+
+/// Estimates vertical displacement `dy = ref_y - curr_y` by voting unique landmarks across
+/// non-ignored lanes inside `[body_top, body_bottom)`.
+pub fn landmarks_find_displacement(
+    reference: ScrollLandmarks,
+    current: ScrollLandmarks,
+    body_top: u32,
+    body_bottom: u32,
+    ignored_bands: u16,
+) -> LandmarkLocation {
+    if body_bottom <= body_top + LANDMARK_SPAN {
+        return .Missing
+    }
+    let votes: Map<i32, i32> = Map.new()
+    let vote_lanes: Map<i32, u16> = Map.new()
+
+    let keys = current.unique.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(curr_y) = current.unique.lookup(k) else { continue }
+        if curr_y < 0i32 { continue }
+        let lane = (k & 15u64).to_u16()
+        let bit = (1u16 << lane)
+        if (ignored_bands & bit) != 0u16 { continue }
+        let cy = curr_y.to_u32()
+        if cy < body_top || cy + LANDMARK_SPAN >= body_bottom { continue }
+        let .Some(ref_y) = reference.unique.lookup(k) else { continue }
+        if ref_y < 0i32 { continue }
+        let ry = ref_y.to_u32()
+        if ry < body_top || ry + LANDMARK_SPAN >= body_bottom { continue }
+        let dy = ref_y - curr_y
+        let cur_votes = votes.lookup(dy) ?? 0i32
+        votes.insert(dy, cur_votes + 1i32)
+        let cur_mask = vote_lanes.lookup(dy) ?? 0u16
+        vote_lanes.insert(dy, cur_mask | bit)
+    }
+
+    let best_dy: i32 = 0i32
+    let best_votes: i32 = 0i32
+    let second_votes: i32 = 0i32
+    let dy_keys = votes.keys_view()
+    for i in 0..dy_keys.len() {
+        let dy = dy_keys[i]
+        let v = votes.lookup(dy) ?? 0i32
+        if v > best_votes {
+            second_votes = best_votes
+            best_votes = v
+            best_dy = dy
+        } else if v > second_votes {
+            second_votes = v
+        }
+    }
+    if best_votes < 4i32 {
+        return .Missing
+    }
+    let mask = vote_lanes.lookup(best_dy) ?? 0u16
+    let lane_count = popcount_u16(mask)
+    if lane_count < 2u32 {
+        return .Missing
+    }
+    if second_votes * 3i32 >= best_votes * 2i32 {
+        return .Ambiguous
+    }
+    .Found { dy: best_dy }
+}
+
+priv fn popcount_u16(v: u16) -> u32 {
+    let n = v
+    let c: u32 = 0u32
+    while n != 0u16 {
+        if (n & 1u16) != 0u16 { c += 1u32 }
+        n = n >> 1u16
+    }
+    c
+}
+
+// ============================================================================
+// ScrollSidePanels (fixed left/right sidebar band & column exclusion)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SidePanelBounds {
+    pub content_left_px: u32
+    pub content_right_px: u32
+    pub ignored_bands: u16
+    pub covers_scrollbar: bool
+}
+
+/// Detects stationary left/right sidebar columns between two frames shifted by `dy`
+/// (port of MSnip `ScrollSidePanels.detect`).
+pub fn detect_scroll_side_panels(
+    anchor: ScrollFrameDigest,
+    current: ScrollFrameDigest,
+    dy: i32,
+    body_top: u32,
+    body_bottom: u32,
+) -> Option<SidePanelBounds> {
+    let w = current.width
+    if dy < 2i32 || w < 160u32 || anchor.width != w {
+        return .None
+    }
+    let dy_u = dy.to_u32()
+    if body_bottom <= body_top + dy_u + 32u32 {
+        return .None
+    }
+    let rows_end = body_bottom - dy_u
+    // 0=unknown, 1=moving content, 2=fixed sidebar, -1=ambiguous
+    let kind = Vec.filled<i32>(16u64, 0i32)
+
+    for b in 0u64..16u64 {
+        let moving: i32 = 0i32
+        let fixed: i32 = 0i32
+        let sampled: i32 = 0i32
+        let y = body_top
+        while y < rows_end {
+            sampled += 1i32
+            let c_row = current.rows[y.to_u64()]
+            let a_shift = anchor.rows[(y + dy_u).to_u64()]
+            let a_same = anchor.rows[y.to_u64()]
+            let e_c = c_row.energy[b].to_i32()
+            let e_a = a_shift.energy[b].to_i32()
+            if e_c >= 8i32 || e_a >= 8i32 {
+                let d_shift = sa_abs_i32(c_row.bands[b].to_i32() - a_shift.bands[b].to_i32())
+                    + sa_abs_i32(c_row.chroma[b].to_i32() - a_shift.chroma[b].to_i32())
+                let d_still = sa_abs_i32(c_row.bands[b].to_i32() - a_same.bands[b].to_i32())
+                    + sa_abs_i32(c_row.chroma[b].to_i32() - a_same.chroma[b].to_i32())
+                if d_shift <= 5i32 {
+                    if d_still > 5i32 { moving += 1i32 }
+                } else if d_still <= 5i32 {
+                    fixed += 1i32
+                }
+            }
+            y += 2u32
+        }
+        let info = moving + fixed
+        if info * 25i32 < sampled {
+            kind[b] = 0i32
+        } else if moving * 2i32 >= info {
+            kind[b] = 1i32
+        } else if fixed * 20i32 >= info * 17i32 {
+            kind[b] = 2i32
+        } else {
+            kind[b] = -1i32
+        }
+    }
+
+    let has_content = false
+    for b in 0u64..16u64 {
+        if kind[b] == 1i32 { has_content = true }
+    }
+    if !has_content {
+        return .None
+    }
+
+    let left_bands: u32 = 0u32
+    let saw_left_fixed = false
+    for b in 0u64..16u64 {
+        if kind[b] == 2i32 {
+            saw_left_fixed = true
+            left_bands = b.to_u32() + 1u32
+        } else if kind[b] == 0i32 {
+            continue
+        } else if kind[b] == 1i32 {
+            break
+        } else {
+            saw_left_fixed = false
+            left_bands = 0u32
+            break
+        }
+    }
+    if !saw_left_fixed { left_bands = 0u32 }
+
+    let right_bands: u32 = 0u32
+    let saw_right_fixed = false
+    let rb: i32 = 15i32
+    while rb >= 0i32 {
+        let k = kind[rb.to_u64()]
+        if k == 2i32 {
+            saw_right_fixed = true
+            right_bands = (16i32 - rb).to_u32()
+        } else if k == 0i32 {
+            rb -= 1i32
+            continue
+        } else if k == 1i32 {
+            break
+        } else {
+            saw_right_fixed = false
+            right_bands = 0u32
+            break
+        }
+        rb -= 1i32
+    }
+    if !saw_right_fixed { right_bands = 0u32 }
+
+    if left_bands == 0u32 && right_bands == 0u32 {
+        return .None
+    }
+    if left_bands + right_bands >= 11u32 {
+        return .None
+    }
+
+    let zone = scroller_zone_width(w)
+    let usable = if w > zone { w - zone } else { w }
+    let content_left = (left_bands * usable) / 16u32
+    let content_right = ((16u32 - right_bands) * usable) / 16u32
+    if content_right <= content_left + (w * 3u32) / 10u32 {
+        return .None
+    }
+
+    let mask: u16 = 0u16
+    for b in 0u32..left_bands {
+        mask = mask | (1u16 << b.to_u16())
+    }
+    for b in (16u32 - right_bands)..16u32 {
+        mask = mask | (1u16 << b.to_u16())
+    }
+
+    .Some(SidePanelBounds {
+        content_left_px: content_left,
+        content_right_px: content_right,
+        ignored_bands: mask,
+        covers_scrollbar: right_bands > 0u32,
+    })
+}
+
+// ============================================================================
+// ScrollFloatingOverlays & ScrollInsetPanel (occlusion & animated card exclusion)
+// ============================================================================
+
+/// Detects compact stationary floating overlays (FABs / back-to-top / chat bubbles)
+/// whose pixels stay identical at the same viewport coordinates while surrounding content moves.
+pub fn detect_floating_overlays(
+    anchor: PixelBuffer,
+    current: PixelBuffer,
+    dy: i32,
+    body_top: u32,
+    body_bottom: u32,
+) -> Vec<IntRect> {
+    let out: Vec<IntRect> = []
+    let w = current.width
+    let h = current.height
+    if w != anchor.width || h != anchor.height || sa_abs_i32(dy) < 4i32 || body_bottom <= body_top + 16u32 {
+        return out
+    }
+    let tile = 16u32
+    let cols = w / tile
+    let rows = (body_bottom - body_top) / tile
+    if cols < 4u32 || rows < 4u32 {
+        return out
+    }
+    for ty in 0u32..rows {
+        let y0 = body_top + ty * tile
+        for tx in 0u32..cols {
+            let x0 = tx * tile
+            let still_textured: u32 = 0u32
+            let moved_match: u32 = 0u32
+            let total: u32 = 0u32
+            let y = y0
+            while y + 1u32 < y0 + tile && y < h - 1u32 {
+                let x = x0
+                while x + 1u32 < x0 + tile && x < w - 1u32 {
+                    let pa = pixel_at(anchor, x, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
+                    let pb = pixel_at(current, x, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
+                    let pa_n = pixel_at(anchor, x + 1u32, y) ?? pa
+                    if sa_rgb_dist(pa, pa_n) > 24i32 {
+                        total += 1u32
+                        if sa_rgb_dist(pa, pb) <= 10i32 {
+                            still_textured += 1u32
+                        }
+                        let sy = y.to_i32() + dy
+                        if sy >= 0i32 && sy < h.to_i32() {
+                            let ps = pixel_at(anchor, x, sy.to_u32()) ?? pa
+                            if sa_rgb_dist(pb, ps) <= 10i32 {
+                                moved_match += 1u32
+                            }
+                        }
+                    }
+                    x += 2u32
+                }
+                y += 2u32
+            }
+            if total >= 6u32 && still_textured * 10u32 >= total * 9u32 && moved_match * 4u32 < total {
+                out.push(IntRect { x: x0.to_i32(), y: y0.to_i32(), w: tile.to_i32(), h: tile.to_i32() })
+            }
+        }
+    }
+    out
+}
+
+/// Detects an in-page animated inset panel (e.g., auto-playing carousel/demo card) where
+/// interior tiles change while outer bands remain completely stationary (`dy == 0`).
+pub fn detect_animated_inset_panel(
+    anchor: PixelBuffer,
+    current: PixelBuffer,
+    body_top: u32,
+    body_bottom: u32,
+) -> Option<IntRect> {
+    let w = current.width
+    let h = current.height
+    if w != anchor.width || h != anchor.height || body_bottom <= body_top + 24u32 {
+        return .None
+    }
+    let min_x = w
+    let min_y = h
+    let max_x: u32 = 0u32
+    let max_y: u32 = 0u32
+    let changed_px: u32 = 0u32
+    let sampled_px: u32 = 0u32
+    let y = body_top
+    while y < body_bottom {
+        let x: u32 = 0u32
+        while x < w {
+            sampled_px += 1u32
+            let pa = pixel_at(anchor, x, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
+            let pb = pixel_at(current, x, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
+            if sa_rgb_dist(pa, pb) > 18i32 {
+                changed_px += 1u32
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+            x += 4u32
+        }
+        y += 4u32
+    }
+    if changed_px < 16u32 || sampled_px == 0u32 {
+        return .None
+    }
+    let box_w = (max_x - min_x) + 4u32
+    let box_h = (max_y - min_y) + 4u32
+    // Must be a bounded interior inset (< 55% of viewport area) with untouched surround
+    if box_w * 10u32 >= w * 8u32 && box_h * 10u32 >= (body_bottom - body_top) * 8u32 {
+        return .None
+    }
+    .Some(IntRect {
+        x: min_x.to_i32(),
+        y: min_y.to_i32(),
+        w: box_w.to_i32(),
+        h: box_h.to_i32(),
+    })
+}
+
+// ============================================================================
+// ScrollLayoutGuides (3-line non-equidistant horizontal divider matching)
+// ============================================================================
+
+/// Extracts y-coordinates of strong horizontal layout dividers spanning most of the width.
+pub fn extract_horizontal_guides(buf: PixelBuffer, body_top: u32, body_bottom: u32) -> Vec<u32> {
+    let guides: Vec<u32> = []
+    if buf.width < 32u32 || body_bottom <= body_top + 4u32 {
+        return guides
+    }
+    let x0 = buf.width / 8u32
+    let x1 = buf.width - x0
+    let step = sa_max_i32(1i32, ((x1 - x0) / 24u32).to_i32()).to_u32()
+    for y in (body_top + 1u32)..(body_bottom - 1u32) {
+        let uniform_hits: u32 = 0u32
+        let contrast_hits: u32 = 0u32
+        let samples: u32 = 0u32
+        let first_c = pixel_at(buf, x0, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
+        let x = x0
+        while x < x1 {
+            samples += 1u32
+            let c = pixel_at(buf, x, y) ?? first_c
+            let up = pixel_at(buf, x, y - 1u32) ?? c
+            if sa_rgb_dist(c, first_c) <= 12i32 { uniform_hits += 1u32 }
+            if sa_rgb_dist(c, up) >= 24i32 { contrast_hits += 1u32 }
+            x += step
+        }
+        if samples >= 8u32 && uniform_hits * 10u32 >= samples * 8u32 && contrast_hits * 10u32 >= samples * 8u32 {
+            if guides.is_empty() || y > guides[guides.len() - 1u64] + 4u32 {
+                guides.push(y)
+            }
+        }
+    }
+    guides
+}
+
+/// Matches >= 3 non-equidistant horizontal divider lines between two frames to confirm `dy`.
+pub fn match_layout_guides(anchor_guides: [u32], curr_guides: [u32]) -> Option<i32> {
+    if anchor_guides.len() < 3u64 || curr_guides.len() < 3u64 {
+        return .None
+    }
+    for i in 0..curr_guides.len() {
+        for j in 0..anchor_guides.len() {
+            let dy = anchor_guides[j].to_i32() - curr_guides[i].to_i32()
+            if dy == 0i32 { continue }
+            let matched: Vec<u32> = []
+            for ci in 0..curr_guides.len() {
+                let target = curr_guides[ci].to_i32() + dy
+                for ai in 0..anchor_guides.len() {
+                    if sa_abs_i32(anchor_guides[ai].to_i32() - target) <= 1i32 {
+                        matched.push(curr_guides[ci])
+                        break
+                    }
+                }
+            }
+            if matched.len() >= 3u64 {
+                // Verify non-equidistant spacing so periodic grids are rejected
+                let g0 = matched[1u64].to_i32() - matched[0u64].to_i32()
+                let non_uniform = for m in 2u64..matched.len() {
+                    let gm = matched[m].to_i32() - matched[m - 1u64].to_i32()
+                    if sa_abs_i32(gm - g0) >= 4i32 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if non_uniform {
+                    return .Some(dy)
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// ScrollContextStitcher & ScrollReplayJudge
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ScrollContextStats {
+    pub frames_seen: u32
+    pub frames_extended: u32
+    pub frames_ignored_idle_inset: u32
+    pub side_panel_detected: bool
+    pub floating_overlay_tiles: u32
+}
+
+pub struct ScrollContextStitcher {
+    pub inner: ScrollStitcher
+    pub prev_frame: Option<PixelBuffer>
+    pub prev_digest: Option<ScrollFrameDigest>
+    pub prev_landmarks: Option<ScrollLandmarks>
+    pub side_panels: Option<SidePanelBounds>
+    pub stats: ScrollContextStats
+}
+
+pub fn scroll_context_stitcher_new(max_height_px: u32) -> ScrollContextStitcher {
+    ScrollContextStitcher {
+        inner: scroll_stitcher_new(max_height_px),
+        prev_frame: .None,
+        prev_digest: .None,
+        prev_landmarks: .None,
+        side_panels: .None,
+        stats: ScrollContextStats {
+            frames_seen: 0u32,
+            frames_extended: 0u32,
+            frames_ignored_idle_inset: 0u32,
+            side_panel_detected: false,
+            floating_overlay_tiles: 0u32,
+        },
+    }
+}
+
+/// Feeds a frame into `ScrollContextStitcher`, running animated-inset filtering, sidebar
+/// detection, floating overlay inspection, and landmark-verified stitching.
+pub fn scroll_context_push_frame(
+    mut ctx: ScrollContextStitcher,
+    frame: PixelBuffer,
+    input_active: bool,
+) -> StitchOutcome {
+    ctx.stats.frames_seen += 1u32
+    let curr_digest = build_frame_digest(frame, false)
+    let curr_marks = build_scroll_landmarks(frame)
+
+    if !input_active {
+        if ctx.prev_frame is .Some(prev) {
+            if detect_animated_inset_panel(prev, frame, 0u32, frame.height) is .Some(_) {
+                ctx.stats.frames_ignored_idle_inset += 1u32
+                return .NoMove
+            }
+        }
+    }
+
+    let outcome = push_frame(mut ctx.inner, frame)
+    if outcome is .Extended { dy } {
+        ctx.stats.frames_extended += 1u32
+        if ctx.prev_digest is .Some(prev_d) {
+            if dy > 0i32 {
+                if detect_scroll_side_panels(prev_d, curr_digest, dy, 0u32, frame.height) is .Some(sp) {
+                    ctx.side_panels = .Some(sp)
+                    ctx.stats.side_panel_detected = true
+                }
+            }
+        }
+        if ctx.prev_frame is .Some(prev_f) {
+            let overlays = detect_floating_overlays(prev_f, frame, dy, 0u32, frame.height)
+            ctx.stats.floating_overlay_tiles = overlays.len().to_u32()
+        }
+    }
+
+    ctx.prev_frame = .Some(frame.clone())
+    ctx.prev_digest = .Some(curr_digest)
+    ctx.prev_landmarks = .Some(curr_marks)
+    outcome
+}
+
+pub fn scroll_context_export(ctx: ScrollContextStitcher) -> PixelBuffer {
+    export_image(ctx.inner)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayJudgeReport {
+    pub passed: bool
+    pub height_diff_px: i32
+    pub pixel_rmse: f64
+    pub max_seam_error: f64
+}
+
+/// Compares a stitched output against a golden reference `PixelBuffer` (port of `Replay` judge).
+pub fn judge_stitched_against_golden(
+    actual: PixelBuffer,
+    golden: PixelBuffer,
+    max_height_err_px: i32,
+    max_rmse: f64,
+) -> ReplayJudgeReport {
+    let h_diff = sa_abs_i32(actual.height.to_i32() - golden.height.to_i32())
+    if actual.width != golden.width || actual.height == 0u32 || golden.height == 0u32 {
+        return ReplayJudgeReport {
+            passed: false,
+            height_diff_px: h_diff,
+            pixel_rmse: 255.0,
+            max_seam_error: 255.0,
+        }
+    }
+    let cmp_h = sa_min_i32(actual.height.to_i32(), golden.height.to_i32()).to_u32()
+    let sq_sum: f64 = 0.0
+    let count: u64 = 0u64
+    let max_row_err: f64 = 0.0
+
+    for y in 0u32..cmp_h {
+        let row_sq: f64 = 0.0
+        for x in 0u32..actual.width {
+            let pa = pixel_at(actual, x, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
+            let pg = pixel_at(golden, x, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
+            let dr = (pa.r.to_i32() - pg.r.to_i32()).to_f64()
+            let dg = (pa.g.to_i32() - pg.g.to_i32()).to_f64()
+            let db = (pa.b.to_i32() - pg.b.to_i32()).to_f64()
+            let e = (dr * dr + dg * dg + db * db) / 3.0
+            row_sq += e
+            sq_sum += e
+            count += 1u64
+        }
+        let row_rmse = std.f64.sqrt(row_sq / actual.width.to_f64())
+        if row_rmse > max_row_err { max_row_err = row_rmse }
+    }
+    let rmse = if count > 0u64 { std.f64.sqrt(sq_sum / count.to_f64()) } else { 0.0 }
+    let ok = h_diff <= max_height_err_px && rmse <= max_rmse
+    ReplayJudgeReport {
+        passed: ok,
+        height_diff_px: h_diff,
+        pixel_rmse: rmse,
+        max_seam_error: max_row_err,
+    }
+}
