@@ -743,6 +743,98 @@ int32_t myss_mac_capture_display_rgba(
 
 /* ---- Window AutoSnap List ---- */
 
+static NSMutableData *myss_collect_window_rects_data(void) {
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (list == NULL) {
+        return nil;
+    }
+    NSArray *windows = (__bridge_transfer NSArray *)list;
+    pid_t self_pid = getpid();
+
+    NSMutableData *packed = [NSMutableData dataWithCapacity:(windows.count * 4u * sizeof(double))];
+    for (id entry in windows) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *dict = (NSDictionary *)entry;
+
+        NSNumber *pidNum = dict[(__bridge NSString *)kCGWindowOwnerPID];
+        if (pidNum != nil && (pid_t)pidNum.intValue == self_pid) continue;
+
+        NSNumber *layerNum = dict[(__bridge NSString *)kCGWindowLayer];
+        if (layerNum != nil && layerNum.intValue != 0) continue;
+
+        NSNumber *alphaNum = dict[(__bridge NSString *)kCGWindowAlpha];
+        if (alphaNum != nil && alphaNum.doubleValue < 0.01) continue;
+
+        id boundsObj = dict[(__bridge NSString *)kCGWindowBounds];
+        if (![boundsObj isKindOfClass:[NSDictionary class]]) continue;
+        CGRect r = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsObj, &r)) {
+            continue;
+        }
+        if (r.size.width < 8.0 || r.size.height < 8.0) continue;
+
+        double quad[4] = {
+            (double)r.origin.x,
+            (double)r.origin.y,
+            (double)r.size.width,
+            (double)r.size.height,
+        };
+        [packed appendBytes:quad length:sizeof(quad)];
+    }
+    return packed;
+}
+
+int32_t myss_mac_capture_and_begin_overlay(
+    uint32_t display_id,
+    const uint8_t *lang_tag,
+    uint64_t lang_len
+) {
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) {
+            return MYSS_MAC_ERR_NO_PERMISSION;
+        }
+        if (NSApp == nil) {
+            return MYSS_MAC_ERR_NO_APP;
+        }
+
+        /* Collect auto-snap window rects concurrently while SCScreenshotManager captures. */
+        __block NSMutableData *snaps = nil;
+        dispatch_group_t grp = dispatch_group_create();
+        dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            @autoreleasepool {
+                snaps = myss_collect_window_rects_data();
+            }
+        });
+
+        void *raw_cg = NULL;
+        double scale = 2.0;
+        int32_t cs_tag = MYSS_CS_SRGB;
+        int32_t cap_rc = myss_mac_capture_display_cgimage(display_id, &raw_cg, &scale, &cs_tag);
+        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+
+        if (cap_rc != MYSS_MAC_OK || raw_cg == NULL) {
+            return (cap_rc != MYSS_MAC_OK) ? cap_rc : MYSS_MAC_ERR_FAILED;
+        }
+
+        const double *snap_ptr = (snaps != nil && snaps.length > 0) ? (const double *)snaps.bytes : NULL;
+        uint64_t snap_f64_len = (snaps != nil) ? (uint64_t)(snaps.length / sizeof(double)) : 0u;
+        int32_t ov_rc = myss_mac_overlay_begin_cgimage(
+            raw_cg,
+            scale,
+            cs_tag,
+            snap_ptr,
+            snap_f64_len,
+            lang_tag,
+            lang_len
+        );
+        CGImageRelease((CGImageRef)raw_cg);
+        return ov_rc;
+    }
+}
+
 int32_t myss_mac_list_window_rects(uint64_t *out_token, uint64_t *out_len) {
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
         return MYSS_MAC_ERR_INVALID_ARG;
@@ -751,48 +843,8 @@ int32_t myss_mac_list_window_rects(uint64_t *out_token, uint64_t *out_len) {
     *out_len = 0u;
 
     @autoreleasepool {
-        CFArrayRef list = CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-            kCGNullWindowID
-        );
-        if (list == NULL) {
-            return MYSS_MAC_OK;
-        }
-        NSArray *windows = (__bridge_transfer NSArray *)list;
-        pid_t self_pid = getpid();
-
-        NSMutableData *packed = [NSMutableData dataWithCapacity:(windows.count * 4u * sizeof(double))];
-        for (id entry in windows) {
-            if (![entry isKindOfClass:[NSDictionary class]]) continue;
-            NSDictionary *dict = (NSDictionary *)entry;
-
-            NSNumber *pidNum = dict[(__bridge NSString *)kCGWindowOwnerPID];
-            if (pidNum != nil && (pid_t)pidNum.intValue == self_pid) continue;
-
-            NSNumber *layerNum = dict[(__bridge NSString *)kCGWindowLayer];
-            if (layerNum != nil && layerNum.intValue != 0) continue;
-
-            NSNumber *alphaNum = dict[(__bridge NSString *)kCGWindowAlpha];
-            if (alphaNum != nil && alphaNum.doubleValue < 0.01) continue;
-
-            id boundsObj = dict[(__bridge NSString *)kCGWindowBounds];
-            if (![boundsObj isKindOfClass:[NSDictionary class]]) continue;
-            CGRect r = CGRectZero;
-            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsObj, &r)) {
-                continue;
-            }
-            if (r.size.width < 8.0 || r.size.height < 8.0) continue;
-
-            double quad[4] = {
-                (double)r.origin.x,
-                (double)r.origin.y,
-                (double)r.size.width,
-                (double)r.size.height,
-            };
-            [packed appendBytes:quad length:sizeof(quad)];
-        }
-
-        if (packed.length == 0) {
+        NSMutableData *packed = myss_collect_window_rects_data();
+        if (packed == nil || packed.length == 0) {
             return MYSS_MAC_OK;
         }
         return myss_mac_buf_store_bytes(packed.bytes, (uint64_t)packed.length, out_token, out_len);

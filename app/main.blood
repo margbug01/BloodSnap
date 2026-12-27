@@ -422,22 +422,9 @@ priv fn start_area_capture(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Std
     if !ensure_permission(rt, .ScreenRecording) {
         return
     }
-    let frame = try { myss_mac.MacHost.capture_display_rgba(0u32)? } catch {
+    try { myss_mac.MacHost.capture_and_begin_overlay(0u32, lang_to_tag(lang))? } catch {
         err => {
-            log_mac_error("capture_display_rgba", err)
-            write_toast("MySs", myss_core.localize("截屏失败", lang))
-            return
-        }
-    }
-    let snaps = try { myss_mac.MacHost.list_window_rects()? } catch {
-        err => {
-            log_mac_error("list_window_rects", err)
-            []
-        }
-    }
-    try { myss_mac.MacHost.overlay_begin(frame, snaps)? } catch {
-        err => {
-            log_mac_error("overlay_begin", err)
+            log_mac_error("capture_and_begin_overlay", err)
             write_toast("MySs", myss_core.localize("无法打开截图覆盖层", lang))
         }
     }

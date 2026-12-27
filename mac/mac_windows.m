@@ -2462,6 +2462,18 @@ int32_t myss_mac_debug_render_audit(
             audit_save_window_png(sh.panel,  [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"shelf-%@.png", lang]]);
             audit_save_window_png(pg.window, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"permission-guide-%@.png", lang]]);
 
+            NSString *tbPath = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"overlay-toolbar-%@.png", lang]];
+            NSData *tbPathUtf8 = [tbPath dataUsingEncoding:NSUTF8StringEncoding];
+            NSData *langUtf8 = [lang dataUsingEncoding:NSUTF8StringEncoding];
+            if (tbPathUtf8 != nil && langUtf8 != nil) {
+                (void)myss_mac_overlay_debug_render_toolbar(
+                    (const uint8_t *)tbPathUtf8.bytes,
+                    (uint64_t)tbPathUtf8.length,
+                    (const uint8_t *)langUtf8.bytes,
+                    (uint64_t)langUtf8.length
+                );
+            }
+
             /* Close all controllers cleanly so ARC releases every object */
             sc.window.delegate = nil; [sc.window close]; sc.window = nil;
             oc.window.delegate = nil; [oc.window close]; oc.window = nil;

@@ -135,6 +135,17 @@ int32_t myss_mac_open_url(const uint8_t *url, uint64_t url_len);
 int32_t myss_mac_reveal_file(const uint8_t *path, uint64_t path_len);
 
 /* ---- ScreenCaptureKit, Window AutoSnap, ImageIO, Pasteboard, vImage Render (mac_capture.m) ---- */
+int32_t myss_mac_capture_display_cgimage(
+    uint32_t display_id,
+    void **out_cgimage,
+    double *out_scale,
+    int32_t *out_cs
+);
+int32_t myss_mac_capture_and_begin_overlay(
+    uint32_t display_id,
+    const uint8_t *lang_tag,
+    uint64_t lang_len
+);
 int32_t myss_mac_capture_display_rgba(
     uint32_t display_id,
     uint32_t *out_w,
@@ -193,6 +204,21 @@ int32_t myss_mac_render_annotations_rgba(
 );
 
 /* ---- Fullscreen Freeze Overlay & Floating Pin Window (mac_overlay.m) ---- */
+int32_t myss_mac_overlay_begin_cgimage(
+    void *cgimage_ptr,
+    double scale,
+    int32_t color_space,
+    const double *snap_rects_f64,
+    uint64_t snap_f64_len,
+    const uint8_t *lang_tag,
+    uint64_t lang_len
+);
+int32_t myss_mac_overlay_debug_render_toolbar(
+    const uint8_t *out_png_path,
+    uint64_t path_len,
+    const uint8_t *lang_tag,
+    uint64_t lang_len
+);
 int32_t myss_mac_overlay_begin(
     const uint8_t *rgba,
     uint64_t len,

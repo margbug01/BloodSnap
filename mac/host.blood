@@ -323,6 +323,8 @@ pub extern service MacSys {
         mut out_len: u64,
     ) -> i32 = "myss_mac_render_annotations_rgba"
 
+    fn capture_and_begin_overlay(display_id: u32, lang_tag: [u8]) -> i32 = "myss_mac_capture_and_begin_overlay"
+
     fn overlay_begin(
         rgba: [u8],
         w: u32,
@@ -549,6 +551,7 @@ pub service MacHost {
 
     fn render_annotations(base: myss_core.PixelBuffer, cmds: [f64]) -> myss_core.PixelBuffer fails { MacError }
 
+    fn capture_and_begin_overlay(display_id: u32, lang_tag: str) fails { MacError }
     fn overlay_begin(backdrop: myss_core.PixelBuffer, snap_rects: [myss_core.Rect]) fails { MacError }
     fn overlay_close()
     fn pin_show(img: myss_core.PixelBuffer, x: f64, y: f64) -> u32 fails { MacError }
@@ -1061,6 +1064,12 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
             scale: base.scale,
             data,
         }
+    }
+
+    fn capture_and_begin_overlay(display_id: u32, lang_tag: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.capture_and_begin_overlay(display_id, lang_tag)
+        if rc != MAC_OK { fail status_to_error(rc) }
     }
 
     fn overlay_begin(backdrop: myss_core.PixelBuffer, snap_rects: [myss_core.Rect]) fails { MacError } {
@@ -1722,6 +1731,7 @@ pub layer MacHost.Stub: MacHost {
         }
     }
 
+    fn capture_and_begin_overlay(_display_id: u32, _lang_tag: str) fails { MacError } {}
     fn overlay_begin(_backdrop: myss_core.PixelBuffer, _snap_rects: [myss_core.Rect]) fails { MacError } {}
     fn overlay_close() {}
     fn pin_show(_img: myss_core.PixelBuffer, _x: f64, _y: f64) -> u32 fails { MacError } { 1u32 }
