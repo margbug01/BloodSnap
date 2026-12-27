@@ -1,42 +1,110 @@
 namespace myss
 
+priv fn make_event(kind: u32, p1: i64, p2: i64, p3: i64, p4: i64, payload: Vec<u8>) -> myss_mac.HostEvent {
+    myss_mac.HostEvent { kind, param1: p1, param2: p2, param3: p3, param4: p4, payload: payload.clone() }
+}
+
 test "dispatch_event handles quit cleanly under Stub host" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
         let rt = runtime_new("/tmp/myss-test")
         assert rt.running
-        let quit_ev = myss_mac.HostEvent {
-            kind: myss_mac.EVENT_MENU_QUIT,
-            param1: 0i64,
-            param2: 0i64,
-            param3: 0i64,
-            param4: 0i64,
-            payload: [],
-        }
-        dispatch_event(mut rt, quit_ev)
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_MENU_QUIT, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.running
     }
 }
 
-test "dispatch_event overlay copy records capture history under Stub host" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+test "dispatch_event overlay copy updates history, shelf, and collage candidates" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
         let rt = runtime_new("/tmp/myss-test")
-        let buf = myss_core.pixel_buffer_blank(4u32, 4u32, myss_core.rgba(12u8, 34u8, 56u8, 255u8), 2.0)
-        let ev = myss_mac.HostEvent {
-            kind: myss_mac.EVENT_OVERLAY_COPY,
-            param1: 4i64,
-            param2: 4i64,
-            param3: 200i64,
-            param4: 0i64,
-            payload: buf.data,
-        }
-        dispatch_event(mut rt, ev)
+        let buf = myss_core.pixel_buffer_blank(8u32, 6u32, myss_core.rgba(12u8, 34u8, 56u8, 255u8), 2.0)
+        dispatch_event(
+            mut rt,
+            make_event(myss_mac.EVENT_OVERLAY_COPY, 8i64, 6i64, 200i64, 0i64, buf.data),
+        )
         assert myss_core.history_ring_entries(rt.history).len() == 1u64
+        assert rt.shelf.items.len() == 1u64
+        assert rt.collage_inputs.len() == 1u64
+    }
+}
+
+test "dispatch_event longshot auto/manual/stop lifecycle under Stub host" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/myss-test")
+        rt.longshot_active = true
+        rt.longshot_ctx = .Some(myss_core.scroll_context_stitcher_new(4000u32))
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_LONGSHOT_AUTO, 0i64, 0i64, 0i64, 0i64, []))
+        assert rt.longshot_auto_mode
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_LONGSHOT_MANUAL, 0i64, 0i64, 0i64, 0i64, []))
+        assert !rt.longshot_auto_mode
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_LONGSHOT_STOP, 0i64, 0i64, 0i64, 0i64, []))
+        assert !rt.longshot_active
+        assert rt.longshot_ctx is .None
+    }
+}
+
+test "dispatch_event SSE streaming chunks accumulate and strip thinking tags" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/myss-test")
+        rt.active_stream_id = 7u64
+        rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
+        let chunk = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"<think>x</think>世界\"}}]}\n\n")
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_SSE_CHUNK, 7i64, 200i64, 0i64, 0i64, chunk))
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_SSE_DONE, 7i64, 200i64, 0i64, 0i64, []))
+        assert rt.active_stream_id == 0u64
+        assert myss_core.strip_thinking_tags(rt.sse_accumulated) == "世界"
+    }
+}
+
+test "dispatch_event settings save merges dirty fields and persists JSON" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/myss-settings-test")
+        // flags=3 (auto_copy=true, login=true), fmt=1 (JPEG), lang=2 (En), quality=82
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_SETTINGS_SAVED, 3i64, 1i64, 2i64, 82i64, []))
+        assert rt.config.auto_copy_on_capture
+        assert rt.config.default_capture_format is .Jpeg
+        assert rt.config.interface_language is .En
+        assert rt.config.jpeg_quality == 82u8
+        let reloaded = load_or_default_config("/tmp/myss-settings-test")
+        assert reloaded.jpeg_quality == 82u8
+        assert reloaded.interface_language is .En
+    }
+}
+
+test "dispatch_event shelf remove updates shelf store" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/myss-shelf-test")
+        let it = myss_core.shelf_store_add(mut rt.shelf, "Shot", "/tmp/a.png", 100u32, 80u32, 1000i64)
+        assert rt.shelf.items.len() == 1u64
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_SHELF_ITEM_DELETE, it.id.to_i64(), 0i64, 0i64, 0i64, []))
+        assert rt.shelf.items.is_empty()
+    }
+}
+
+test "longshot replay self-test suite passes all 6 offline scenarios" {
+    let results = run_longshot_replay_self_test()
+    assert results.len() == 6u64
+    for i in 0..results.len() {
+        assert results[i].passed
+    }
+}
+
+test "vision prep record round-trip adapts cold vs warm timeout" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/myss-vision-prep"
+        assert load_vision_prep_record(home) is .None
+        save_vision_prep_record(home, "24D81", 12345i64, .Accurate)
+        let loaded = load_vision_prep_record(home)
+        assert loaded is .Some(_)
+        let warm_ms = myss_core.vision_request_timeout_ms(loaded, "24D81", true)
+        let cold_ms = myss_core.vision_request_timeout_ms(loaded, "25A10", true)
+        assert warm_ms == myss_core.VISION_WORKER_WARM_TIMEOUT_MS
+        assert cold_ms == myss_core.VISION_WORKER_COLD_TIMEOUT_MS
     }
 }
 
 @target(os: "macos")
 test "end-to-end native self_test passes on macOS" {
-    provide { std.sys.Stdio.Capture, myss_mac.MacSys, myss_mac.MacHost.Live } {
+    provide { std.sys.Host, myss_mac.MacSys, myss_mac.MacHost.Live } {
         let code = run_self_test()
         assert code == 0u8
     }

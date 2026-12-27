@@ -33,6 +33,9 @@ MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}" \
 strip -x "$BIN_PATH" || true
 chmod +x "$BIN_PATH"
 
+echo "==> Generating AppIcon.icns (pure C/CoreGraphics)"
+bash "$ROOT/scripts/generate-icon.sh" "$APP_DIR/Contents/Resources/AppIcon.icns"
+
 cp "$ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 
 cat > "$PLIST_PATH" <<EOF
@@ -44,6 +47,8 @@ cat > "$PLIST_PATH" <<EOF
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
     <string>$APP_NAME</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>local.myss.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -54,6 +59,17 @@ cat > "$PLIST_PATH" <<EOF
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>local.myss.app.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>myss</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -63,7 +79,7 @@ cat > "$PLIST_PATH" <<EOF
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>MySs needs screen recording permission to capture screenshots, long screenshots, and OCR regions.</string>
+    <string>MySs needs screen recording permission to capture screenshots, long screenshots, recordings, and OCR regions.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>MySs needs microphone permission to record audio during screen recording.</string>
 </dict>
@@ -95,6 +111,33 @@ if [ "$SIZE_KB" -gt "$SIZE_LIMIT_KB" ]; then
 fi
 
 echo "==> Smoke testing bundled executable"
+SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/myss-smoke.XXXXXX")"
+trap 'rm -rf "$SMOKE_DIR"' EXIT
+
 "$BIN_PATH" --version
-"$BIN_PATH" --self-test
+MYSS_VISION_WORKER_BIN="$BIN_PATH" "$BIN_PATH" --self-test
+"$BIN_PATH" --longshot-replay --self-test
+
+for LANG_TAG in zh-Hans zh-Hant en; do
+    "$BIN_PATH" --debug-render "$SMOKE_DIR/audit-$LANG_TAG" --lang "$LANG_TAG"
+done
+
+echo "==> Verifying standalone --vision-worker binary MSVW/MSVR pipe round-trip"
+perl -e '
+    my $w = 16; my $h = 16; my $len = $w * $h * 4;
+    print pack("VCCCCVVV", 0x4D535657, 1, 2, 0, 0, $w, $h, $len);
+    print "\xF0\xF4\xFA\xFF" x ($w * $h);
+' | "$BIN_PATH" --vision-worker > "$SMOKE_DIR/vision.resp"
+
+perl -e '
+    local $/; open my $fh, "<:raw", $ARGV[0] or die "open failed";
+    my $buf = <$fh>; close $fh;
+    die "response too short: " . length($buf) if length($buf) < 12;
+    my ($magic, $status, $plen) = unpack("VVV", substr($buf, 0, 12));
+    die sprintf("bad magic 0x%08X", $magic) if $magic != 0x4D535652;
+    die "non-zero worker status $status" if $status != 0;
+    die "payload length mismatch" if length($buf) != 12 + $plen;
+    print "    OK: MSVR magic=0x4D535652 status=0 payload=${plen}B\n";
+' "$SMOKE_DIR/vision.resp"
+
 echo "==> Bundle ready: $APP_DIR"
