@@ -1,0 +1,884 @@
+/// Pure Blood SparseGIF palette/diff engine, MediaClipEditPlan non-destructive timeline,
+/// and CaptureHistoryRing metadata state machine (matching MSnipCore semantics, zero FFI).
+namespace myss_core
+
+pub const SPARSE_GIF_TABLE_SIZE: u64 = 512
+pub const SPARSE_GIF_MAX_COLORS: u32 = 255
+pub const MEDIA_MIN_CLIP_DURATION: f64 = 0.12
+pub const MEDIA_MAX_GIF_OUTPUT_DURATION: f64 = 60.0
+pub const HISTORY_DEFAULT_LIMIT: u64 = 15
+pub const HISTORY_MAX_LIMIT: u64 = 200
+
+// ============================================================================
+// SparseGIF Engine (512-slot open-addressing palette + fast RGBA diff bbox)
+// ============================================================================
+
+/// 512-slot fixed open-addressing 255-color palette table for lossless opaque SparseGIF checks.
+/// Opaque RGBA pixels have alpha = 0xFF (packed u32 != 0), so 0 is the empty sentinel.
+@derive(Eq)
+pub struct PaletteTable {
+    pub slots: [u32; 512]
+    pub count: u32
+}
+
+pub fn palette_table_new() -> PaletteTable {
+    PaletteTable {
+        slots: [0u32; 512],
+        count: 0,
+    }
+}
+
+/// Inserts a non-zero packed RGBA color into the 512-slot open-addressing table.
+/// Returns false if `color == 0` or inserting would exceed the 255-color limit.
+@overflow(wrap)
+pub fn palette_table_insert(mut table: PaletteTable, color: u32) -> bool {
+    if color == 0u32 {
+        return false
+    }
+    let idx: u64 = (((color * 2_654_435_761u32) >> 23u32) & 511u32).to_u64()
+    for _ in 0u64..512u64 {
+        let existing = table.slots[idx]
+        if existing == color {
+            return true
+        }
+        if existing == 0u32 {
+            if table.count >= SPARSE_GIF_MAX_COLORS {
+                return false
+            }
+            table.slots[idx] = color
+            table.count += 1
+            return true
+        }
+        idx = (idx + 1u64) & 511u64
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn mc_pack_rgba(data: [u8], off: u64) -> u32 {
+    let r = data[off].to_u32()
+    let g = data[off + 1].to_u32()
+    let b = data[off + 2].to_u32()
+    let a = data[off + 3].to_u32()
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+priv fn mc_clamp_rect_to_buf(buf: PixelBuffer, r: IntRect) -> (u32, u32, u32, u32) {
+    if buf.width == 0 || buf.height == 0 || r.w <= 0 || r.h <= 0 {
+        return (0, 0, 0, 0)
+    }
+    let x0 = if r.x < 0 { 0u32 } else { r.x.to_u32() }
+    let y0 = if r.y < 0 { 0u32 } else { r.y.to_u32() }
+    let x1_raw = r.x + r.w
+    let y1_raw = r.y + r.h
+    if x1_raw <= 0 || y1_raw <= 0 {
+        return (0, 0, 0, 0)
+    }
+    let x1 = if x1_raw.to_u32() > buf.width { buf.width } else { x1_raw.to_u32() }
+    let y1 = if y1_raw.to_u32() > buf.height { buf.height } else { y1_raw.to_u32() }
+    if x0 >= x1 || y0 >= y1 {
+        return (0, 0, 0, 0)
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Counts unique RGBA colors inside `rect` of `buf`, capped at 256 (returns `256` as soon as
+/// a 256th distinct color is observed). Uses the 512-slot open-addressing table with zero heap allocs.
+@overflow(wrap)
+pub fn count_unique_colors_capped_256(buf: PixelBuffer, rect: IntRect) -> u32 {
+    let bounds = mc_clamp_rect_to_buf(buf, rect)
+    let x0 = bounds.0
+    let y0 = bounds.1
+    let x1 = bounds.2
+    let y1 = bounds.3
+    if x0 >= x1 || y0 >= y1 {
+        return 0
+    }
+    let table = palette_table_new()
+    let has_zero = false
+    let has_last = false
+    let last_color: u32 = 0
+    let data: [u8] = buf.data
+    let bpr = buf.bytes_per_row.to_u64()
+    let data_len = data.len()
+
+    for y in y0..y1 {
+        let row_off = y.to_u64() * bpr
+        for x in x0..x1 {
+            let off = row_off + x.to_u64() * 4
+            if off + 3 >= data_len {
+                continue
+            }
+            let c = mc_pack_rgba(data, off)
+            if has_last && c == last_color {
+                continue
+            }
+            has_last = true
+            last_color = c
+            if c == 0u32 {
+                if !has_zero {
+                    has_zero = true
+                    if table.count >= 255u32 {
+                        return 256u32
+                    }
+                }
+            } else if !palette_table_insert(mut table, c) {
+                return 256u32
+            } else if has_zero && table.count >= 255u32 {
+                return 256u32
+            }
+        }
+    }
+    let total = table.count + (if has_zero { 1u32 } else { 0u32 })
+    if total > 256u32 { 256u32 } else { total }
+}
+
+/// Strict SparseGIF color acceptance check (matching MSnip `SparseGIF.acceptsColors`):
+/// requires every pixel in `rect` to be fully opaque (`alpha == 255`) and accumulates
+/// unique colors across frames into `table`, failing once more than 255 unique colors appear.
+@overflow(wrap)
+pub fn sparse_gif_accepts_colors(
+    buf: PixelBuffer,
+    rect: IntRect,
+    mut table: PaletteTable
+) -> bool {
+    let bounds = mc_clamp_rect_to_buf(buf, rect)
+    let x0 = bounds.0
+    let y0 = bounds.1
+    let x1 = bounds.2
+    let y1 = bounds.3
+    let has_last = false
+    let last_color: u32 = 0
+    let data: [u8] = buf.data
+    let bpr = buf.bytes_per_row.to_u64()
+    let data_len = data.len()
+
+    for y in y0..y1 {
+        let row_off = y.to_u64() * bpr
+        for x in x0..x1 {
+            let off = row_off + x.to_u64() * 4
+            if off + 3 >= data_len {
+                return false
+            }
+            if data[off + 3] != 255u8 {
+                return false
+            }
+            let c = mc_pack_rgba(data, off)
+            if has_last && c == last_color {
+                continue
+            }
+            if !palette_table_insert(mut table, c) {
+                return false
+            }
+            has_last = true
+            last_color = c
+        }
+    }
+    true
+}
+
+/// Computes the tight bounding box of pixels that changed between two equal-size RGBA frames.
+/// Returns `.None` if the frames are identical or have mismatched/empty dimensions.
+@overflow(wrap)
+pub fn diff_changed_rect(prev: PixelBuffer, curr: PixelBuffer) -> Option<IntRect> {
+    if prev.width != curr.width || prev.height != curr.height || prev.width == 0 || prev.height == 0 {
+        return .None
+    }
+    let w = prev.width
+    let h = prev.height
+    let row_bytes = (w * 4).to_u64()
+    let da: [u8] = prev.data
+    let db: [u8] = curr.data
+    let bpr_a = prev.bytes_per_row.to_u64()
+    let bpr_b = curr.bytes_per_row.to_u64()
+    let len_a = da.len()
+    let len_b = db.len()
+
+    let left: i32 = w.to_i32()
+    let right: i32 = -1
+    let top: i32 = h.to_i32()
+    let bottom: i32 = -1
+
+    for y in 0u32..h {
+        let ra = y.to_u64() * bpr_a
+        let rb = y.to_u64() * bpr_b
+        if ra + row_bytes > len_a || rb + row_bytes > len_b {
+            return .None
+        }
+        // Fast row equality scan before narrowing left/right bounds.
+        let row_diff = for bx in 0u64..row_bytes {
+            if da[ra + bx] != db[rb + bx] {
+                break true
+            }
+        } else {
+            false
+        }
+        if !row_diff {
+            continue
+        }
+        let x: i32 = 0
+        while x < left {
+            let oa = ra + x.to_u64() * 4
+            let ob = rb + x.to_u64() * 4
+            if mc_pack_rgba(da, oa) != mc_pack_rgba(db, ob) {
+                break
+            }
+            x += 1
+        }
+        left = x
+        let rx: i32 = w.to_i32() - 1
+        while rx > right {
+            let oa = ra + rx.to_u64() * 4
+            let ob = rb + rx.to_u64() * 4
+            if mc_pack_rgba(da, oa) != mc_pack_rgba(db, ob) {
+                break
+            }
+            rx -= 1
+        }
+        right = rx
+        let yi = y.to_i32()
+        if yi < top { top = yi }
+        bottom = yi
+    }
+
+    if right < 0 {
+        return .None
+    }
+    .Some(IntRect {
+        x: left,
+        y: top,
+        w: right - left + 1,
+        h: bottom - top + 1,
+    })
+}
+
+/// Returns the patch rect for a SparseGIF delta frame (falling back to a 1x1 patch at `(0, 0)`
+/// for identical frames to preserve frame timing, matching MSnip `SparseGIF.difference`).
+pub fn sparse_gif_patch_rect(prev: PixelBuffer, curr: PixelBuffer) -> IntRect {
+    match diff_changed_rect(prev, curr) {
+        .Some(r) => r,
+        .None => IntRect { x: 0, y: 0, w: 1, h: 1 },
+    }
+}
+
+// ============================================================================
+// MediaClipEditPlan (trim, multi-cut segments, speed, crop, GIF cap)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum MediaFormat {
+    Mp4,
+    Gif,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaEditSpeed {
+    Half,
+    Normal,
+    Fast15,
+    Double,
+}
+
+pub fn media_speed_multiplier(speed: MediaEditSpeed) -> f64 {
+    match speed {
+        .Half => 0.5,
+        .Normal => 1.0,
+        .Fast15 => 1.5,
+        .Double => 2.0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GifExportQuality {
+    Compact,
+    Balanced,
+    Crisp,
+}
+
+pub fn gif_quality_max_long_side(q: GifExportQuality) -> u32 {
+    match q {
+        .Compact => 640,
+        .Balanced => 960,
+        .Crisp => 1280,
+    }
+}
+
+pub fn gif_quality_target_fps(q: GifExportQuality) -> u32 {
+    match q {
+        .Compact => 10,
+        .Balanced => 12,
+        .Crisp => 15,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MediaTimeRange {
+    pub start: f64
+    pub end: f64
+}
+
+pub fn media_time_range(start: f64, end: f64) -> MediaTimeRange {
+    let s = if start.is_finite() && start > 0.0 { start } else { 0.0 }
+    let e = if end.is_finite() && end > s { end } else { s }
+    MediaTimeRange { start: s, end: e }
+}
+
+pub fn media_range_duration(r: MediaTimeRange) -> f64 {
+    if r.end > r.start { r.end - r.start } else { 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GifFramePlan {
+    pub source_index: u64
+    pub delay: f64
+}
+
+@derive(Eq)
+pub struct MediaClipEditPlan {
+    pub total_duration: f64
+    pub clips: Vec<MediaTimeRange>
+    pub speed: MediaEditSpeed
+    pub mute_audio: bool
+    pub normalized_crop_rect: Option<Rect>
+    pub gif_quality: GifExportQuality
+    pub source_format: MediaFormat
+    pub output_format: MediaFormat
+}
+
+priv fn mc_min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn mc_max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn mc_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    mc_min_f64(hi, mc_max_f64(lo, v))
+}
+
+/// Validates and normalizes a normalized crop rect (`[0, 1]`), collapsing near-full rects to `.None`.
+pub fn sanitized_crop_rect(crop: Option<Rect>) -> Option<Rect> {
+    let .Some(r) = crop else { return .None }
+    if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() {
+        return .None
+    }
+    let x0 = mc_clamp_f64(r.x, 0.0, 0.92)
+    let y0 = mc_clamp_f64(r.y, 0.0, 0.92)
+    let x1 = mc_max_f64(x0 + 0.08, mc_min_f64(1.0, r.x + r.w))
+    let y1 = mc_max_f64(y0 + 0.08, mc_min_f64(1.0, r.y + r.h))
+    let clean = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    if clean.x <= 0.005 && clean.y <= 0.005 && clean.w >= 0.99 && clean.h >= 0.99 {
+        return .None
+    }
+    .Some(clean)
+}
+
+pub fn media_plan_new(
+    total_duration: f64,
+    source_format: MediaFormat,
+    output_format: MediaFormat
+) -> MediaClipEditPlan {
+    let dur = if total_duration.is_finite() && total_duration >= MEDIA_MIN_CLIP_DURATION {
+        total_duration
+    } else if total_duration.is_finite() {
+        MEDIA_MIN_CLIP_DURATION
+    } else {
+        1.0
+    }
+    let clips = Vec.with_capacity<MediaTimeRange>(4)
+    clips.push(MediaTimeRange { start: 0.0, end: dur })
+    MediaClipEditPlan {
+        total_duration: dur,
+        clips,
+        speed: .Normal,
+        mute_audio: false,
+        normalized_crop_rect: .None,
+        gif_quality: .Balanced,
+        source_format,
+        output_format,
+    }
+}
+
+pub fn media_plan_source_kept_duration(plan: MediaClipEditPlan) -> f64 {
+    let acc: f64 = 0.0
+    for c in plan.clips {
+        acc += media_range_duration(c)
+    }
+    acc
+}
+
+pub fn media_plan_output_duration(plan: MediaClipEditPlan) -> f64 {
+    let kept = media_plan_source_kept_duration(plan)
+    let raw = kept / media_speed_multiplier(plan.speed)
+    mc_max_f64(0.08, raw)
+}
+
+/// Rounds duration to 0.1s precision so UI labels and export validation match exactly.
+pub fn media_display_duration(seconds: f64) -> f64 {
+    let s = if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 }
+    (s * 10.0).round() / 10.0
+}
+
+pub fn media_plan_exceeds_gif_limit(plan: MediaClipEditPlan) -> bool {
+    plan.source_format is .Mp4
+        && plan.output_format is .Gif
+        && media_display_duration(media_plan_output_duration(plan)) > MEDIA_MAX_GIF_OUTPUT_DURATION
+}
+
+/// Maps magnetic timeline seconds (`0..source_kept_duration`) to `(clip_index, source_time)`.
+pub fn media_plan_source_position(plan: MediaClipEditPlan, timeline_sec: f64) -> (u64, f64) {
+    if plan.clips.is_empty() {
+        return (0, 0.0)
+    }
+    let kept = media_plan_source_kept_duration(plan)
+    let clamped = if timeline_sec.is_finite() { mc_clamp_f64(timeline_sec, 0.0, kept) } else { 0.0 }
+    let acc: f64 = 0.0
+    let n = plan.clips.len()
+    for i in 0u64..n {
+        let clip = plan.clips[i]
+        let dur = media_range_duration(clip)
+        let next_acc = acc + dur
+        if clamped <= next_acc + 0.0001 || i + 1 == n {
+            let off = mc_clamp_f64(clamped - acc, 0.0, dur)
+            return (i, clip.start + off)
+        }
+        acc = next_acc
+    }
+    let last = plan.clips[n - 1]
+    (n - 1, last.end)
+}
+
+/// Maps a source video timestamp back onto the magnetic timeline (returns `.None` inside cut gaps).
+pub fn media_plan_timeline_seconds(plan: MediaClipEditPlan, source_sec: f64) -> Option<f64> {
+    if plan.clips.is_empty() || !source_sec.is_finite() {
+        return .None
+    }
+    let eps = 0.02
+    let acc: f64 = 0.0
+    for clip in plan.clips {
+        if source_sec >= clip.start - eps && source_sec <= clip.end + eps {
+            let off = mc_clamp_f64(source_sec - clip.start, 0.0, media_range_duration(clip))
+            return .Some(acc + off)
+        }
+        acc += media_range_duration(clip)
+    }
+    .None
+}
+
+/// Splits the clip at `timeline_sec` into two adjacent kept segments; returns the new right clip index.
+pub fn media_plan_split(mut plan: MediaClipEditPlan, timeline_sec: f64) -> Option<u64> {
+    let mapped = media_plan_source_position(plan, timeline_sec)
+    let idx = mapped.0
+    let cut = mapped.1
+    if idx >= plan.clips.len() {
+        return .None
+    }
+    let clip = plan.clips[idx]
+    if cut - clip.start < MEDIA_MIN_CLIP_DURATION || clip.end - cut < MEDIA_MIN_CLIP_DURATION {
+        return .None
+    }
+    let next_clips = Vec.with_capacity<MediaTimeRange>(plan.clips.len() + 1)
+    for i in 0u64..plan.clips.len() {
+        if i == idx {
+            next_clips.push(MediaTimeRange { start: clip.start, end: cut })
+            next_clips.push(MediaTimeRange { start: cut, end: clip.end })
+        } else {
+            next_clips.push(plan.clips[i])
+        }
+    }
+    plan.clips = next_clips
+    .Some(idx + 1)
+}
+
+/// Deletes the clip at `index` (always keeping at least 1 segment); returns the next selected index.
+pub fn media_plan_delete_clip(mut plan: MediaClipEditPlan, index: u64) -> Option<u64> {
+    if plan.clips.len() <= 1 || index >= plan.clips.len() {
+        return .None
+    }
+    let next_clips = Vec.with_capacity<MediaTimeRange>(plan.clips.len() - 1)
+    for i in 0u64..plan.clips.len() {
+        if i != index {
+            next_clips.push(plan.clips[i])
+        }
+    }
+    plan.clips = next_clips
+    let sel = if index < plan.clips.len() { index } else { plan.clips.len() - 1 }
+    .Some(sel)
+}
+
+/// Non-destructively trims either edge of clip `index`, bounded by neighboring clips and `[0, total_duration]`.
+pub fn media_plan_trim_edge(
+    mut plan: MediaClipEditPlan,
+    index: u64,
+    is_start: bool,
+    raw_source_sec: f64
+) -> bool {
+    if index >= plan.clips.len() || !raw_source_sec.is_finite() {
+        return false
+    }
+    let clip = plan.clips[index]
+    let lo_bound = if index > 0 { plan.clips[index - 1].end } else { 0.0 }
+    let hi_bound = if index + 1 < plan.clips.len() { plan.clips[index + 1].start } else { plan.total_duration }
+    if is_start {
+        let clamped = mc_min_f64(clip.end - MEDIA_MIN_CLIP_DURATION, mc_max_f64(lo_bound, raw_source_sec))
+        if (clamped - clip.start).abs() <= 0.0005 {
+            return false
+        }
+        plan.clips[index] = MediaTimeRange { start: clamped, end: clip.end }
+        true
+    } else {
+        let clamped = mc_max_f64(clip.start + MEDIA_MIN_CLIP_DURATION, mc_min_f64(hi_bound, raw_source_sec))
+        if (clamped - clip.end).abs() <= 0.0005 {
+            return false
+        }
+        plan.clips[index] = MediaTimeRange { start: clip.start, end: clamped }
+        true
+    }
+}
+
+pub fn media_plan_set_outer_trim(mut plan: MediaClipEditPlan, start: f64, end: f64) {
+    if plan.clips.is_empty() {
+        return
+    }
+    let _ = media_plan_trim_edge(mut plan, 0, true, start)
+    let last_idx = plan.clips.len() - 1
+    let _ = media_plan_trim_edge(mut plan, last_idx, false, end)
+}
+
+pub fn media_plan_set_crop(mut plan: MediaClipEditPlan, crop: Option<Rect>) {
+    plan.normalized_crop_rect = sanitized_crop_rect(crop)
+}
+
+pub fn media_plan_has_crop(plan: MediaClipEditPlan) -> bool {
+    sanitized_crop_rect(plan.normalized_crop_rect).is_some()
+}
+
+/// Resolves pixel crop rectangle for `src_w x src_h`, optionally aligned to even dimensions for H.264/HEVC.
+pub fn media_plan_pixel_crop_rect(
+    plan: MediaClipEditPlan,
+    src_w: u32,
+    src_h: u32,
+    even_aligned: bool
+) -> IntRect {
+    let sw = if src_w < 2 { 2i32 } else { src_w.to_i32() }
+    let sh = if src_h < 2 { 2i32 } else { src_h.to_i32() }
+    let .Some(norm) = sanitized_crop_rect(plan.normalized_crop_rect) else {
+        let w = if even_aligned { let ew = sw & (~1i32); if ew < 16 { 16 } else { ew } } else { sw }
+        let h = if even_aligned { let eh = sh & (~1i32); if eh < 16 { 16 } else { eh } } else { sh }
+        return IntRect { x: 0, y: 0, w, h }
+    }
+    let x = (norm.x * sw.to_f64()).round().to_i32()
+    let y = (norm.y * sh.to_f64()).round().to_i32()
+    let w_raw = (norm.w * sw.to_f64()).round().to_i32()
+    let h_raw = (norm.h * sh.to_f64()).round().to_i32()
+    let w = if w_raw < 16 { 16 } else { w_raw }
+    let h = if h_raw < 16 { 16 } else { h_raw }
+    if even_aligned {
+        x = x & (~1i32)
+        y = y & (~1i32)
+        w = w & (~1i32)
+        h = h & (~1i32)
+        if w < 16 { w = 16 }
+        if h < 16 { h = 16 }
+    }
+    let max_x = if sw > w { sw - w } else { 0 }
+    let max_y = if sh > h { sh - h } else { 0 }
+    if x < 0 { x = 0 } else if x > max_x { x = max_x }
+    if y < 0 { y = 0 } else if y > max_y { y = max_y }
+    if w > sw - x { w = sw - x }
+    if h > sh - y { h = sh - y }
+    if even_aligned {
+        w = w & (~1i32)
+        h = h & (~1i32)
+        if w < 16 && sw >= 16 { w = 16 }
+        if h < 16 && sh >= 16 { h = 16 }
+    }
+    IntRect { x, y, w, h }
+}
+
+pub fn media_plan_is_identity_export(plan: MediaClipEditPlan) -> bool {
+    let eps = mc_max_f64(0.01, plan.total_duration * 0.005)
+    let gif_recompress = plan.source_format is .Gif && plan.output_format is .Gif && plan.gif_quality is .Compact
+    plan.source_format == plan.output_format
+        && plan.clips.len() == 1
+        && plan.clips[0].start <= eps
+        && plan.clips[0].end >= plan.total_duration - eps
+        && !media_plan_has_crop(plan)
+        && plan.speed is .Normal
+        && !plan.mute_audio
+        && !gif_recompress
+}
+
+/// Schedules kept GIF frames scaled by edit speed and coalesces sub-`min_delay` micro-frames.
+pub fn media_plan_gif_frames(
+    plan: MediaClipEditPlan,
+    frame_starts: Vec<f64>,
+    frame_delays: Vec<f64>,
+    min_delay: f64,
+    max_delay: f64
+) -> Vec<GifFramePlan> {
+    let n = if frame_starts.len() < frame_delays.len() { frame_starts.len() } else { frame_delays.len() }
+    if n == 0 || plan.clips.is_empty() {
+        return []
+    }
+    let spd = media_speed_multiplier(plan.speed)
+    let raw = Vec.with_capacity<GifFramePlan>(n)
+    for i in 0u64..n {
+        let f_start = frame_starts[i]
+        let f_dur = mc_max_f64(0.02, frame_delays[i])
+        let f_end = f_start + f_dur
+        let overlap: f64 = 0.0
+        for seg in plan.clips {
+            let lo = mc_max_f64(f_start, seg.start)
+            let hi = mc_min_f64(f_end, seg.end)
+            if hi > lo {
+                overlap += hi - lo
+            }
+        }
+        if overlap >= mc_min_f64(0.01, f_dur * 0.25) {
+            raw.push(GifFramePlan { source_index: i, delay: overlap / spd })
+        }
+    }
+    if raw.is_empty() {
+        let anchor = plan.clips[0].start
+        let best_idx: u64 = 0
+        let best_dist = (frame_starts[0] - anchor).abs()
+        for i in 1u64..n {
+            let d = (frame_starts[i] - anchor).abs()
+            if d < best_dist {
+                best_dist = d
+                best_idx = i
+            }
+        }
+        let d = mc_clamp_f64(media_plan_output_duration(plan), min_delay, max_delay)
+        return [GifFramePlan { source_index: best_idx, delay: d }]
+    }
+    let out = Vec.with_capacity<GifFramePlan>(raw.len())
+    let pending: f64 = 0.0
+    for item in raw {
+        let combined = item.delay + pending
+        if combined < min_delay && !out.is_empty() {
+            pending = combined
+        } else {
+            out.push(GifFramePlan {
+                source_index: item.source_index,
+                delay: mc_clamp_f64(combined, min_delay, max_delay),
+            })
+            pending = 0.0
+        }
+    }
+    if pending > 0.001 && !out.is_empty() {
+        let last_i = out.len() - 1
+        let last = out[last_i]
+        out[last_i] = GifFramePlan {
+            source_index: last.source_index,
+            delay: mc_min_f64(max_delay, last.delay + pending),
+        }
+    }
+    out
+}
+
+// ============================================================================
+// CaptureHistoryRing (bounded ring buffer metadata, safe eviction after commit)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct CaptureHistoryEntry {
+    pub id: u64
+    pub created_at_ms: i64
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub scale_factor: f64
+    pub planned_path: str
+    pub thumb_path: str
+    pub disk_committed: bool
+    pub is_collage: bool
+    pub kept_on_shelf: bool
+}
+
+pub struct CaptureHistoryRing {
+    pub base_dir: str
+    pub max_entries: u64
+    pub next_id: u64
+    pub pending: Vec<CaptureHistoryEntry>
+    pub committed: Vec<CaptureHistoryEntry>
+}
+
+pub fn history_clamp_limit(limit: u64) -> u64 {
+    if limit > HISTORY_MAX_LIMIT { HISTORY_MAX_LIMIT } else { limit }
+}
+
+pub fn history_ring_new(base_dir: str, max_entries: u64) -> CaptureHistoryRing {
+    CaptureHistoryRing {
+        base_dir: base_dir.clone(),
+        max_entries: history_clamp_limit(max_entries),
+        next_id: 1,
+        pending: [],
+        committed: [],
+    }
+}
+
+/// Returns true only if `entry` has already been committed to disk and is not pinned on the shelf.
+pub fn history_entry_can_evict(entry: CaptureHistoryEntry) -> bool {
+    entry.disk_committed && !entry.kept_on_shelf
+}
+
+priv fn mc_join_path(dir: str, file: str) -> str {
+    if dir.is_empty() {
+        file.clone()
+    } else if dir.ends_with("/") {
+        "$dir$file"
+    } else {
+        "$dir/$file"
+    }
+}
+
+/// Enqueues a newly captured entry in the pending queue with `disk_committed = false`.
+/// Never evicts already-committed entries until `history_ring_mark_committed` confirms disk write.
+pub fn history_ring_enqueue(
+    mut ring: CaptureHistoryRing,
+    pixel_width: u32,
+    pixel_height: u32,
+    scale_factor: f64,
+    created_at_ms: i64,
+    is_collage: bool
+) -> Option<CaptureHistoryEntry> {
+    if pixel_width == 0 || pixel_height == 0 || ring.max_entries == 0 {
+        return .None
+    }
+    let id = ring.next_id
+    ring.next_id += 1
+    let norm_scale = if scale_factor.is_finite() && scale_factor >= 1.0 { scale_factor } else { 1.0 }
+    let entry = CaptureHistoryEntry {
+        id,
+        created_at_ms,
+        pixel_width,
+        pixel_height,
+        scale_factor: norm_scale,
+        planned_path: mc_join_path(ring.base_dir, "shot-$id.png"),
+        thumb_path: mc_join_path(ring.base_dir, "thumb-$id.png"),
+        disk_committed: false,
+        is_collage,
+        kept_on_shelf: false,
+    }
+    // Insert newest at front of pending queue.
+    let next_pending = Vec.with_capacity<CaptureHistoryEntry>(ring.pending.len() + 1)
+    next_pending.push(entry.clone())
+    for item in ring.pending {
+        if next_pending.len() < ring.max_entries {
+            next_pending.push(item.clone())
+        }
+    }
+    ring.pending = next_pending
+    .Some(entry)
+}
+
+/// Marks pending entry `id` as committed on disk (`disk_committed = true`), moves it to the
+/// front of `committed`, and safely evicts committed entries beyond `max_entries`.
+/// Returns the evicted committed entries whose files may now be safely deleted (excluding shelf-kept items).
+pub fn history_ring_mark_committed(
+    mut ring: CaptureHistoryRing,
+    id: u64
+) -> Vec<CaptureHistoryEntry> {
+    let found: Option<CaptureHistoryEntry> = .None
+    let rem_pending = Vec.with_capacity<CaptureHistoryEntry>(ring.pending.len())
+    for item in ring.pending {
+        if item.id == id && found.is_none() {
+            found = .Some(CaptureHistoryEntry { disk_committed: true, ..item.clone() })
+        } else {
+            rem_pending.push(item.clone())
+        }
+    }
+    ring.pending = rem_pending
+    let .Some(committed_entry) = found else { return [] }
+
+    let next_committed = Vec.with_capacity<CaptureHistoryEntry>(ring.committed.len() + 1)
+    next_committed.push(committed_entry)
+    let evicted = Vec.new<CaptureHistoryEntry>()
+    for item in ring.committed {
+        if next_committed.len() < ring.max_entries {
+            next_committed.push(item.clone())
+        } else if history_entry_can_evict(item) {
+            evicted.push(item.clone())
+        }
+    }
+    ring.committed = next_committed
+    evicted
+}
+
+/// Discards a pending entry whose disk write failed, leaving committed entries untouched.
+pub fn history_ring_mark_failed(mut ring: CaptureHistoryRing, id: u64) -> bool {
+    let removed = false
+    let rem = Vec.with_capacity<CaptureHistoryEntry>(ring.pending.len())
+    for item in ring.pending {
+        if item.id == id && !removed {
+            removed = true
+        } else {
+            rem.push(item.clone())
+        }
+    }
+    ring.pending = rem
+    removed
+}
+
+/// Returns the visible recent entries (uncommitted pending first, followed by committed up to `max_entries`).
+pub fn history_ring_entries(ring: CaptureHistoryRing) -> Vec<CaptureHistoryEntry> {
+    if ring.max_entries == 0 {
+        return []
+    }
+    let out = Vec.with_capacity<CaptureHistoryEntry>(ring.max_entries)
+    for item in ring.pending {
+        if out.len() < ring.max_entries {
+            out.push(item.clone())
+        }
+    }
+    for item in ring.committed {
+        if out.len() < ring.max_entries {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Pins or unpins an entry on the shelf so eviction will never report its file for deletion.
+pub fn history_ring_set_shelf_kept(mut ring: CaptureHistoryRing, id: u64, kept: bool) -> bool {
+    for i in 0u64..ring.pending.len() {
+        if ring.pending[i].id == id {
+            ring.pending[i].kept_on_shelf = kept
+            return true
+        }
+    }
+    for i in 0u64..ring.committed.len() {
+        if ring.committed[i].id == id {
+            ring.committed[i].kept_on_shelf = kept
+            return true
+        }
+    }
+    false
+}
+
+/// Updates the bounded ring capacity, returning any committed entries evicted for cleanup.
+pub fn history_ring_update_max(
+    mut ring: CaptureHistoryRing,
+    new_max: u64
+) -> Vec<CaptureHistoryEntry> {
+    let clamped = history_clamp_limit(new_max)
+    ring.max_entries = clamped
+    if ring.pending.len() > clamped {
+        ring.pending.truncate(clamped)
+    }
+    let evicted = Vec.new<CaptureHistoryEntry>()
+    if ring.committed.len() > clamped {
+        let kept_list = Vec.with_capacity<CaptureHistoryEntry>(clamped)
+        for i in 0u64..ring.committed.len() {
+            if i < clamped {
+                kept_list.push(ring.committed[i].clone())
+            } else if history_entry_can_evict(ring.committed[i]) {
+                evicted.push(ring.committed[i].clone())
+            }
+        }
+        ring.committed = kept_list
+    }
+    evicted
+}

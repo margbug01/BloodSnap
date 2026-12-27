@@ -1,0 +1,947 @@
+/// Pure Blood 16-band SIMD row digest and overlap displacement search for scrolling capture.
+/// Matches MSnip's ScrollFrameDigest, ScrollOverlapVerifier, and ScrollStaticMask semantics
+/// with zero FFI and zero heap allocations in the hot row-difference path.
+namespace myss_core
+
+@derive(Eq)
+pub struct ScrollRowDigest {
+    pub luma: i32
+    pub grad: i32
+    pub stroke_density: u8
+    pub is_flat: bool
+    pub bands: [i16; 16]
+    pub chroma: [i16; 16]
+    pub energy: [i16; 16]
+}
+
+@derive(Eq)
+pub struct ScrollFrameDigest {
+    pub width: u32
+    pub height: u32
+    pub rows: Vec<ScrollRowDigest>
+}
+
+@derive(Copy, Eq, Show)
+pub struct StaticMargins {
+    pub match_top: u32
+    pub match_bottom: u32
+    pub sticky_top: u32
+    pub sticky_bottom: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowSearchStatus {
+    Found,
+    NoMove,
+    Ambiguous,
+    Missing,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RowSearch {
+    pub known_top: u32
+    pub known_bottom: u32
+    pub ignored_bands: u16
+    pub direction: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct RowSearchResult {
+    pub status: RowSearchStatus
+    pub dy: i32
+    pub best_score: f64
+    pub runner_score: f64
+    pub active_mask: u16
+    pub margins: StaticMargins
+    pub unfollowed_top: u32
+    pub unfollowed_bottom: u32
+}
+
+pub fn row_search_default() -> RowSearch {
+    RowSearch {
+        known_top: 0,
+        known_bottom: 0,
+        ignored_bands: 0,
+        direction: 0,
+    }
+}
+
+/// Width in pixels of the right-edge scrollbar zone excluded from row signatures and matching.
+pub fn scroller_zone_width(w: u32) -> u32 {
+    if w < 40 {
+        return w / 6
+    }
+    let raw = w / 18
+    let lo = if raw < 10 { 10 } else { raw }
+    if lo > 42 { 42 } else { lo }
+}
+
+@overflow(wrap)
+priv fn sd_abs_i32(x: i32) -> i32 {
+    if x < 0 { 0 - x } else { x }
+}
+
+priv fn sd_min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn sd_max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn sd_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn sd_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn sd_clamp_i16(v: i32) -> i16 {
+    if v < -32768 {
+        -32768i16
+    } else if v > 32767 {
+        32767i16
+    } else {
+        v.to_i16()
+    }
+}
+
+@overflow(wrap)
+priv fn sd_rgb_dist_at(a: [u8], off_a: u64, b: [u8], off_b: u64) -> i32 {
+    let dr = sd_abs_i32(a[off_a].to_i32() - b[off_b].to_i32())
+    let dg = sd_abs_i32(a[off_a + 1].to_i32() - b[off_b + 1].to_i32())
+    let db = sd_abs_i32(a[off_a + 2].to_i32() - b[off_b + 2].to_i32())
+    dr + dg + db
+}
+
+/// Checks whether the right-edge scrollbar zone differs between two frames.
+pub fn scroller_zone_differs(buf_a: PixelBuffer, buf_b: PixelBuffer) -> bool {
+    let w = sd_min_u32(buf_a.width, buf_b.width)
+    let h = sd_min_u32(buf_a.height, buf_b.height)
+    let zone = scroller_zone_width(w)
+    if w == 0 || h == 0 || zone == 0 {
+        return false
+    }
+    let x0 = w - zone
+    let da: [u8] = buf_a.data
+    let db: [u8] = buf_b.data
+    let bpr_a = buf_a.bytes_per_row.to_u64()
+    let bpr_b = buf_b.bytes_per_row.to_u64()
+    let y: u32 = 0
+    while y < h {
+        let row_a = y.to_u64() * bpr_a
+        let row_b = y.to_u64() * bpr_b
+        let x: u32 = x0
+        while x < w {
+            let oa = row_a + x.to_u64() * 4
+            let ob = row_b + x.to_u64() * 4
+            if oa + 3 < da.len() && ob + 3 < db.len() {
+                if sd_rgb_dist_at(da, oa, db, ob) > 12 {
+                    return true
+                }
+            }
+            x += 2
+        }
+        y += 2
+    }
+    false
+}
+
+/// Builds 16-band horizontal row digests across the frame body (excluding the right-edge scrollbar zone).
+/// When `smooth` is true, applies vertical `[1, 2, 1] / 4` anti-subpixel-jitter smoothing.
+@overflow(wrap)
+pub fn build_frame_digest(buf: PixelBuffer, smooth: bool) -> ScrollFrameDigest {
+    let w = buf.width
+    let h = buf.height
+    if w == 0 || h == 0 {
+        return ScrollFrameDigest { width: w, height: h, rows: [] }
+    }
+    let x0 = sd_min_u32(4, w / 16)
+    let zone = scroller_zone_width(w)
+    let right_limit = if w > zone { w - zone } else { w }
+    let x1 = sd_min_u32(w, sd_max_u32(x0 + 16, right_limit))
+    let span = if x1 > x0 { x1 - x0 } else { 1 }
+    let sample_x: [u32; 64] = [0u32; 64]
+    for i in 0u64..64u64 {
+        let sx = x0.to_u64() + ((2 * i + 1) * span.to_u64()) / 128
+        let clamped = if sx >= w.to_u64() { (w - 1).to_u64() } else { sx }
+        sample_x[i] = clamped.to_u32()
+    }
+
+    let data: [u8] = buf.data
+    let bpr = buf.bytes_per_row.to_u64()
+    let data_len = data.len()
+    let rows = Vec.with_capacity<ScrollRowDigest>(h.to_u64())
+
+    for y in 0u64..h.to_u64() {
+        let row_off = y * bpr
+        let bands: [i16; 16] = [0i16; 16]
+        let chroma: [i16; 16] = [0i16; 16]
+        let energy: [i16; 16] = [0i16; 16]
+        let grad_sum: i32 = 0
+        let luma_sum: i32 = 0
+        let prev_l: i32 = -1
+        let stroke_cnt: u8 = 0
+
+        for b in 0u64..16u64 {
+            let b_sum: i32 = 0
+            let c_sum: i32 = 0
+            let b_min: i32 = 1024
+            let b_max: i32 = 0
+            let base = b << 2
+            for s in 0u64..4u64 {
+                let px = sample_x[base + s].to_u64()
+                let off = row_off + px * 4
+                let r: i32 = if off + 2 < data_len { data[off].to_i32() } else { 0 }
+                let g: i32 = if off + 2 < data_len { data[off + 1].to_i32() } else { 0 }
+                let bl: i32 = if off + 2 < data_len { data[off + 2].to_i32() } else { 0 }
+                let l = r + (g << 1) + bl
+                b_sum += l
+                c_sum += (r - bl) + (g - bl)
+                luma_sum += l
+                if l < b_min { b_min = l }
+                if l > b_max { b_max = l }
+                if prev_l >= 0 {
+                    grad_sum += sd_abs_i32(l - prev_l)
+                }
+                prev_l = l
+            }
+            bands[b] = sd_clamp_i16(b_sum >> 2)
+            chroma[b] = sd_clamp_i16(c_sum >> 2)
+            let e_val = sd_clamp_i16((b_max - b_min) >> 2)
+            energy[b] = e_val
+            if e_val >= 8i16 {
+                stroke_cnt += 1
+            }
+        }
+        let grad = grad_sum / 63
+        let luma = luma_sum >> 6
+        let flat = grad < 3 && stroke_cnt == 0
+        rows.push(ScrollRowDigest {
+            luma,
+            grad,
+            stroke_density: stroke_cnt,
+            is_flat: flat,
+            bands,
+            chroma,
+            energy,
+        })
+    }
+
+    if smooth && rows.len() > 1 {
+        let prev_row = rows[0].clone()
+        let n = rows.len()
+        for y in 0u64..n {
+            let cur = rows[y].clone()
+            let next_idx = if y + 1 < n { y + 1 } else { n - 1 }
+            let nxt = rows[next_idx].clone()
+            let sm_bands: [i16; 16] = [0i16; 16]
+            let sm_chroma: [i16; 16] = [0i16; 16]
+            let sm_energy: [i16; 16] = [0i16; 16]
+            let sm_strokes: u8 = 0
+            for k in 0u64..16u64 {
+                let bv = (prev_row.bands[k].to_i32() + 2 * cur.bands[k].to_i32() + nxt.bands[k].to_i32()) >> 2
+                let cv = (prev_row.chroma[k].to_i32() + 2 * cur.chroma[k].to_i32() + nxt.chroma[k].to_i32()) >> 2
+                let mut_e = cur.energy[k]
+                let e1 = if prev_row.energy[k] > mut_e { prev_row.energy[k] } else { mut_e }
+                let e2 = if nxt.energy[k] > e1 { nxt.energy[k] } else { e1 }
+                sm_bands[k] = bv.to_i16()
+                sm_chroma[k] = cv.to_i16()
+                sm_energy[k] = e2
+                if e2 >= 8i16 {
+                    sm_strokes += 1
+                }
+            }
+            let sm_luma = (prev_row.luma + 2 * cur.luma + nxt.luma) >> 2
+            let sm_grad = (prev_row.grad + 2 * cur.grad + nxt.grad) >> 2
+            rows[y] = ScrollRowDigest {
+                luma: sm_luma,
+                grad: sm_grad,
+                stroke_density: sm_strokes,
+                is_flat: sm_grad < 3 && sm_strokes == 0,
+                bands: sm_bands,
+                chroma: sm_chroma,
+                energy: sm_energy,
+            }
+            prev_row = cur
+        }
+    }
+
+    ScrollFrameDigest { width: w, height: h, rows }
+}
+
+/// Hot SIMD masked row-difference kernel: computes 16-lane absolute band + chroma differences
+/// via `std.simd.i16x16` with optional Huber clamping (`48`) and whole-row gradient term.
+/// Performs zero heap allocations.
+@overflow(wrap)
+pub fn row_masked_diff(
+    a: ScrollRowDigest,
+    b: ScrollRowDigest,
+    active_mask: u16,
+    active_count: i32,
+    huber_clamp: bool,
+    whole_row_grad: bool
+) -> i32 {
+    let va_b = std.simd.i16x16.from_array(a.bands)
+    let vb_b = std.simd.i16x16.from_array(b.bands)
+    let diff_b = std.simd.i16x16.wrapping_sub(
+        std.simd.i16x16.max(va_b, vb_b),
+        std.simd.i16x16.min(va_b, vb_b)
+    )
+    let va_c = std.simd.i16x16.from_array(a.chroma)
+    let vb_c = std.simd.i16x16.from_array(b.chroma)
+    let diff_c = std.simd.i16x16.wrapping_sub(
+        std.simd.i16x16.max(va_c, vb_c),
+        std.simd.i16x16.min(va_c, vb_c)
+    )
+    let combined = std.simd.i16x16.to_array(std.simd.i16x16.wrapping_add(diff_b, diff_c))
+
+    let sum: i32 = 0
+    for i in 0u64..16u64 {
+        let bit: u16 = 1u16 << i.to_u16()
+        if (active_mask & bit) != 0u16 {
+            let band_err = combined[i].to_i32() / 3
+            if huber_clamp && band_err > 48 {
+                sum += 48
+            } else {
+                sum += band_err
+            }
+        }
+    }
+    let denom = if active_count < 1 { 1 } else { active_count }
+    let dg = if whole_row_grad {
+        let raw_g = sd_abs_i32(a.grad - b.grad) >> 1
+        let cap = if huber_clamp { 24 } else { 255 }
+        if raw_g > cap { cap } else { raw_g }
+    } else {
+        0
+    }
+    (sum / denom) + dg
+}
+
+/// Full unmasked row difference across all 16 horizontal bands.
+pub fn row_full_diff(a: ScrollRowDigest, b: ScrollRowDigest) -> i32 {
+    row_masked_diff(a, b, 0xFFFFu16, 16, false, true)
+}
+
+/// Returns a 16-bit mask of horizontal bands whose luma or chroma differs by more than `threshold`.
+@overflow(wrap)
+pub fn row_changed_bands(a: ScrollRowDigest, b: ScrollRowDigest, threshold: i32) -> u16 {
+    let va_b = std.simd.i16x16.from_array(a.bands)
+    let vb_b = std.simd.i16x16.from_array(b.bands)
+    let db = std.simd.i16x16.to_array(std.simd.i16x16.wrapping_sub(
+        std.simd.i16x16.max(va_b, vb_b),
+        std.simd.i16x16.min(va_b, vb_b)
+    ))
+    let va_c = std.simd.i16x16.from_array(a.chroma)
+    let vb_c = std.simd.i16x16.from_array(b.chroma)
+    let dc = std.simd.i16x16.to_array(std.simd.i16x16.wrapping_sub(
+        std.simd.i16x16.max(va_c, vb_c),
+        std.simd.i16x16.min(va_c, vb_c)
+    ))
+    let changed: u16 = 0
+    for i in 0u64..16u64 {
+        if db[i].to_i32() > threshold || dc[i].to_i32() > threshold {
+            changed |= 1u16 << i.to_u16()
+        }
+    }
+    changed
+}
+
+/// Returns true if any active horizontal band carries horizontal edge energy >= 8.
+@overflow(wrap)
+pub fn row_has_texture(r: ScrollRowDigest, mask: u16) -> bool {
+    for i in 0u64..16u64 {
+        let bit: u16 = 1u16 << i.to_u16()
+        if (mask & bit) != 0u16 && r.energy[i] >= 8i16 {
+            return true
+        }
+    }
+    false
+}
+
+/// Identifies the 16-bit mask of horizontal bands that actually changed between two frames
+/// inside `[work_top, work_bottom)`, excluding static sidebars and blank gutters.
+pub fn detect_active_bands(
+    a: ScrollFrameDigest,
+    b: ScrollFrameDigest,
+    work_top: u32,
+    work_bottom: u32
+) -> (u16, i32) {
+    let h = sd_min_u32(a.rows.len().to_u32(), b.rows.len().to_u32())
+    let top = sd_min_u32(work_top, h)
+    let bottom = sd_min_u32(work_bottom, h)
+    if bottom <= top {
+        return (0xFFFFu16, 16)
+    }
+    let span_h = bottom - top
+    let pct = (span_h * 4) / 100
+    let min_changed = if pct < 4 { 4u32 } else { pct }
+    let mask: u16 = 0
+    let count: i32 = 0
+    for i in 0u64..16u64 {
+        let changed_rows: u32 = 0
+        for y in top.to_u64()..bottom.to_u64() {
+            let db = sd_abs_i32(a.rows[y].bands[i].to_i32() - b.rows[y].bands[i].to_i32())
+            let dc = sd_abs_i32(a.rows[y].chroma[i].to_i32() - b.rows[y].chroma[i].to_i32())
+            if db > 9 || dc > 9 {
+                changed_rows += 1
+            }
+        }
+        if changed_rows >= min_changed {
+            mask |= 1u16 << i.to_u16()
+            count += 1
+        }
+    }
+    if count == 0 {
+        (0xFFFFu16, 16)
+    } else {
+        (mask, count)
+    }
+}
+
+priv fn sd_scan_static_edge(
+    a: Vec<ScrollRowDigest>,
+    b: Vec<ScrollRowDigest>,
+    height: u32,
+    from_bottom: bool
+) -> (u32, u32) {
+    let limit = (height * 30) / 100
+    let strict_span: u32 = 0
+    let strict_textured: u32 = 0
+    let total_textured: u32 = 0
+    let flicker_run: u32 = 0
+    let unconfirmed = false
+
+    for offset in 0u32..limit {
+        let y = if from_bottom { (height - 1 - offset).to_u64() } else { offset.to_u64() }
+        let changed_bits = std.u16.popcount(row_changed_bands(a[y], b[y], 10))
+        let is_tex = a[y].grad >= 3
+        if changed_bits == 0u16 && row_full_diff(a[y], b[y]) <= 6 {
+            flicker_run = 0
+            if is_tex { total_textured += 1 }
+            if unconfirmed {
+                let has_next = if from_bottom { y > 0 } else { y + 1 < height.to_u64() }
+                let fixed_edge = if has_next {
+                    let ny = if from_bottom { y - 1 } else { y + 1 }
+                    row_full_diff(a[y], a[ny]) > 6 && row_full_diff(b[y], b[ny]) > 6
+                } else {
+                    false
+                }
+                if !is_tex && !fixed_edge {
+                    continue
+                }
+                unconfirmed = false
+            }
+            strict_span = offset + 1
+            strict_textured = total_textured
+        } else if changed_bits <= 1u16 && flicker_run < 36 {
+            flicker_run += 1
+            if is_tex { total_textured += 1 }
+            unconfirmed = true
+        } else {
+            break
+        }
+    }
+
+    let sticky_span: u32 = 0
+    let sticky_textured: u32 = 0
+    let textured: u32 = 0
+    for offset in 0u32..strict_span {
+        let y = if from_bottom { (height - 1 - offset).to_u64() } else { offset.to_u64() }
+        let is_tex = a[y].grad >= 3
+        if is_tex { textured += 1 }
+        let has_next = if from_bottom { y > 0 } else { y + 1 < height.to_u64() }
+        let fixed_edge = if has_next {
+            let ny = if from_bottom { y - 1 } else { y + 1 }
+            row_full_diff(a[y], a[ny]) > 6 && row_full_diff(b[y], b[ny]) > 6
+        } else {
+            false
+        }
+        if is_tex || fixed_edge {
+            sticky_span = offset + 1
+            sticky_textured = textured
+        }
+    }
+
+    if sticky_span + 1 < strict_span {
+        let mid = (sticky_span + strict_span) / 2
+        let ref_off = strict_span + 2
+        if ref_off < height {
+            let mid_y = if from_bottom { (height - 1 - mid).to_u64() } else { mid.to_u64() }
+            let ref_y = if from_bottom { (height - 1 - ref_off).to_u64() } else { ref_off.to_u64() }
+            let blank_is_content = row_full_diff(a[mid_y], a[ref_y]) <= 3 || row_full_diff(b[mid_y], b[ref_y]) <= 3
+            if !blank_is_content {
+                sticky_span = strict_span
+                sticky_textured = strict_textured
+            }
+        } else {
+            sticky_span = strict_span
+            sticky_textured = strict_textured
+        }
+    } else {
+        sticky_span = strict_span
+        sticky_textured = strict_textured
+    }
+
+    let min_tex = sd_max_u32(3, sticky_span / 14)
+    let is_sticky = sticky_span >= 10 && sticky_textured >= min_tex
+    let sticky_out = if is_sticky { sticky_span } else { 0 }
+    (strict_span, sticky_out)
+}
+
+/// Detects top and bottom static/sticky margins from row digests alone.
+pub fn detect_static_margins_rows(
+    a: Vec<ScrollRowDigest>,
+    b: Vec<ScrollRowDigest>
+) -> StaticMargins {
+    let h = sd_min_u32(a.len().to_u32(), b.len().to_u32())
+    if h == 0 {
+        return StaticMargins { match_top: 0, match_bottom: 0, sticky_top: 0, sticky_bottom: 0 }
+    }
+    let top = sd_scan_static_edge(a, b, h, false)
+    let bot = sd_scan_static_edge(a, b, h, true)
+    StaticMargins {
+        match_top: top.0,
+        match_bottom: bot.0,
+        sticky_top: top.1,
+        sticky_bottom: bot.1,
+    }
+}
+
+priv fn sd_raw_row_unchanged(buf_a: PixelBuffer, buf_b: PixelBuffer, y: u32) -> bool {
+    let w = sd_min_u32(buf_a.width, buf_b.width)
+    let h = sd_min_u32(buf_a.height, buf_b.height)
+    if y >= h || w == 0 {
+        return false
+    }
+    let zone = scroller_zone_width(w)
+    let check_w = if w > zone { w - zone } else { w }
+    let da: [u8] = buf_a.data
+    let db: [u8] = buf_b.data
+    let row_a = y.to_u64() * buf_a.bytes_per_row.to_u64()
+    let row_b = y.to_u64() * buf_b.bytes_per_row.to_u64()
+    let x: u32 = 0
+    while x < check_w {
+        let oa = row_a + x.to_u64() * 4
+        let ob = row_b + x.to_u64() * 4
+        if oa + 2 < da.len() && ob + 2 < db.len() {
+            if sd_rgb_dist_at(da, oa, db, ob) > 3 {
+                return false
+            }
+        }
+        x += 2
+    }
+    true
+}
+
+/// Detects static/sticky top & bottom margins and refines the boundary with raw pixels
+/// to recover rows blurred by vertical `[1, 2, 1]` smoothing.
+pub fn detect_static_margins(
+    a: ScrollFrameDigest,
+    b: ScrollFrameDigest,
+    buf_a: PixelBuffer,
+    buf_b: PixelBuffer
+) -> StaticMargins {
+    let m = detect_static_margins_rows(a.rows, b.rows)
+    let h = sd_min_u32(a.height, b.height)
+    let half = h / 2
+
+    let top = m.match_top
+    if top > 0 {
+        let max_ext = top + 2
+        while top < max_ext && top < half && sd_raw_row_unchanged(buf_a, buf_b, top) {
+            top += 1
+        }
+    }
+    let bot = m.match_bottom
+    if bot > 0 {
+        let max_ext = bot + 2
+        while bot < max_ext && bot < half && sd_raw_row_unchanged(buf_a, buf_b, h - 1 - bot) {
+            bot += 1
+        }
+    }
+    let sticky_top = if m.sticky_top > 0 && m.sticky_top == m.match_top { top } else { m.sticky_top }
+    let sticky_bottom = if m.sticky_bottom > 0 && m.sticky_bottom == m.match_bottom { bot } else { m.sticky_bottom }
+    StaticMargins {
+        match_top: top,
+        match_bottom: bot,
+        sticky_top,
+        sticky_bottom,
+    }
+}
+
+/// Finds how many rows from the top or bottom edge fail to follow the body displacement `dy`,
+/// detecting frosted-glass headers, floating toolbars, or late sticky bars.
+pub fn compute_unfollowed_rows(
+    a: ScrollFrameDigest,
+    b: ScrollFrameDigest,
+    dy: i32,
+    body_top: u32,
+    body_bottom: u32,
+    mask: u16,
+    side_panel_text: bool,
+    from_bottom: bool
+) -> u32 {
+    if dy == 0 || mask == 0u16 {
+        return 0
+    }
+    let abs_dy = sd_abs_i32(dy).to_u32()
+    let h = sd_min_u32(a.rows.len().to_u32(), b.rows.len().to_u32())
+    if h == 0 || body_bottom <= body_top {
+        return 0
+    }
+    let ref_rows = if dy > 0 { a.rows } else { b.rows }
+    let cur_rows = if dy > 0 { b.rows } else { a.rows }
+    let limit = if from_bottom { h - body_top } else { body_bottom }
+    if limit <= abs_dy {
+        return 0
+    }
+    let max_scan = sd_min_u32(limit - abs_dy, (h * 32) / 100)
+    let active_cnt = std.u16.popcount(mask).to_i32()
+    let band: u32 = 0
+    let agreeing: u32 = 0
+    for y in 0u32..max_scan {
+        let row = if from_bottom { h - y - abs_dy - 1 } else { y }
+        let rc = cur_rows[row.to_u64()]
+        let ra = ref_rows[(row + abs_dy).to_u64()]
+        let same = row_masked_diff(rc, ra, mask, active_cnt, true, false) <= 6
+        let tc = if side_panel_text { row_has_texture(rc, mask) } else { rc.grad >= 3 }
+        let ta = if side_panel_text { row_has_texture(ra, mask) } else { ra.grad >= 3 }
+        if !tc && !ta {
+            if !same { band = y + 1 }
+        } else if same {
+            if tc && ta {
+                agreeing += 1
+                if agreeing >= 4 { break }
+            }
+        } else {
+            agreeing = 0
+            band = y + 1
+        }
+    }
+    band
+}
+
+priv fn sd_score_shift(
+    anchor: ScrollFrameDigest,
+    curr: ScrollFrameDigest,
+    top: i32,
+    bottom: i32,
+    dy: i32,
+    active: u16,
+    active_cnt: i32,
+    side_panel_text: bool,
+    row_step: i32
+) -> f64 {
+    let ov_lo = if dy >= 0 { top } else { top - dy }
+    let ov_hi = if dy >= 0 { bottom - dy } else { bottom }
+    if ov_hi <= ov_lo {
+        return std.f64.INFINITY
+    }
+    let sum: f64 = 0.0
+    let weight: f64 = 0.0
+    let ink: i32 = 0
+    let y = ov_lo
+    while y < ov_hi {
+        let ra = anchor.rows[(y + dy).to_u64()]
+        let rb = curr.rows[y.to_u64()]
+        let diff = row_masked_diff(ra, rb, active, active_cnt, true, !side_panel_text)
+        let ta = if side_panel_text { row_has_texture(ra, active) } else { ra.grad >= 3 }
+        let tb = if side_panel_text { row_has_texture(rb, active) } else { rb.grad >= 3 }
+        let has_ink = ta || tb
+        let w = if has_ink { 4.0 } else { 0.18 }
+        if has_ink { ink += 1 }
+        sum += diff.to_f64() * w
+        weight += w
+        y += row_step
+    }
+    let min_ink = if row_step >= 3 { 2 } else { 3 }
+    if ink < min_ink || weight <= 0.0 {
+        return std.f64.INFINITY
+    }
+    let body_h = (bottom - top).to_f64()
+    (sum / weight) * (1.0 + sd_abs_i32(dy).to_f64() / (body_h * 10.0))
+}
+
+/// Verifies that the overlap at non-zero displacement `dy` contains genuinely moved stroke rows.
+priv fn sd_verify_stroke_motion(
+    anchor: ScrollFrameDigest,
+    curr: ScrollFrameDigest,
+    top: i32,
+    bottom: i32,
+    dy: i32,
+    active: u16,
+    side_panel_text: bool
+) -> bool {
+    let ov_lo = if dy >= 0 { top } else { top - dy }
+    let ov_hi = if dy >= 0 { bottom - dy } else { bottom }
+    if ov_hi <= ov_lo {
+        return false
+    }
+    let active_cnt = std.u16.popcount(active).to_i32()
+    let matched_strokes: i32 = 0
+    let moved_strokes: i32 = 0
+    let y = ov_lo
+    while y < ov_hi {
+        let ra = anchor.rows[(y + dy).to_u64()]
+        let rb = curr.rows[y.to_u64()]
+        let has_tex = if side_panel_text {
+            row_has_texture(rb, active) && row_has_texture(ra, active)
+        } else {
+            rb.grad >= 3 && ra.grad >= 3
+        }
+        if has_tex {
+            let aligned = row_masked_diff(ra, rb, active, active_cnt, true, !side_panel_text) <= 10
+            if aligned {
+                matched_strokes += 1
+                let stationary_b = row_masked_diff(anchor.rows[y.to_u64()], rb, active, active_cnt, true, !side_panel_text)
+                let stationary_a = row_masked_diff(ra, curr.rows[(y + dy).to_u64()], active, active_cnt, true, !side_panel_text)
+                if stationary_b > 6 || stationary_a > 6 {
+                    moved_strokes += 1
+                }
+            }
+        }
+        y += 1
+    }
+    matched_strokes >= 3 && moved_strokes >= 2
+}
+
+/// Searches vertical displacement `dy` between `anchor` and `curr` (`curr.top = anchor.top + dy`).
+/// Rejects periodic patterns via best-vs-runner-up valley ratio (`runner >= best * 1.5 + 1.0`),
+/// verifies stroke-bearing overlap motion, and computes top/bottom unfollowed margins.
+pub fn find_row_displacement(
+    anchor: ScrollFrameDigest,
+    curr: ScrollFrameDigest,
+    buf_anchor: PixelBuffer,
+    buf_curr: PixelBuffer,
+    search: RowSearch
+) -> RowSearchResult {
+    let empty_margins = StaticMargins { match_top: 0, match_bottom: 0, sticky_top: 0, sticky_bottom: 0 }
+    if anchor.width != curr.width || anchor.height != curr.height || curr.rows.len() < 32 {
+        return RowSearchResult {
+            status: .Missing,
+            dy: 0,
+            best_score: std.f64.INFINITY,
+            runner_score: std.f64.INFINITY,
+            active_mask: 0xFFFFu16,
+            margins: empty_margins,
+            unfollowed_top: 0,
+            unfollowed_bottom: 0,
+        }
+    }
+
+    let h = curr.height
+    let margins = detect_static_margins(anchor, curr, buf_anchor, buf_curr)
+    let cap32 = (h * 32) / 100
+    let top = sd_min_u32(cap32, sd_max_u32(search.known_top, margins.match_top))
+    let bot_margin = sd_min_u32(cap32, sd_max_u32(search.known_bottom, margins.match_bottom))
+    let bottom = if h > bot_margin { h - bot_margin } else { 0 }
+    if bottom <= top || (bottom - top) < 24 {
+        // If margins swallowed the entire frame, check whether the whole frame is unchanged.
+        let any_diff = for y in 0u64..h.to_u64() {
+            if row_full_diff(anchor.rows[y], curr.rows[y]) > 4 {
+                break true
+            }
+        } else {
+            false
+        }
+        return RowSearchResult {
+            status: if any_diff { .Missing } else { .NoMove },
+            dy: 0,
+            best_score: if any_diff { std.f64.INFINITY } else { 0.0 },
+            runner_score: std.f64.INFINITY,
+            active_mask: 0xFFFFu16,
+            margins,
+            unfollowed_top: 0,
+            unfollowed_bottom: 0,
+        }
+    }
+
+    // Fast stationary check across the body rows (outside sticky margins and scrollbar zone).
+    let changed_in_body: u32 = 0
+    for y in top.to_u64()..bottom.to_u64() {
+        if row_full_diff(anchor.rows[y], curr.rows[y]) > 4 {
+            changed_in_body += 1
+        }
+    }
+    if changed_in_body == 0 {
+        return RowSearchResult {
+            status: .NoMove,
+            dy: 0,
+            best_score: 0.0,
+            runner_score: std.f64.INFINITY,
+            active_mask: 0xFFFFu16,
+            margins,
+            unfollowed_top: 0,
+            unfollowed_bottom: 0,
+        }
+    }
+
+    let det = detect_active_bands(anchor, curr, top, bottom)
+    let kept: u16 = det.0 & (~search.ignored_bands)
+    let active: u16 = if kept == 0u16 { det.0 } else { kept }
+    let active_cnt = std.u16.popcount(active).to_i32()
+
+    let static_textured: u32 = 0
+    let body_h = bottom - top
+    if active != 0xFFFFu16 {
+        let inactive: u16 = ~active
+        for y in top.to_u64()..bottom.to_u64() {
+            if row_has_texture(anchor.rows[y], inactive) || row_has_texture(curr.rows[y], inactive) {
+                static_textured += 1
+            }
+        }
+    }
+    let side_panel_text = static_textured * 25 >= body_h
+
+    let min_ov = sd_max_u32(16, (body_h * 12) / 100)
+    let limit = if body_h > min_ov { (body_h - min_ov).to_i32() } else { 0 }
+    if limit <= 0 {
+        return RowSearchResult {
+            status: .Missing,
+            dy: 0,
+            best_score: std.f64.INFINITY,
+            runner_score: std.f64.INFINITY,
+            active_mask: active,
+            margins,
+            unfollowed_top: 0,
+            unfollowed_bottom: 0,
+        }
+    }
+
+    let shift_lo = if search.direction > 0 { 0 } else { 0 - limit }
+    let shift_hi = if search.direction < 0 { 0 } else { limit }
+    let shift_count = (shift_hi - shift_lo + 1).to_u64()
+
+    let scores = Vec.with_capacity<f64>(shift_count)
+    for idx in 0u64..shift_count {
+        let dy = shift_lo + idx.to_i32()
+        let sc = sd_score_shift(anchor, curr, top.to_i32(), bottom.to_i32(), dy, active, active_cnt, side_panel_text, 3)
+        scores.push(sc)
+    }
+
+    let refined_shifts = Vec.with_capacity<i32>(5)
+    let best: f64 = std.f64.INFINITY
+    let runner: f64 = std.f64.INFINITY
+    let selected: i32 = 0
+
+    for _ in 0u64..5u64 {
+        let min_idx: u64 = 0
+        let min_val: f64 = std.f64.INFINITY
+        for j in 0u64..shift_count {
+            if scores[j] < min_val {
+                min_val = scores[j]
+                min_idx = j
+            }
+        }
+        if !min_val.is_finite() {
+            break
+        }
+        let sup_lo = if min_idx > 7 { min_idx - 7 } else { 0 }
+        let sup_hi = if min_idx + 7 < shift_count { min_idx + 7 } else { shift_count - 1 }
+        for j in sup_lo..=sup_hi {
+            scores[j] = std.f64.INFINITY
+        }
+
+        let center = shift_lo + min_idx.to_i32()
+        let ref_lo = sd_max_i32(shift_lo, center - 3)
+        let ref_hi = sd_min_i32(shift_hi, center + 3)
+        let local_best: f64 = std.f64.INFINITY
+        let local_dy: i32 = center
+        let cand_dy = ref_lo
+        while cand_dy <= ref_hi {
+            let sc = sd_score_shift(anchor, curr, top.to_i32(), bottom.to_i32(), cand_dy, active, active_cnt, side_panel_text, 1)
+            if sc < local_best {
+                local_best = sc
+                local_dy = cand_dy
+            }
+            cand_dy += 1
+        }
+        if !local_best.is_finite() {
+            continue
+        }
+        let dup = for prev_dy in refined_shifts {
+            if sd_abs_i32(prev_dy - local_dy) <= 2 {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            continue
+        }
+        refined_shifts.push(local_dy)
+        if local_best < best {
+            runner = best
+            best = local_best
+            selected = local_dy
+        } else if local_best < runner {
+            runner = local_best
+        }
+    }
+
+    if best <= 8.0 {
+        let distinct = !runner.is_finite() || runner >= (best * 1.5 + 1.0)
+        if !distinct {
+            return RowSearchResult {
+                status: .Ambiguous,
+                dy: selected,
+                best_score: best,
+                runner_score: runner,
+                active_mask: active,
+                margins,
+                unfollowed_top: 0,
+                unfollowed_bottom: 0,
+            }
+        }
+        if selected == 0 {
+            return RowSearchResult {
+                status: .NoMove,
+                dy: 0,
+                best_score: best,
+                runner_score: runner,
+                active_mask: active,
+                margins,
+                unfollowed_top: 0,
+                unfollowed_bottom: 0,
+            }
+        }
+        if !sd_verify_stroke_motion(anchor, curr, top.to_i32(), bottom.to_i32(), selected, active, side_panel_text) {
+            return RowSearchResult {
+                status: .Ambiguous,
+                dy: selected,
+                best_score: best,
+                runner_score: runner,
+                active_mask: active,
+                margins,
+                unfollowed_top: 0,
+                unfollowed_bottom: 0,
+            }
+        }
+        let unf_top = compute_unfollowed_rows(anchor, curr, selected, top, bottom, active, side_panel_text, false)
+        let unf_bot = compute_unfollowed_rows(anchor, curr, selected, top, bottom, active, side_panel_text, true)
+        return RowSearchResult {
+            status: .Found,
+            dy: selected,
+            best_score: best,
+            runner_score: runner,
+            active_mask: active,
+            margins,
+            unfollowed_top: unf_top,
+            unfollowed_bottom: unf_bot,
+        }
+    }
+
+    RowSearchResult {
+        status: .Missing,
+        dy: 0,
+        best_score: best,
+        runner_score: runner,
+        active_mask: active,
+        margins,
+        unfollowed_top: 0,
+        unfollowed_bottom: 0,
+    }
+}
