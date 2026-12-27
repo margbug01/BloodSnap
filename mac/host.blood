@@ -46,6 +46,7 @@ pub const EVENT_MENU_SHELF: u32 = 12u32
 pub const EVENT_MENU_HISTORY: u32 = 13u32
 pub const EVENT_MENU_SETTINGS: u32 = 14u32
 pub const EVENT_MENU_CHECK_UPDATE: u32 = 15u32
+pub const EVENT_MENU_PERMISSIONS: u32 = 16u32
 pub const EVENT_LONGSHOT_AUTO: u32 = 40u32
 pub const EVENT_LONGSHOT_MANUAL: u32 = 41u32
 pub const EVENT_LONGSHOT_UNDO: u32 = 42u32
@@ -76,6 +77,23 @@ pub const EVENT_SHELF_ITEM_DELETE: u32 = 96u32
 pub const EVENT_SHELF_CLOSED: u32 = 97u32
 pub const EVENT_HISTORY_SELECT: u32 = 100u32
 pub const EVENT_HISTORY_CLOSED: u32 = 101u32
+pub const EVENT_PERMISSION_RELAUNCH: u32 = 105u32
+pub const EVENT_PERMISSION_CLOSED: u32 = 106u32
+
+@derive(Copy, Eq, Show)
+pub enum PermissionKind {
+    All,
+    ScreenRecording,
+    Accessibility,
+    Microphone,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PermissionStatus {
+    NotDetermined,
+    Granted,
+    Denied,
+}
 
 /// Annotation command kind codes for 12-`f64` flat records in `render_annotations`.
 pub const CMD_RECT: f64 = 1.0
@@ -489,6 +507,11 @@ pub extern service MacSys {
     fn system_hotkey_conflicts(keycode: u32, modifiers: u32, mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_system_hotkey_conflicts"
     fn os_build_version(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_os_build_version"
     fn reclaim_memory() = "myss_mac_reclaim_memory"
+    fn permission_status(kind: i32) -> i32 = "myss_mac_permission_status"
+    fn permission_request(kind: i32) -> i32 = "myss_mac_permission_request"
+    fn permission_guide_show(focus_kind: i32, lang_tag: [u8]) -> i32 = "myss_mac_permission_guide_show"
+    fn permission_guide_close() = "myss_mac_permission_guide_close"
+    fn relaunch_app() -> i32 = "myss_mac_relaunch_app"
     fn debug_render_audit(out_dir: [u8], lang_tag: [u8]) -> i32 = "myss_mac_debug_render_audit"
 }
 
@@ -601,7 +624,31 @@ pub service MacHost {
     fn system_hotkey_conflicts(keycode: u32, modifiers: u32) -> Vec<str> fails { MacError }
     fn os_build_version() -> str fails { MacError }
     fn reclaim_memory()
+    fn permission_status(kind: PermissionKind) -> PermissionStatus
+    fn permission_request(kind: PermissionKind) fails { MacError }
+    fn permission_guide_show(focus: PermissionKind, lang_tag: str) fails { MacError }
+    fn permission_guide_close()
+    fn relaunch_app() fails { MacError }
     fn debug_render_audit(out_dir: str, lang_tag: str) -> i32
+}
+
+priv fn perm_kind_to_i32(kind: PermissionKind) -> i32 {
+    match kind {
+        .All => 0i32,
+        .ScreenRecording => 1i32,
+        .Accessibility => 2i32,
+        .Microphone => 3i32,
+    }
+}
+
+priv fn i32_to_perm_status(code: i32) -> PermissionStatus {
+    if code == 1i32 {
+        .Granted
+    } else if code == 0i32 {
+        .NotDetermined
+    } else {
+        .Denied
+    }
 }
 
 priv fn status_to_error(code: i32) -> MacError {
@@ -1593,6 +1640,34 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         MacSys.reclaim_memory()
     }
 
+    fn permission_status(kind: PermissionKind) -> PermissionStatus {
+        if !(std.os.target() is .MacOs) { return .Denied }
+        i32_to_perm_status(MacSys.permission_status(perm_kind_to_i32(kind)))
+    }
+
+    fn permission_request(kind: PermissionKind) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.permission_request(perm_kind_to_i32(kind))
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn permission_guide_show(focus: PermissionKind, lang_tag: str) fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.permission_guide_show(perm_kind_to_i32(focus), lang_tag)
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn permission_guide_close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.permission_guide_close()
+    }
+
+    fn relaunch_app() fails { MacError } {
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc = MacSys.relaunch_app()
+        if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
     fn debug_render_audit(out_dir: str, lang_tag: str) -> i32 {
         if !(std.os.target() is .MacOs) { return -8i32 }
         MacSys.debug_render_audit(out_dir, lang_tag)
@@ -1732,5 +1807,10 @@ pub layer MacHost.Stub: MacHost {
     fn system_hotkey_conflicts(_keycode: u32, _modifiers: u32) -> Vec<str> fails { MacError } { [] }
     fn os_build_version() -> str fails { MacError } { "27D50" }
     fn reclaim_memory() {}
+    fn permission_status(_kind: PermissionKind) -> PermissionStatus { .Granted }
+    fn permission_request(_kind: PermissionKind) fails { MacError } {}
+    fn permission_guide_show(_focus: PermissionKind, _lang_tag: str) fails { MacError } {}
+    fn permission_guide_close() {}
+    fn relaunch_app() fails { MacError } {}
     fn debug_render_audit(_out_dir: str, _lang_tag: str) -> i32 { 0i32 }
 }

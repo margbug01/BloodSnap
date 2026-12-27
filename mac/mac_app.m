@@ -401,6 +401,9 @@ void myss_mac_event_clear(void) {
 - (void)onSettings:(__unused id)sender {
     (void)myss_mac_event_push(MYSS_EVENT_MENU_SETTINGS, 0, 0, 0, 0, 0u, 0u);
 }
+- (void)onPermissions:(__unused id)sender {
+    (void)myss_mac_event_push(MYSS_EVENT_MENU_PERMISSIONS, 0, 0, 0, 0, 0u, 0u);
+}
 - (void)onCheckUpdate:(__unused id)sender {
     (void)myss_mac_event_push(MYSS_EVENT_MENU_CHECK_UPDATE, 0, 0, 0, 0, 0u, 0u);
 }
@@ -510,6 +513,12 @@ static void myss_init_app_on_main(void) {
         [menu addItem:itHistory];
 
         [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *itPerms = [[NSMenuItem alloc] initWithTitle:@"权限引导…"
+                                                         action:@selector(onPermissions:)
+                                                  keyEquivalent:@""];
+        itPerms.target = g_menu_target;
+        [menu addItem:itPerms];
 
         NSMenuItem *itSettings = [[NSMenuItem alloc] initWithTitle:@"设置…"
                                                             action:@selector(onSettings:)

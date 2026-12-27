@@ -8,6 +8,8 @@
 extern "C" {
 #endif
 
+#define MYSS_EVENT_MENU_PERMISSIONS     16u
+
 /* Additional event inbox codes for full UI suite & SSE streaming */
 #define MYSS_EVENT_SSE_CHUNK            60u
 #define MYSS_EVENT_SSE_DONE             61u
@@ -35,6 +37,19 @@ extern "C" {
 
 #define MYSS_EVENT_HISTORY_SELECT       100u
 #define MYSS_EVENT_HISTORY_CLOSED       101u
+
+#define MYSS_EVENT_PERMISSION_RELAUNCH  105u
+#define MYSS_EVENT_PERMISSION_CLOSED    106u
+
+/* Permission kinds & status codes */
+#define MYSS_PERM_ALL                   0
+#define MYSS_PERM_SCREEN_RECORDING      1
+#define MYSS_PERM_ACCESSIBILITY         2
+#define MYSS_PERM_MICROPHONE            3
+
+#define MYSS_PERM_STATUS_NOT_DETERMINED 0
+#define MYSS_PERM_STATUS_GRANTED        1
+#define MYSS_PERM_STATUS_DENIED         2
 
 /* ---- Dual-pane OCR & LiveText window + LaTeX WKWebView window ---- */
 int32_t myss_mac_ocr_window_show(
@@ -164,6 +179,17 @@ int32_t myss_mac_system_hotkey_conflicts(
 );
 int32_t myss_mac_os_build_version(uint64_t *out_token, uint64_t *out_len);
 void myss_mac_reclaim_memory(void);
+
+/* ---- Guided macOS Permission Wizard, Status Probes, Requests & Relaunch ---- */
+int32_t myss_mac_permission_status(int32_t kind);
+int32_t myss_mac_permission_request(int32_t kind);
+int32_t myss_mac_permission_guide_show(
+    int32_t focus_kind,
+    const uint8_t *lang_tag,
+    uint64_t lang_len
+);
+void myss_mac_permission_guide_close(void);
+int32_t myss_mac_relaunch_app(void);
 
 /* Offscreen UI truncation / retain-cycle / LiveText-alignment / a11y audit (--debug-render) */
 int32_t myss_mac_debug_render_audit(

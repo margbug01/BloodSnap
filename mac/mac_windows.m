@@ -79,6 +79,15 @@ static NSButton *win_make_button(NSString *title, NSString *a11yLabel, SEL sel, 
     return b;
 }
 
+static void win_activate_app(void) {
+    if (NSApp == nil) return;
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
 /* ---- Dual-Pane OCR & Custom Aspect-Fit LiveTextImageView ---- */
 
 @interface MyssLiveTextImageView : NSView
@@ -229,6 +238,7 @@ int32_t myss_mac_ocr_window_show(
         NSString *text = win_copy_utf8(text_utf8, text_len);
         MyssOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, @"Copy Text", @"Translate");
         g_ocr_ctrl = ctrl;
+        win_activate_app();
         [ctrl.window center];
         [ctrl.window makeKeyAndOrderFront:nil];
         return MYSS_MAC_OK;
@@ -903,6 +913,7 @@ int32_t myss_mac_collage_window_show(const uint8_t *preview_rgba, uint64_t previ
         NSImage *img = win_image_from_rgba(preview_rgba, preview_len, w, h);
         MyssCollageWindowController *ctrl = win_build_collage_controller(img);
         g_collage_ctrl = ctrl;
+        win_activate_app();
         [ctrl.window center];
         [ctrl.window makeKeyAndOrderFront:nil];
         return MYSS_MAC_OK;
@@ -1050,6 +1061,10 @@ void myss_mac_shelf_close(void) {
     int64_t qual = (int64_t)llround(self.qualitySlider.doubleValue);
     myss_mac_event_push(MYSS_EVENT_SETTINGS_SAVED, flags, fmt, lang, qual, 0, 0);
 }
+- (void)onOpenPermissions:(id)sender {
+    (void)sender;
+    myss_mac_event_push(MYSS_EVENT_MENU_PERMISSIONS, 0, 0, 0, 0, 0, 0);
+}
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     myss_mac_event_push(MYSS_EVENT_SETTINGS_CLOSED, 0, 0, 0, 0, 0, 0);
@@ -1117,6 +1132,9 @@ static MyssSettingsWindowController *win_build_settings_controller(NSString *lan
     copyChk.frame = NSMakeRect(20, 164, 340, 24);
     copyChk.accessibilityLabel = copyChk.title;
     [v1 addSubview:copyChk];
+
+    NSString *permBtnTitle = isEn ? @"Open Permission Guide..." : (isHant ? @"開啟權限引導…" : @"打开权限引导…");
+    [v1 addSubview:win_make_button(permBtnTitle, permBtnTitle, @selector(onOpenPermissions:), ctrl, NSMakeRect(20, 108, 210, 28))];
     it1.view = v1;
 
     /* Tab 2: Capture */
@@ -1214,6 +1232,7 @@ int32_t myss_mac_settings_window_show(const uint8_t *config_json, uint64_t confi
         NSString *json = win_copy_utf8(config_json, config_len);
         MyssSettingsWindowController *ctrl = win_build_settings_controller(@"zh-Hans", json);
         g_settings_ctrl = ctrl;
+        win_activate_app();
         [ctrl.window center];
         [ctrl.window makeKeyAndOrderFront:nil];
         return MYSS_MAC_OK;
@@ -1258,6 +1277,7 @@ int32_t myss_mac_history_window_show(const uint8_t *summary_utf8, uint64_t summa
         scroll.documentView = tv;
         [win.contentView addSubview:scroll];
         g_history_win = win;
+        win_activate_app();
         [win center];
         [win makeKeyAndOrderFront:nil];
         return MYSS_MAC_OK;
@@ -1453,6 +1473,527 @@ void myss_mac_reclaim_memory(void) {
     malloc_zone_pressure_relief(NULL, 0);
 }
 
+/* ---- Guided macOS Permission Wizard, Status Probes, Requests & Relaunch ---- */
+
+static void perm_open_settings_pane(NSString *anchor) {
+    if (anchor.length == 0) return;
+    NSString *urlStr = [@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:anchor];
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (url == nil) return;
+    dispatch_block_t blk = ^{
+        @autoreleasepool {
+            (void)[[NSWorkspace sharedWorkspace] openURL:url];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        blk();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), blk);
+    }
+}
+
+int32_t myss_mac_permission_status(int32_t kind) {
+    @autoreleasepool {
+        if (kind == MYSS_PERM_SCREEN_RECORDING) {
+            return CGPreflightScreenCaptureAccess() ? MYSS_PERM_STATUS_GRANTED : MYSS_PERM_STATUS_DENIED;
+        }
+        if (kind == MYSS_PERM_ACCESSIBILITY) {
+            return AXIsProcessTrusted() ? MYSS_PERM_STATUS_GRANTED : MYSS_PERM_STATUS_DENIED;
+        }
+        if (kind == MYSS_PERM_MICROPHONE) {
+            AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+            if (st == AVAuthorizationStatusAuthorized) return MYSS_PERM_STATUS_GRANTED;
+            if (st == AVAuthorizationStatusNotDetermined) return MYSS_PERM_STATUS_NOT_DETERMINED;
+            return MYSS_PERM_STATUS_DENIED;
+        }
+        if (kind == MYSS_PERM_ALL) {
+            bool ok = CGPreflightScreenCaptureAccess() && AXIsProcessTrusted();
+            return ok ? MYSS_PERM_STATUS_GRANTED : MYSS_PERM_STATUS_DENIED;
+        }
+        return MYSS_MAC_ERR_INVALID_ARG;
+    }
+}
+
+@interface MyssPermissionGuideController : NSObject <NSWindowDelegate>
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) NSImageView *headerIcon;
+@property (nonatomic, strong) NSTextField *subtitleLabel;
+@property (nonatomic, strong) NSTextField *footerHint;
+@property (nonatomic, strong) NSView *screenCard;
+@property (nonatomic, strong) NSView *axCard;
+@property (nonatomic, strong) NSView *micCard;
+@property (nonatomic, strong) NSTextField *screenStatus;
+@property (nonatomic, strong) NSTextField *axStatus;
+@property (nonatomic, strong) NSTextField *micStatus;
+@property (nonatomic, strong) NSButton *screenBtn;
+@property (nonatomic, strong) NSButton *axBtn;
+@property (nonatomic, strong) NSButton *micBtn;
+@property (nonatomic, strong) NSButton *relaunchBtn;
+@property (nonatomic, strong) NSButton *closeBtn;
+@property (nonatomic, strong) NSTimer *pollTimer;
+@property (nonatomic, assign) int32_t focusKind;
+@property (nonatomic, copy) NSString *langTag;
+- (void)refreshStatus;
+- (void)stopPolling;
+@end
+
+static MyssPermissionGuideController *g_perm_ctrl = nil;
+
+int32_t myss_mac_permission_request(int32_t kind) {
+    @autoreleasepool {
+        if (kind == MYSS_PERM_SCREEN_RECORDING) {
+            (void)CGRequestScreenCaptureAccess();
+            perm_open_settings_pane(@"Privacy_ScreenCapture");
+            return MYSS_MAC_OK;
+        }
+        if (kind == MYSS_PERM_ACCESSIBILITY) {
+            NSDictionary *opts = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES };
+            (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+            perm_open_settings_pane(@"Privacy_Accessibility");
+            return MYSS_MAC_OK;
+        }
+        if (kind == MYSS_PERM_MICROPHONE) {
+            AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+            if (st == AVAuthorizationStatusNotDetermined) {
+                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+                    (void)granted;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        @autoreleasepool {
+                            if (g_perm_ctrl != nil) {
+                                [g_perm_ctrl refreshStatus];
+                            }
+                        }
+                    });
+                }];
+            } else if (st != AVAuthorizationStatusAuthorized) {
+                perm_open_settings_pane(@"Privacy_Microphone");
+            }
+            return MYSS_MAC_OK;
+        }
+        return MYSS_MAC_ERR_INVALID_ARG;
+    }
+}
+
+int32_t myss_mac_relaunch_app(void) {
+    @autoreleasepool {
+        NSString *bundlePath = [NSBundle mainBundle].bundleURL.path;
+        if (bundlePath.length == 0 || ![bundlePath hasSuffix:@".app"]) {
+            return MYSS_MAC_ERR_UNSUPPORTED;
+        }
+        if (![[NSFileManager defaultManager] fileExistsAtPath:bundlePath]) {
+            return MYSS_MAC_ERR_NOT_FOUND;
+        }
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+        task.arguments = @[@"-c", @"sleep 0.35 && /usr/bin/open -n \"$1\"", @"myss-relaunch", bundlePath];
+        task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+        NSError *err = nil;
+        if (![task launchAndReturnError:&err] || err != nil) {
+            return MYSS_MAC_ERR_FAILED;
+        }
+        return MYSS_MAC_OK;
+    }
+}
+
+static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
+    if (card == nil || card.layer == nil) return;
+    if (focused && !granted) {
+        card.layer.borderWidth = 1.5;
+        card.layer.borderColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.85].CGColor;
+    } else if (granted) {
+        card.layer.borderWidth = 1.0;
+        card.layer.borderColor = [[NSColor systemGreenColor] colorWithAlphaComponent:0.45].CGColor;
+    } else {
+        card.layer.borderWidth = 1.0;
+        card.layer.borderColor = [NSColor separatorColor].CGColor;
+    }
+}
+
+@implementation MyssPermissionGuideController
+
+- (void)stopPolling {
+    if (self.pollTimer != nil) {
+        [self.pollTimer invalidate];
+        self.pollTimer = nil;
+    }
+}
+
+- (void)applyStatusToLabel:(NSTextField *)lbl
+                    button:(NSButton *)btn
+                      card:(NSView *)card
+                    status:(int32_t)st
+                   focused:(BOOL)focused
+                     isMic:(BOOL)isMic {
+    BOOL isEn = [self.langTag isEqualToString:@"en"];
+    BOOL isHant = [self.langTag isEqualToString:@"zh-Hant"];
+    BOOL granted = (st == MYSS_PERM_STATUS_GRANTED);
+
+    if (granted) {
+        lbl.stringValue = isEn ? @"● Granted" : (isHant ? @"● 已授權" : @"● 已授权");
+        lbl.textColor = [NSColor systemGreenColor];
+        btn.title = isEn ? @"Enabled" : (isHant ? @"已開啟" : @"已开启");
+        btn.enabled = NO;
+        btn.keyEquivalent = @"";
+    } else if (st == MYSS_PERM_STATUS_NOT_DETERMINED && isMic) {
+        lbl.stringValue = isEn ? @"○ Not Asked" : (isHant ? @"○ 未請求" : @"○ 未请求");
+        lbl.textColor = [NSColor secondaryLabelColor];
+        btn.title = isEn ? @"Allow Access" : (isHant ? @"請求授權" : @"请求授权");
+        btn.enabled = YES;
+        btn.keyEquivalent = focused ? @"\r" : @"";
+    } else {
+        lbl.stringValue = isEn ? @"○ Not Granted" : (isHant ? @"○ 未授權" : @"○ 未授权");
+        lbl.textColor = [NSColor systemOrangeColor];
+        btn.title = isEn ? @"Open Settings" : (isHant ? @"前往設定" : @"打开设置");
+        btn.enabled = YES;
+        btn.keyEquivalent = focused ? @"\r" : @"";
+    }
+    lbl.accessibilityLabel = lbl.stringValue;
+    btn.accessibilityLabel = btn.title;
+    perm_style_card(card, focused, granted);
+}
+
+- (void)refreshStatus {
+    int32_t scr = myss_mac_permission_status(MYSS_PERM_SCREEN_RECORDING);
+    int32_t ax  = myss_mac_permission_status(MYSS_PERM_ACCESSIBILITY);
+    int32_t mic = myss_mac_permission_status(MYSS_PERM_MICROPHONE);
+
+    BOOL focusScr = (self.focusKind == MYSS_PERM_SCREEN_RECORDING) ||
+                    (self.focusKind == MYSS_PERM_ALL && scr != MYSS_PERM_STATUS_GRANTED);
+    BOOL focusAx  = (self.focusKind == MYSS_PERM_ACCESSIBILITY) ||
+                    (self.focusKind == MYSS_PERM_ALL && scr == MYSS_PERM_STATUS_GRANTED && ax != MYSS_PERM_STATUS_GRANTED);
+    BOOL focusMic = (self.focusKind == MYSS_PERM_MICROPHONE);
+
+    [self applyStatusToLabel:self.screenStatus button:self.screenBtn card:self.screenCard status:scr focused:focusScr isMic:NO];
+    [self applyStatusToLabel:self.axStatus     button:self.axBtn     card:self.axCard     status:ax  focused:focusAx  isMic:NO];
+    [self applyStatusToLabel:self.micStatus    button:self.micBtn    card:self.micCard    status:mic focused:focusMic isMic:YES];
+
+    BOOL isEn = [self.langTag isEqualToString:@"en"];
+    BOOL isHant = [self.langTag isEqualToString:@"zh-Hant"];
+    BOOL coreReady = (scr == MYSS_PERM_STATUS_GRANTED && ax == MYSS_PERM_STATUS_GRANTED);
+    if (self.headerIcon != nil) {
+        NSString *sym = coreReady ? @"checkmark.shield.fill" : @"lock.shield.fill";
+        NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Permission status"];
+        self.headerIcon.image = img;
+        self.headerIcon.contentTintColor = coreReady ? [NSColor systemGreenColor] : [NSColor controlAccentColor];
+    }
+    if (coreReady) {
+        self.footerHint.stringValue = isEn
+            ? @"Core permissions are ready. You can start using MySs."
+            : (isHant ? @"核心權限已全部就緒，可直接開始使用 MySs。" : @"核心权限已全部就绪，可直接开始使用 MySs。");
+        self.footerHint.textColor = [NSColor systemGreenColor];
+        self.closeBtn.title = isEn ? @"Done" : (isHant ? @"開始使用" : @"开始使用");
+        self.closeBtn.keyEquivalent = @"\r";
+    } else if (scr == MYSS_PERM_STATUS_GRANTED) {
+        self.closeBtn.title = isEn ? @"Done" : (isHant ? @"完成" : @"完成");
+        self.closeBtn.keyEquivalent = @"";
+    } else {
+        self.closeBtn.title = isEn ? @"Later" : (isHant ? @"稍後再說" : @"稍后再说");
+        self.closeBtn.keyEquivalent = @"";
+    }
+    self.footerHint.accessibilityLabel = self.footerHint.stringValue;
+    self.closeBtn.accessibilityLabel = self.closeBtn.title;
+}
+
+- (void)onGrantScreen:(id)sender {
+    (void)sender;
+    (void)myss_mac_permission_request(MYSS_PERM_SCREEN_RECORDING);
+    BOOL isEn = [self.langTag isEqualToString:@"en"];
+    BOOL isHant = [self.langTag isEqualToString:@"zh-Hant"];
+    self.footerHint.stringValue = isEn
+        ? @"Opened Screen Recording settings. Toggle MySs on, then click Relaunch."
+        : (isHant ? @"已開啟螢幕錄製設定。勾選 MySs 後請點擊下方「重啟 MySs」。" : @"已打开录屏与系统录音设置。勾选 MySs 后点击下方「重启 MySs」。");
+    self.footerHint.textColor = [NSColor controlAccentColor];
+    self.footerHint.accessibilityLabel = self.footerHint.stringValue;
+    [self refreshStatus];
+}
+
+- (void)onGrantAx:(id)sender {
+    (void)sender;
+    (void)myss_mac_permission_request(MYSS_PERM_ACCESSIBILITY);
+    BOOL isEn = [self.langTag isEqualToString:@"en"];
+    BOOL isHant = [self.langTag isEqualToString:@"zh-Hant"];
+    self.footerHint.stringValue = isEn
+        ? @"Opened Accessibility settings. Toggle MySs on; status updates automatically."
+        : (isHant ? @"已開啟輔助使用設定。勾選 MySs 後會自動偵測生效。" : @"已打开辅助功能设置。勾选 MySs 后状态会自动更新生效。");
+    self.footerHint.textColor = [NSColor controlAccentColor];
+    self.footerHint.accessibilityLabel = self.footerHint.stringValue;
+    [self refreshStatus];
+}
+
+- (void)onGrantMic:(id)sender {
+    (void)sender;
+    (void)myss_mac_permission_request(MYSS_PERM_MICROPHONE);
+    [self refreshStatus];
+}
+
+- (void)onRefresh:(id)sender {
+    (void)sender;
+    [self refreshStatus];
+}
+
+- (void)onRelaunch:(id)sender {
+    (void)sender;
+    myss_mac_event_push(MYSS_EVENT_PERMISSION_RELAUNCH, 0, 0, 0, 0, 0, 0);
+}
+
+- (void)onClose:(id)sender {
+    (void)sender;
+    [self stopPolling];
+    [self.window close];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    [self stopPolling];
+    myss_mac_event_push(MYSS_EVENT_PERMISSION_CLOSED, 0, 0, 0, 0, 0, 0);
+}
+
+@end
+
+static NSView *perm_build_card(
+    CGFloat y,
+    NSString *title,
+    NSString *desc,
+    NSString *tip,
+    SEL action,
+    id target,
+    NSTextField **outStatus,
+    NSButton **outBtn
+) {
+    NSView *card = [[NSView alloc] initWithFrame:NSMakeRect(20, y, 580, 86)];
+    card.wantsLayer = YES;
+    card.layer.cornerRadius = 10.0;
+    card.layer.masksToBounds = YES;
+    card.layer.backgroundColor = [NSColor controlBackgroundColor].CGColor;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = [NSColor separatorColor].CGColor;
+
+    NSTextField *tLbl = [NSTextField labelWithString:title];
+    tLbl.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
+    tLbl.frame = NSMakeRect(16, 56, 260, 20);
+    tLbl.accessibilityLabel = title;
+    [card addSubview:tLbl];
+
+    NSTextField *sLbl = [NSTextField labelWithString:@""];
+    sLbl.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    sLbl.frame = NSMakeRect(284, 57, 130, 18);
+    sLbl.accessibilityLabel = @"Permission status";
+    [card addSubview:sLbl];
+
+    NSTextField *dLbl = [NSTextField labelWithString:desc];
+    dLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+    dLbl.textColor = [NSColor secondaryLabelColor];
+    dLbl.frame = NSMakeRect(16, 33, 408, 18);
+    dLbl.accessibilityLabel = desc;
+    [card addSubview:dLbl];
+
+    NSTextField *tipLbl = [NSTextField labelWithString:tip];
+    tipLbl.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
+    tipLbl.textColor = [NSColor tertiaryLabelColor];
+    tipLbl.frame = NSMakeRect(16, 12, 408, 16);
+    tipLbl.accessibilityLabel = tip;
+    [card addSubview:tipLbl];
+
+    NSButton *btn = win_make_button(@"Open Settings", title, action, target, NSMakeRect(436, 28, 128, 30));
+    [card addSubview:btn];
+
+    if (outStatus != NULL) *outStatus = sLbl;
+    if (outBtn != NULL) *outBtn = btn;
+    return card;
+}
+
+static NSString *perm_subtitle_for_focus(int32_t focusKind, BOOL isEn, BOOL isHant) {
+    if (focusKind == MYSS_PERM_SCREEN_RECORDING) {
+        return isEn
+            ? @"Capture and OCR need Screen Recording. Click below to open Settings."
+            : (isHant ? @"截圖、錄影與辨識需要螢幕錄製權限，點擊按鈕自動開啟設定。" : @"截图、录屏与识字需要屏幕录制权限，点击按钮自动打开设置。");
+    }
+    if (focusKind == MYSS_PERM_ACCESSIBILITY) {
+        return isEn
+            ? @"Auto-scroll and text lookup need Accessibility. Click below to grant."
+            : (isHant ? @"自動捲動與劃詞翻譯需要輔助使用權限，點擊按鈕自動開啟設定。" : @"自动滚动与划词翻译需要辅助功能权限，点击按钮自动打开设置。");
+    }
+    if (focusKind == MYSS_PERM_MICROPHONE) {
+        return isEn
+            ? @"Voiceover recording needs Microphone access. Click below to allow."
+            : (isHant ? @"錄影收音需要麥克風權限，點擊按鈕直接發起系統授權。" : @"录屏收音需要麦克风权限，点击按钮直接发起系统授权。");
+    }
+    return isEn
+        ? @"Grant permissions below. Each button opens the exact Settings pane."
+        : (isHant ? @"請按需授權下方權限，點擊按鈕會自動開啟對應系統設定頁。" : @"请按需授权下方权限，点击按钮会自动打开对应系统设置页。");
+}
+
+static MyssPermissionGuideController *win_build_permission_guide_controller(int32_t focusKind, NSString *langTag) {
+    BOOL isEn = [langTag isEqualToString:@"en"];
+    BOOL isHant = [langTag isEqualToString:@"zh-Hant"];
+
+    MyssPermissionGuideController *ctrl = [[MyssPermissionGuideController alloc] init];
+    ctrl.focusKind = focusKind;
+    ctrl.langTag = langTag ?: @"zh-Hans";
+
+    NSString *winTitle = isEn ? @"MySs Permission Guide" : (isHant ? @"MySs 權限引導" : @"MySs 权限引导");
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(220, 180, 620, 464)
+                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    win.title = winTitle;
+    win.releasedWhenClosed = NO;
+    win.delegate = ctrl;
+
+    NSView *root = win.contentView;
+
+    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(22, 396, 38, 38)];
+    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+    icon.accessibilityLabel = winTitle;
+    [root addSubview:icon];
+
+    NSTextField *hdr = [NSTextField labelWithString:winTitle];
+    hdr.font = [NSFont systemFontOfSize:16.0 weight:NSFontWeightSemibold];
+    hdr.frame = NSMakeRect(70, 416, 520, 22);
+    hdr.accessibilityLabel = winTitle;
+    [root addSubview:hdr];
+
+    NSString *subText = perm_subtitle_for_focus(focusKind, isEn, isHant);
+    NSTextField *sub = [NSTextField labelWithString:subText];
+    sub.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+    sub.textColor = [NSColor secondaryLabelColor];
+    sub.frame = NSMakeRect(70, 392, 520, 18);
+    sub.accessibilityLabel = subText;
+    [root addSubview:sub];
+
+    NSTextField *scrSt = nil, *axSt = nil, *micSt = nil;
+    NSButton *scrBtn = nil, *axBtn = nil, *micBtn = nil;
+
+    NSView *c1 = perm_build_card(
+        290,
+        isEn ? @"Screen Recording (Required)" : (isHant ? @"螢幕錄製與系統音訊（必需）" : @"录屏与系统录音（必需）"),
+        isEn ? @"Area capture, fullscreen, LongShot, recording, and OCR"
+             : (isHant ? @"用於區域截圖、全螢幕、長截圖、錄影與截圖辨識" : @"用于区域截图、全屏截图、长截图、录屏与截图识字"),
+        isEn ? @"Enable MySs in Settings, then click Relaunch below"
+             : (isHant ? @"點擊右側開啟設定並勾選 MySs，再點下方重啟生效" : @"点击右侧打开设置并勾选 MySs，再点下方重启生效"),
+        @selector(onGrantScreen:), ctrl, &scrSt, &scrBtn
+    );
+    [root addSubview:c1];
+
+    NSView *c2 = perm_build_card(
+        194,
+        isEn ? @"Accessibility (Recommended)" : (isHant ? @"輔助使用（推薦）" : @"辅助功能（推荐）"),
+        isEn ? @"Auto-scroll LongShot, text selection, and in-place replace"
+             : (isHant ? @"用於長截圖自動捲動、劃詞翻譯與原地替換" : @"用于长截图自动滚动、划词翻译与原地替换"),
+        isEn ? @"Enable MySs in Settings; takes effect automatically"
+             : (isHant ? @"點擊右側開啟設定並勾選 MySs，開啟後立即生效" : @"点击右侧打开设置并勾选 MySs，开启后立即生效"),
+        @selector(onGrantAx:), ctrl, &axSt, &axBtn
+    );
+    [root addSubview:c2];
+
+    NSView *c3 = perm_build_card(
+        98,
+        isEn ? @"Microphone (Optional)" : (isHant ? @"麥克風（可選）" : @"麦克风（可选）"),
+        isEn ? @"Optional voiceover audio during screen recording"
+             : (isHant ? @"用於錄影時同步錄製麥克風人聲解說" : @"用于录屏时同步录制麦克风人声解说"),
+        isEn ? @"Click Allow when macOS prompts for microphone access"
+             : (isHant ? @"點擊右側彈出系統授權框，直接允許即可" : @"点击右侧弹出系统授权框，直接允许即可"),
+        @selector(onGrantMic:), ctrl, &micSt, &micBtn
+    );
+    [root addSubview:c3];
+
+    NSString *defaultHint = isEn
+        ? @"Status refreshes automatically while this guide is open."
+        : (isHant ? @"本視窗會自動偵測權限變化，無需手動尋找系統設定。" : @"本窗口会自动检测权限变化，无需手动查找系统设置。");
+    NSTextField *hint = [NSTextField labelWithString:defaultHint];
+    hint.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+    hint.textColor = [NSColor secondaryLabelColor];
+    hint.frame = NSMakeRect(22, 62, 576, 20);
+    hint.accessibilityLabel = defaultHint;
+    [root addSubview:hint];
+
+    NSString *refreshTitle = isEn ? @"Refresh" : (isHant ? @"重新整理" : @"刷新状态");
+    [root addSubview:win_make_button(refreshTitle, refreshTitle, @selector(onRefresh:), ctrl, NSMakeRect(20, 18, 112, 30))];
+
+    NSString *relaunchTitle = isEn ? @"Relaunch MySs" : (isHant ? @"重啟 MySs 生效" : @"重启 MySs 生效");
+    NSButton *relaunchBtn = win_make_button(relaunchTitle, relaunchTitle, @selector(onRelaunch:), ctrl, NSMakeRect(326, 18, 148, 30));
+    [root addSubview:relaunchBtn];
+
+    NSString *closeTitle = isEn ? @"Later" : (isHant ? @"稍後再說" : @"稍后再说");
+    NSButton *closeBtn = win_make_button(closeTitle, closeTitle, @selector(onClose:), ctrl, NSMakeRect(486, 18, 114, 30));
+    [root addSubview:closeBtn];
+
+    ctrl.window = win;
+    ctrl.headerIcon = icon;
+    ctrl.subtitleLabel = sub;
+    ctrl.footerHint = hint;
+    ctrl.screenCard = c1;
+    ctrl.axCard = c2;
+    ctrl.micCard = c3;
+    ctrl.screenStatus = scrSt;
+    ctrl.axStatus = axSt;
+    ctrl.micStatus = micSt;
+    ctrl.screenBtn = scrBtn;
+    ctrl.axBtn = axBtn;
+    ctrl.micBtn = micBtn;
+    ctrl.relaunchBtn = relaunchBtn;
+    ctrl.closeBtn = closeBtn;
+    [ctrl refreshStatus];
+    return ctrl;
+}
+
+int32_t myss_mac_permission_guide_show(
+    int32_t focus_kind,
+    const uint8_t *lang_tag,
+    uint64_t lang_len
+) {
+    @autoreleasepool {
+        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
+        NSString *lang = win_copy_utf8(lang_tag, lang_len);
+        if (lang.length == 0) lang = @"zh-Hans";
+
+        if (g_perm_ctrl != nil && g_perm_ctrl.window != nil) {
+            g_perm_ctrl.focusKind = focus_kind;
+            g_perm_ctrl.langTag = lang;
+            BOOL isEn = [lang isEqualToString:@"en"];
+            BOOL isHant = [lang isEqualToString:@"zh-Hant"];
+            NSString *subText = perm_subtitle_for_focus(focus_kind, isEn, isHant);
+            g_perm_ctrl.subtitleLabel.stringValue = subText;
+            g_perm_ctrl.subtitleLabel.accessibilityLabel = subText;
+            [g_perm_ctrl refreshStatus];
+            win_activate_app();
+            [g_perm_ctrl.window makeKeyAndOrderFront:nil];
+            return MYSS_MAC_OK;
+        }
+
+        MyssPermissionGuideController *ctrl = win_build_permission_guide_controller(focus_kind, lang);
+        __weak MyssPermissionGuideController *weakCtrl = ctrl;
+        ctrl.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(__unused NSTimer *timer) {
+            @autoreleasepool {
+                MyssPermissionGuideController *strongCtrl = weakCtrl;
+                if (strongCtrl == nil) return;
+                [strongCtrl refreshStatus];
+            }
+        }];
+        g_perm_ctrl = ctrl;
+        win_activate_app();
+        [ctrl.window center];
+        [ctrl.window makeKeyAndOrderFront:nil];
+        return MYSS_MAC_OK;
+    }
+}
+
+void myss_mac_permission_guide_close(void) {
+    @autoreleasepool {
+        MyssPermissionGuideController *ctrl = g_perm_ctrl;
+        g_perm_ctrl = nil;
+        if (ctrl != nil) {
+            [ctrl stopPolling];
+            ctrl.window.delegate = nil;
+            [ctrl.window orderOut:nil];
+            [ctrl.window close];
+            ctrl.window = nil;
+        }
+    }
+}
+
 /* ---- Offscreen `--debug-render` UI Auditor (Exit codes: 0=OK, 2=Truncation, 3=Leak, 4=LiveText, 6=A11y) ---- */
 
 static void audit_collect_views(NSView *root, NSMutableArray<NSView *> *out) {
@@ -1580,6 +2121,7 @@ int32_t myss_mac_debug_render_audit(
         __weak MyssTranslateWindowController *weakTrans = nil;
         __weak MyssCollageWindowController *weakCollage = nil;
         __weak MyssShelfController *weakShelf = nil;
+        __weak MyssPermissionGuideController *weakPerm = nil;
 
         @autoreleasepool {
             NSImage *ocrSample = audit_make_sample_image(360.0, 220.0, NO);
@@ -1600,6 +2142,7 @@ int32_t myss_mac_debug_render_audit(
             );
             MyssCollageWindowController *cc = win_build_collage_controller(collageSample);
             MyssShelfController *sh = win_build_shelf_controller();
+            MyssPermissionGuideController *pg = win_build_permission_guide_controller(MYSS_PERM_SCREEN_RECORDING, lang);
             for (NSUInteger s = 0; s < 3; s++) {
                 NSString *lbl = [NSString stringWithFormat:@"Shot #%lu", (unsigned long)(s + 1)];
                 NSButton *card = win_make_button(lbl, lbl, nil, nil, NSMakeRect(0, 0, 128, 62));
@@ -1613,6 +2156,7 @@ int32_t myss_mac_debug_render_audit(
             weakTrans = tc;
             weakCollage = cc;
             weakShelf = sh;
+            weakPerm = pg;
 
             /* LiveText aspect-fit check on 200x100 image inside 390x432 view */
             oc.liveView.image = [[NSImage alloc] initWithSize:NSMakeSize(200, 100)];
@@ -1632,6 +2176,7 @@ int32_t myss_mac_debug_render_audit(
             audit_collect_views(tc.panel.contentView, allViews);
             audit_collect_views(cc.window.contentView, allViews);
             audit_collect_views(sh.panel.contentView, allViews);
+            audit_collect_views(pg.window.contentView, allViews);
 
             for (NSView *v in allViews) {
                 if ([v isKindOfClass:[NSButton class]]) {
@@ -1674,6 +2219,7 @@ int32_t myss_mac_debug_render_audit(
             audit_save_window_png(tc.panel,  [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"translate-%@.png", lang]]);
             audit_save_window_png(cc.window, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"collage-%@.png", lang]]);
             audit_save_window_png(sh.panel,  [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"shelf-%@.png", lang]]);
+            audit_save_window_png(pg.window, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"permission-guide-%@.png", lang]]);
 
             /* Close all controllers cleanly so ARC releases every object */
             sc.window.delegate = nil; [sc.window close]; sc.window = nil;
@@ -1681,6 +2227,7 @@ int32_t myss_mac_debug_render_audit(
             tc.panel.delegate = nil;  [tc.panel close];  tc.panel = nil;
             cc.window.delegate = nil; [cc.window close]; cc.window = nil;
             sh.panel.delegate = nil;  [sh.panel close];  sh.panel = nil;
+            [pg stopPolling]; pg.window.delegate = nil; [pg.window close]; pg.window = nil;
         }
 
         if (weakSettings != nil) [leakIssues addObject:@"LEAK: MyssSettingsWindowController retained"];
@@ -1688,6 +2235,7 @@ int32_t myss_mac_debug_render_audit(
         if (weakTrans != nil)    [leakIssues addObject:@"LEAK: MyssTranslateWindowController retained"];
         if (weakCollage != nil)  [leakIssues addObject:@"LEAK: MyssCollageWindowController retained"];
         if (weakShelf != nil)    [leakIssues addObject:@"LEAK: MyssShelfController retained"];
+        if (weakPerm != nil)     [leakIssues addObject:@"LEAK: MyssPermissionGuideController retained"];
 
         [[truncIssues componentsJoinedByString:@"\n"]
             writeToFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"truncation-report-%@.txt", lang]]

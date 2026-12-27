@@ -137,6 +137,35 @@ priv fn write_toast(title: str, body: str) needs { myss_mac.MacHost, std.sys.Std
     }
 }
 
+priv fn lang_to_tag(lang: myss_core.InterfaceLanguage) -> str {
+    match lang {
+        .ZhHans => "zh-Hans",
+        .ZhHant => "zh-Hant",
+        .En => "en",
+    }
+}
+
+priv fn open_permission_guide(
+    rt: AppRuntime,
+    focus: myss_mac.PermissionKind,
+) needs { myss_mac.MacHost, std.sys.Stdio } {
+    let tag = lang_to_tag(rt.config.interface_language)
+    try { myss_mac.MacHost.permission_guide_show(focus, tag)? } catch {
+        err => log_mac_error("permission_guide_show", err)
+    }
+}
+
+priv fn ensure_permission(
+    rt: AppRuntime,
+    kind: myss_mac.PermissionKind,
+) -> bool needs { myss_mac.MacHost, std.sys.Stdio } {
+    if myss_mac.MacHost.permission_status(kind) is .Granted {
+        return true
+    }
+    open_permission_guide(rt, kind)
+    false
+}
+
 priv fn decode_utf8_payload(bytes: [u8]) -> str {
     (try std.text.from_utf8_slice(bytes)).ok() ?? ""
 }
@@ -366,8 +395,7 @@ priv fn handle_ocr_image(
 
 priv fn start_area_capture(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
     let lang = rt.config.interface_language
-    if !myss_mac.MacHost.has_screen_capture_permission() {
-        write_toast("MySs", myss_core.localize("请在系统设置授予屏幕录制权限", lang))
+    if !ensure_permission(rt, .ScreenRecording) {
         return
     }
     let frame = try { myss_mac.MacHost.capture_display_rgba(0u32)? } catch {
@@ -395,8 +423,7 @@ priv fn run_fullscreen_capture(
     mut rt: AppRuntime,
 ) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
     let lang = rt.config.interface_language
-    if !myss_mac.MacHost.has_screen_capture_permission() {
-        write_toast("MySs", myss_core.localize("请在系统设置授予屏幕录制权限", lang))
+    if !ensure_permission(rt, .ScreenRecording) {
         return
     }
     let frame = try { myss_mac.MacHost.capture_display_rgba(0u32)? } catch {
@@ -441,8 +468,7 @@ priv fn run_pin_clipboard(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
 
 priv fn start_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
     let lang = rt.config.interface_language
-    if !myss_mac.MacHost.has_screen_capture_permission() {
-        write_toast("MySs", myss_core.localize("请在系统设置授予屏幕录制权限", lang))
+    if !ensure_permission(rt, .ScreenRecording) {
         return
     }
     let bounds = rt.longshot_bounds
@@ -563,9 +589,7 @@ priv fn start_recording(
     mut rt: AppRuntime,
     kind: RecordOutputKind,
 ) needs { myss_mac.MacHost, std.sys.Stdio } {
-    let lang = rt.config.interface_language
-    if !myss_mac.MacHost.has_screen_capture_permission() {
-        write_toast("MySs", myss_core.localize("请在系统设置授予屏幕录制权限", lang))
+    if !ensure_permission(rt, .ScreenRecording) {
         return
     }
     let rec_dir = (try myss_mac.MacHost.rec_recovered_dir()).ok()
@@ -706,14 +730,23 @@ priv fn start_translation(
 }
 
 priv fn open_translate_for_selection(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
-    let source = if (try myss_mac.MacHost.ax_read_selection_ex()).ok() is .Some(ax) {
-        if ax.is_secure {
-            write_toast("MySs", "Protected field skipped")
-            return
+    let ax_granted = myss_mac.MacHost.permission_status(.Accessibility) is .Granted
+    let source = if ax_granted {
+        if (try myss_mac.MacHost.ax_read_selection_ex()).ok() is .Some(ax) {
+            if ax.is_secure {
+                write_toast("MySs", "Protected field skipped")
+                return
+            }
+            ax.text ?? ""
+        } else {
+            ((try myss_mac.MacHost.clipboard_read_text()).ok() ?? .None) ?? ""
         }
-        ax.text ?? ""
     } else {
         ((try myss_mac.MacHost.clipboard_read_text()).ok() ?? .None) ?? ""
+    }
+    if source.is_empty() && !ax_granted {
+        open_permission_guide(rt, .Accessibility)
+        return
     }
     let _ = try { myss_mac.MacHost.translate_window_show(source, "")? } catch {
         err => {
@@ -936,6 +969,31 @@ pub fn dispatch_event(
         }
         return
     }
+    if k == myss_mac.EVENT_MENU_PERMISSIONS {
+        open_permission_guide(rt, .All)
+        return
+    }
+    if k == myss_mac.EVENT_PERMISSION_RELAUNCH {
+        let relaunched = try {
+            myss_mac.MacHost.relaunch_app()?
+            true
+        } catch {
+            err => {
+                log_mac_error("relaunch_app", err)
+                false
+            }
+        }
+        if relaunched {
+            rt.running = false
+        } else {
+            write_toast("MySs", "请从 /Applications/MySs.app 重新打开应用")
+        }
+        return
+    }
+    if k == myss_mac.EVENT_PERMISSION_CLOSED {
+        myss_mac.MacHost.permission_guide_close()
+        return
+    }
     if k == myss_mac.EVENT_MENU_CHECK_UPDATE {
         let newer = myss_core.update_check_is_newer(APP_VERSION, APP_VERSION)
         let msg = if newer { "Update available" } else { "MySs v${APP_VERSION} is up to date" }
@@ -976,6 +1034,9 @@ pub fn dispatch_event(
 
     // LongShot preview controls
     if k == myss_mac.EVENT_LONGSHOT_AUTO {
+        if !ensure_permission(rt, .Accessibility) {
+            return
+        }
         rt.longshot_auto_mode = true
         return
     }
@@ -1179,6 +1240,9 @@ pub fn dispatch_event(
     }
     if k == myss_mac.EVENT_SELECTION_ACTION {
         myss_mac.MacHost.selection_bubble_close()
+        if !ensure_permission(rt, .Accessibility) {
+            return
+        }
         let .Some(ax) = (try myss_mac.MacHost.ax_read_selection_ex()).ok() else { return }
         if ax.is_secure {
             return
@@ -1323,6 +1387,11 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
     register_hotkey_logged(HOTKEY_TRANSLATE, KVK_ANSI_T, myss_mac.MOD_OPTION)
     register_hotkey_logged(HOTKEY_SHELF, KVK_ANSI_S, myss_mac.MOD_OPTION)
 
+    // Show the guided permission window automatically on startup when Screen Recording is missing.
+    if !(myss_mac.MacHost.permission_status(.ScreenRecording) is .Granted) {
+        open_permission_guide(rt, .ScreenRecording)
+    }
+
     while rt.running {
         let _ = try { myss_mac.MacHost.pump_events(16u32)? } catch {
             err => {
@@ -1361,6 +1430,7 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
     myss_mac.MacHost.collage_window_close()
     myss_mac.MacHost.shelf_close()
     myss_mac.MacHost.settings_window_close()
+    myss_mac.MacHost.permission_guide_close()
     myss_mac.MacHost.history_window_close()
     myss_mac.MacHost.quick_access_close()
     0u8

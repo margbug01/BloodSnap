@@ -62,12 +62,22 @@ test "parse_vision_ocr_output decodes LINE and BARCODE records" {
 }
 
 @target(os: "macos")
-test "MacHost.Live probes native macOS ABI and scale" {
+test "MacHost.Live probes native macOS ABI, scale, and silent permission status" {
     provide { MacSys, MacHost.Live } {
         assert MacHost.abi_version() == 1u32
         assert MacHost.main_screen_scale() >= 1.0
         let _ = MacHost.has_screen_capture_permission()
         let _ = MacHost.has_tcc_cdhash()
+        // Silent status probes must never trigger system modals in headless test runs.
+        let scr = MacHost.permission_status(.ScreenRecording)
+        assert scr is .Granted || scr is .Denied
+        let ax = MacHost.permission_status(.Accessibility)
+        assert ax is .Granted || ax is .Denied
+        let mic = MacHost.permission_status(.Microphone)
+        assert mic is .Granted || mic is .NotDetermined || mic is .Denied
+        // Headless test binary is not a .app bundle, so relaunch_app must refuse cleanly.
+        let relaunch = try MacHost.relaunch_app()
+        assert relaunch is .Err(MacError.Unsupported)
     }
 }
 

@@ -70,6 +70,20 @@ test "dispatch_event settings save merges dirty fields and persists JSON" {
     }
 }
 
+test "dispatch_event permission menu, relaunch, and close events work under Stub host" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/myss-perm-test")
+        assert ensure_permission(rt, .ScreenRecording)
+        assert ensure_permission(rt, .Accessibility)
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_MENU_PERMISSIONS, 0i64, 0i64, 0i64, 0i64, []))
+        assert rt.running
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_PERMISSION_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
+        assert rt.running
+        dispatch_event(mut rt, make_event(myss_mac.EVENT_PERMISSION_RELAUNCH, 0i64, 0i64, 0i64, 0i64, []))
+        assert !rt.running
+    }
+}
+
 test "dispatch_event shelf remove updates shelf store" {
     provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
         let rt = runtime_new("/tmp/myss-shelf-test")
