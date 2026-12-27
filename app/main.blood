@@ -1,18 +1,704 @@
-/// MySs entry point: pure Blood macOS screenshot, annotation, long-shot, OCR & translation tool.
+/// MySs entry point: pure-Blood rewrite of xy-tuoren/MSnip on macOS.
+/// Modes:
+///   (default)         Run menu-bar macOS app (`NSStatusItem` + Carbon hotkeys + overlay/pin/OCR)
+///   --vision-worker   Run binary `'MSVW'`/`'MSVR'` stdin/stdout OCR subprocess
+///   --ocr-file PATH   Decode PNG/JPEG file via ImageIO and run Vision OCR to stdout
+///   --self-test       Run end-to-end core + native macOS self-verification
+///   --version         Print version and native ABI info
+///   --help            Print usage
 namespace myss
+
+priv const HOTKEY_AREA_CAPTURE: u32 = 1u32
+priv const HOTKEY_FULL_CAPTURE: u32 = 2u32
+priv const HOTKEY_LONG_SHOT: u32 = 3u32
+priv const HOTKEY_PIN_CLIPBOARD: u32 = 4u32
+priv const HOTKEY_OCR_CAPTURE: u32 = 5u32
+
+// macOS Carbon virtual keycodes (HIToolbox/Events.h)
+priv const KVK_ANSI_A: u32 = 0u32
+priv const KVK_ANSI_L: u32 = 37u32
+priv const KVK_ANSI_O: u32 = 31u32
+priv const KVK_ANSI_P: u32 = 35u32
+
+priv struct AppRuntime {
+    pub config: myss_core.AppConfig
+    pub history: myss_core.CaptureHistoryRing
+    pub running: bool
+    pub next_capture_seq: u64
+}
+
+priv fn runtime_new(home: str) -> AppRuntime {
+    let hist_dir = std.path.join(home, ".cache/myss/history")
+    let cfg = myss_core.default_app_config()
+    AppRuntime {
+        config: cfg,
+        history: myss_core.history_ring_new(hist_dir, 40u64),
+        running: true,
+        next_capture_seq: 1u64,
+    }
+}
+
+priv fn load_or_default_config(home: str) -> myss_core.AppConfig needs { std.sys.Fs } {
+    let path = std.path.join(home, ".config/myss/config.json")
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return myss_core.default_app_config()
+        std.Malformed { .. } => return myss_core.default_app_config()
+    }
+    try { myss_core.decode_app_config(raw)? } catch {
+        std.json.Bad { .. } => myss_core.default_app_config()
+    }
+}
+
+priv fn log_mac_error(context: str, err: myss_mac.MacError) needs { std.sys.Stdio } {
+    let tag = std.text.show(err)
+    std.sys.Stdio.eprintln("myss[$context]: $tag")
+}
+
+priv fn write_toast(title: str, body: str) needs { myss_mac.MacHost, std.sys.Stdio } {
+    try { myss_mac.MacHost.show_toast(title, body, 2200u32)? } catch {
+        err => log_mac_error("toast", err)
+    }
+}
+
+priv fn handle_copy_image(
+    mut rt: AppRuntime,
+    img: myss_core.PixelBuffer,
+) needs { myss_mac.MacHost, std.sys.Stdio } {
+    let lang = rt.config.interface_language
+    let png = try { myss_mac.MacHost.encode_png(img)? } catch {
+        err => {
+            log_mac_error("encode_png", err)
+            write_toast("MySs", myss_core.localize("导出失败", lang))
+            return
+        }
+    }
+    let copied = try {
+        myss_mac.MacHost.clipboard_write_png(png)?
+        true
+    } catch {
+        err => {
+            log_mac_error("clipboard_write_png", err)
+            write_toast("MySs", myss_core.localize("复制失败", lang))
+            false
+        }
+    }
+    if !copied {
+        return
+    }
+    let ts = rt.next_capture_seq.to_i64() * 1000i64
+    rt.next_capture_seq += 1u64
+    let entry_opt = myss_core.history_ring_enqueue(
+        mut rt.history,
+        img.width,
+        img.height,
+        img.scale,
+        ts,
+        false,
+    )
+    if entry_opt is .Some(entry) {
+        let _ = myss_core.history_ring_mark_committed(mut rt.history, entry.id)
+    }
+    let msg = "${img.width}x${img.height} PNG"
+    write_toast(myss_core.localize("已复制截图", lang), msg)
+}
+
+priv fn handle_save_image(
+    rt: AppRuntime,
+    img: myss_core.PixelBuffer,
+) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+    let lang = rt.config.interface_language
+    let suggested = "MySs-${rt.next_capture_seq}.png"
+    let chosen = try { myss_mac.MacHost.save_panel(suggested)? } catch {
+        err => {
+            log_mac_error("save_panel", err)
+            return
+        }
+    }
+    let .Some(dest) = chosen else { return }
+    let png = try { myss_mac.MacHost.encode_png(img)? } catch {
+        err => {
+            log_mac_error("encode_png", err)
+            write_toast("MySs", myss_core.localize("导出失败", lang))
+            return
+        }
+    }
+    let ok = try {
+        std.sys.Fs.write(dest, png)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        write_toast(myss_core.localize("已保存", lang), dest)
+    } else {
+        write_toast("MySs", myss_core.localize("保存失败", lang))
+    }
+}
+
+priv fn convert_mac_ocr_to_core(res: myss_mac.VisionOcrResult) -> Vec<myss_core.OcrLineObservation> {
+    let out: Vec<myss_core.OcrLineObservation> = []
+    for i in 0..res.lines.len() {
+        let line = res.lines[i]
+        out.push(myss_core.OcrLineObservation {
+            box_norm: myss_core.rect(line.x, line.y, line.w, line.h),
+            text: line.text.clone(),
+            char_edges: [],
+        })
+    }
+    out
+}
+
+priv fn handle_ocr_image(
+    rt: AppRuntime,
+    img: myss_core.PixelBuffer,
+) needs { myss_mac.MacHost, std.sys.Stdio } {
+    let lang = rt.config.interface_language
+    let res = try { myss_mac.MacHost.vision_ocr(img, true)? } catch {
+        err => {
+            log_mac_error("vision_ocr", err)
+            write_toast("MySs", myss_core.localize("识别失败", lang))
+            return
+        }
+    }
+    let obs = convert_mac_ocr_to_core(res)
+    let formatted = myss_core.ocr_format_text(obs, .PreserveLines)
+    let pii = myss_core.detect_sensitive_pii(formatted)
+    let line_count = res.lines.len()
+    let barcode_count = res.barcodes.len()
+    if formatted.is_empty() && barcode_count == 0u64 {
+        write_toast("MySs OCR", myss_core.localize("未识别到文字", lang))
+        return
+    }
+    let copy_text = if !formatted.is_empty() {
+        formatted
+    } else {
+        res.barcodes[0u64].payload.clone()
+    }
+    try { myss_mac.MacHost.clipboard_write_text(copy_text)? } catch {
+        err => log_mac_error("clipboard_write_text", err)
+    }
+    let summary = "已复制 ${line_count} 行（二维码 ${barcode_count} / 敏感项 ${pii.len()}）"
+    write_toast("MySs OCR", summary)
+}
+
+priv fn start_area_capture(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
+    let lang = rt.config.interface_language
+    if !myss_mac.MacHost.has_screen_capture_permission() {
+        write_toast("MySs", myss_core.localize("请在系统设置授予屏幕录制权限", lang))
+        return
+    }
+    let frame = try { myss_mac.MacHost.capture_display_rgba(0u32)? } catch {
+        err => {
+            log_mac_error("capture_display_rgba", err)
+            write_toast("MySs", myss_core.localize("截屏失败", lang))
+            return
+        }
+    }
+    let snaps = try { myss_mac.MacHost.list_window_rects()? } catch {
+        err => {
+            log_mac_error("list_window_rects", err)
+            []
+        }
+    }
+    try { myss_mac.MacHost.overlay_begin(frame, snaps)? } catch {
+        err => {
+            log_mac_error("overlay_begin", err)
+            write_toast("MySs", myss_core.localize("无法打开截图覆盖层", lang))
+        }
+    }
+}
+
+priv fn run_fullscreen_capture(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
+    let lang = rt.config.interface_language
+    if !myss_mac.MacHost.has_screen_capture_permission() {
+        write_toast("MySs", myss_core.localize("请在系统设置授予屏幕录制权限", lang))
+        return
+    }
+    let frame = try { myss_mac.MacHost.capture_display_rgba(0u32)? } catch {
+        err => {
+            log_mac_error("capture_display_rgba", err)
+            write_toast("MySs", myss_core.localize("全屏截图失败", lang))
+            return
+        }
+    }
+    handle_copy_image(mut rt, frame)
+}
+
+priv fn run_pin_clipboard(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
+    let lang = rt.config.interface_language
+    let png_opt = try { myss_mac.MacHost.clipboard_read_png()? } catch {
+        err => {
+            log_mac_error("clipboard_read_png", err)
+            .None
+        }
+    }
+    let .Some(png) = png_opt else {
+        write_toast("MySs", myss_core.localize("剪贴板中没有图片", lang))
+        return
+    }
+    let img = try { myss_mac.MacHost.decode_image(png)? } catch {
+        err => {
+            log_mac_error("decode_image", err)
+            write_toast("MySs", myss_core.localize("图片解码失败", lang))
+            return
+        }
+    }
+    let _ = try { myss_mac.MacHost.pin_show(img, std.f64.NAN, std.f64.NAN)? } catch {
+        err => {
+            log_mac_error("pin_show", err)
+            write_toast("MySs", myss_core.localize("创建贴图失败", lang))
+            0u32
+        }
+    }
+}
+
+/// Dispatches a single native host event into MySs core/mac handlers.
+pub fn dispatch_event(
+    mut rt: AppRuntime,
+    ev: myss_mac.HostEvent,
+) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+    let k = ev.kind
+    if k == myss_mac.EVENT_MENU_QUIT {
+        rt.running = false
+        return
+    }
+    if k == myss_mac.EVENT_MENU_CAPTURE_AREA
+        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_AREA_CAPTURE.to_i64())
+    {
+        start_area_capture(rt)
+        return
+    }
+    if k == myss_mac.EVENT_MENU_CAPTURE_FULL
+        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_FULL_CAPTURE.to_i64())
+    {
+        run_fullscreen_capture(mut rt)
+        return
+    }
+    if k == myss_mac.EVENT_MENU_LONG_SHOT
+        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_LONG_SHOT.to_i64())
+    {
+        start_area_capture(rt)
+        return
+    }
+    if k == myss_mac.EVENT_MENU_PIN_CLIPBOARD
+        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_PIN_CLIPBOARD.to_i64())
+    {
+        run_pin_clipboard(rt)
+        return
+    }
+    if k == myss_mac.EVENT_MENU_CAPTURE_OCR
+        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_OCR_CAPTURE.to_i64())
+    {
+        start_area_capture(rt)
+        return
+    }
+    if k == myss_mac.EVENT_OVERLAY_COPY || k == myss_mac.EVENT_PIN_COPY {
+        if myss_mac.event_to_pixel_buffer(ev) is .Some(buf) {
+            handle_copy_image(mut rt, buf)
+        }
+        return
+    }
+    if k == myss_mac.EVENT_OVERLAY_SAVE || k == myss_mac.EVENT_PIN_SAVE {
+        if myss_mac.event_to_pixel_buffer(ev) is .Some(buf) {
+            handle_save_image(rt, buf)
+        }
+        return
+    }
+    if k == myss_mac.EVENT_OVERLAY_PIN {
+        if myss_mac.event_to_pixel_buffer(ev) is .Some(buf) {
+            let _ = try { myss_mac.MacHost.pin_show(buf, std.f64.NAN, std.f64.NAN)? } catch {
+                err => {
+                    log_mac_error("pin_show", err)
+                    0u32
+                }
+            }
+        }
+        return
+    }
+    if k == myss_mac.EVENT_OVERLAY_OCR || k == myss_mac.EVENT_PIN_OCR {
+        if myss_mac.event_to_pixel_buffer(ev) is .Some(buf) {
+            handle_ocr_image(rt, buf)
+        }
+        return
+    }
+}
+
+priv fn register_hotkey_logged(id: u32, keycode: u32, mods: u32) needs { myss_mac.MacHost, std.sys.Stdio } {
+    try { myss_mac.MacHost.register_hotkey(id, keycode, mods)? } catch {
+        err => log_mac_error("register_hotkey", err)
+    }
+}
+
+priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let rt = runtime_new(home)
+    rt.config = load_or_default_config(home)
+
+    let init_ok = try {
+        myss_mac.MacHost.app_init()?
+        true
+    } catch {
+        err => {
+            log_mac_error("app_init", err)
+            false
+        }
+    }
+    if !init_ok {
+        return 1u8
+    }
+
+    register_hotkey_logged(HOTKEY_AREA_CAPTURE, KVK_ANSI_A, myss_mac.MOD_OPTION)
+    register_hotkey_logged(HOTKEY_FULL_CAPTURE, KVK_ANSI_A, myss_mac.MOD_OPTION + myss_mac.MOD_SHIFT)
+    register_hotkey_logged(HOTKEY_LONG_SHOT, KVK_ANSI_L, myss_mac.MOD_OPTION)
+    register_hotkey_logged(HOTKEY_PIN_CLIPBOARD, KVK_ANSI_P, myss_mac.MOD_OPTION)
+    register_hotkey_logged(HOTKEY_OCR_CAPTURE, KVK_ANSI_O, myss_mac.MOD_OPTION)
+
+    while rt.running {
+        let _ = try { myss_mac.MacHost.pump_events(16u32)? } catch {
+            err => {
+                log_mac_error("pump_events", err)
+                0i32
+            }
+        }
+        loop () {
+            let ev_opt = try { myss_mac.MacHost.poll_event()? } catch {
+                err => {
+                    log_mac_error("poll_event", err)
+                    .None
+                }
+            }
+            let .Some(ev) = ev_opt else { break }
+            dispatch_event(mut rt, ev)
+            if !rt.running { break }
+            continue()
+        }
+    }
+
+    myss_mac.MacHost.unregister_all_hotkeys()
+    myss_mac.MacHost.overlay_close()
+    myss_mac.MacHost.pin_close_all()
+    0u8
+}
+
+/// Runs the isolated `--vision-worker` binary stdin/stdout subprocess using MSnip's
+/// `'MSVW'`/`'MSVR'` wire framing (`myss_core.decode_vision_request` / `encode_vision_response`).
+priv fn run_vision_worker() -> u8 needs { myss_mac.MacHost, std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(70000000u64)? } catch {
+        std.sys.IoError { .. } => return 2u8
+    }
+    let .Some(req) = myss_core.decode_vision_request(raw) else {
+        return 3u8
+    }
+    let img = myss_core.PixelBuffer {
+        width: req.header.width,
+        height: req.header.height,
+        bytes_per_row: req.header.bytes_per_row,
+        color_space: .Srgb,
+        scale: 1.0,
+        data: req.rgba,
+    }
+    let accurate = req.header.op is .Ocr || req.header.op is .Formula
+    let ocr_res = try { myss_mac.MacHost.vision_ocr(img, accurate)? } catch {
+        err => {
+            log_mac_error("vision_worker", err)
+            let empty = myss_core.VisionWorkerResponse {
+                observations: [],
+                barcodes: [],
+                sensitive_boxes: [],
+                barcode_items: [],
+            }
+            if myss_core.encode_vision_response(empty, 1u32) is .Some(wire) {
+                try { std.sys.Stdio.write_out(wire)? } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("myss[vision_worker]: write err failed")
+                }
+            }
+            return 4u8
+        }
+    }
+    let obs = convert_mac_ocr_to_core(ocr_res)
+    let bcs: Vec<str> = []
+    let bc_items: Vec<myss_core.DetectedBarcode> = []
+    for i in 0..ocr_res.barcodes.len() {
+        let hit = ocr_res.barcodes[i]
+        bcs.push(hit.payload.clone())
+        bc_items.push(myss_core.DetectedBarcode {
+            payload: hit.payload.clone(),
+            box_norm: myss_core.rect(0.0, 0.0, 1.0, 1.0),
+            is_qr_code: hit.symbology.contains("QR"),
+        })
+    }
+    let resp = myss_core.VisionWorkerResponse {
+        observations: obs,
+        barcodes: bcs,
+        sensitive_boxes: [],
+        barcode_items: bc_items,
+    }
+    let .Some(encoded) = myss_core.encode_vision_response(resp, 0u32) else {
+        return 5u8
+    }
+    let ok = try {
+        std.sys.Stdio.write_out(encoded)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { 0u8 } else { 6u8 }
+}
+
+priv fn run_ocr_file(path: str) -> u8 needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("myss: failed to read file: $path")
+            return 2u8
+        }
+    }
+    let img = try { myss_mac.MacHost.decode_image(raw)? } catch {
+        err => {
+            log_mac_error("decode_image", err)
+            return 3u8
+        }
+    }
+    let res = try { myss_mac.MacHost.vision_ocr(img, true)? } catch {
+        err => {
+            log_mac_error("vision_ocr", err)
+            return 4u8
+        }
+    }
+    let obs = convert_mac_ocr_to_core(res)
+    let text = myss_core.ocr_format_text(obs, .PreserveLines)
+    let _ = try { std.sys.Stdio.write_out("$text\n")? } catch {
+        std.sys.IoError { .. } => return 5u8
+    }
+    0u8
+}
+
+priv fn make_textured_page(width: u32, height: u32) -> myss_core.PixelBuffer {
+    let buf = myss_core.pixel_buffer_blank(width, height, myss_core.rgba(248u8, 248u8, 250u8, 255u8), 2.0)
+    // Paint non-periodic horizontal content rows so ScrollStitcher can lock exact displacements.
+    for y in 0..height {
+        let block = (y / 8u32)
+        let phase = (block * 37u32 + 11u32) % 13u32
+        for x in 0..width {
+            let on_band = (y % 8u32) >= 2u32 && (y % 8u32) <= 5u32
+            let in_glyph = ((x + phase * 7u32) % (17u32 + (block % 9u32))) < 7u32
+            if on_band && in_glyph {
+                let r = ((30u32 + block * 19u32) % 200u32).to_u8()
+                let g = ((40u32 + phase * 15u32) % 190u32).to_u8()
+                let b = ((70u32 + block * 11u32) % 210u32).to_u8()
+                let _ = myss_core.set_pixel(mut buf, x, y, myss_core.rgba(r, g, b, 255u8))
+            }
+        }
+    }
+    buf
+}
+
+/// End-to-end verification exercising pure Blood core + native macOS host pipeline.
+pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Stdio } {
+    // 1. Native ABI & P3 color matrix
+    let ver = myss_mac.MacHost.abi_version()
+    if ver != 1u32 {
+        std.sys.Stdio.eprintln("self-test FAIL: unexpected ABI version $ver")
+        return 11u8
+    }
+    let p3_red = myss_core.p3_to_srgb(myss_core.rgba(234u8, 51u8, 35u8, 255u8))
+    if p3_red.r < 245u8 {
+        std.sys.Stdio.eprintln("self-test FAIL: P3->sRGB transform out of range")
+        return 12u8
+    }
+
+    // 2. Document + 12-tool annotation serialization -> native CGContext + vImage blur render
+    let doc = myss_core.document_new()
+    let style = myss_core.annotation_style_default()
+    let _ = myss_core.document_add(
+        mut doc,
+        myss_core.annotation_new_box(1u64, .Rect, myss_core.rect(8.0, 8.0, 40.0, 30.0), style),
+    )
+    let _ = myss_core.document_add(
+        mut doc,
+        myss_core.annotation_new_box(2u64, .Blur, myss_core.rect(52.0, 10.0, 32.0, 28.0), style),
+    )
+    let _ = myss_core.document_add(
+        mut doc,
+        myss_core.annotation_new_segment(
+            3u64,
+            .Arrow,
+            myss_core.point(12.0, 50.0),
+            myss_core.point(80.0, 56.0),
+            style,
+        ),
+    )
+    let cmds = myss_core.document_serialize_cmds(doc)
+    if cmds.len() != 36u64 {
+        std.sys.Stdio.eprintln("self-test FAIL: expected 36 f64 cmd elements")
+        return 13u8
+    }
+    let canvas = make_textured_page(128u32, 96u32)
+    let baked = try { myss_mac.MacHost.render_annotations(canvas, cmds)? } catch {
+        err => {
+            log_mac_error("render_annotations", err)
+            return 14u8
+        }
+    }
+    if baked.width != 128u32 || baked.height != 96u32 {
+        std.sys.Stdio.eprintln("self-test FAIL: baked dimensions mismatch")
+        return 15u8
+    }
+
+    // 3. Display P3 / @2x ImageIO PNG round-trip
+    let p3_img = myss_core.PixelBuffer {
+        width: baked.width,
+        height: baked.height,
+        bytes_per_row: baked.bytes_per_row,
+        color_space: .DisplayP3,
+        scale: 2.0,
+        data: baked.data,
+    }
+    let png = try { myss_mac.MacHost.encode_png(p3_img)? } catch {
+        err => {
+            log_mac_error("encode_png", err)
+            return 16u8
+        }
+    }
+    let decoded = try { myss_mac.MacHost.decode_image(png)? } catch {
+        err => {
+            log_mac_error("decode_image", err)
+            return 17u8
+        }
+    }
+    if decoded.width != 128u32 || decoded.height != 96u32 {
+        std.sys.Stdio.eprintln("self-test FAIL: decoded PNG dimensions mismatch")
+        return 18u8
+    }
+
+    // 4. Long-screenshot ScrollStitcher multi-frame exact stitch
+    let page = make_textured_page(160u32, 240u32)
+    let f0 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 0i32, w: 160i32, h: 120i32 })
+    let f1 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 40i32, w: 160i32, h: 120i32 })
+    let f2 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 80i32, w: 160i32, h: 120i32 })
+    let stitcher = myss_core.scroll_stitcher_new(4000u32)
+    let o0 = myss_core.push_frame(mut stitcher, f0)
+    let o1 = myss_core.push_frame(mut stitcher, f1)
+    let o2 = myss_core.push_frame(mut stitcher, f2)
+    let stitched = myss_core.export_image(stitcher)
+    if !(o0 is .Initial) || !(o1 is .Extended { .. }) || !(o2 is .Extended { .. }) || stitched.height != 200u32 {
+        std.sys.Stdio.eprintln("self-test FAIL: scroll stitcher height=${stitched.height}")
+        return 19u8
+    }
+
+    // 5. SparseGIF changed-rect diff
+    let diff = myss_core.diff_changed_rect(canvas, decoded)
+    if diff is .None {
+        std.sys.Stdio.eprintln("self-test FAIL: expected SparseGIF changed rect after annotation bake")
+        return 20u8
+    }
+
+    // 6. VisionWorkerProtocol binary framing + native Vision OCR smoke
+    let req_opt = myss_core.encode_vision_request(.Ocr, false, true, false, decoded)
+    let .Some(req_wire) = req_opt else {
+        std.sys.Stdio.eprintln("self-test FAIL: vision request encode failed")
+        return 21u8
+    }
+    let dec_req = myss_core.decode_vision_request(req_wire)
+    if dec_req is .None {
+        std.sys.Stdio.eprintln("self-test FAIL: vision request decode failed")
+        return 22u8
+    }
+    let _ = try { myss_mac.MacHost.vision_ocr(decoded, false)? } catch {
+        err => {
+            log_mac_error("vision_ocr", err)
+            return 23u8
+        }
+    }
+
+    // 7. CommonCrypto SHA-256 + LLM SSE parser + AppConfig JSON + Policies
+    let digest = try { myss_mac.MacHost.sha256(std.bytes.of_str(""))? } catch {
+        err => {
+            log_mac_error("sha256", err)
+            return 24u8
+        }
+    }
+    if digest.len() != 32u64 || digest[0u64] != 0xe3u8 || digest[1u64] != 0xb0u8 {
+        std.sys.Stdio.eprintln("self-test FAIL: SHA-256 vector mismatch")
+        return 25u8
+    }
+    let sse = myss_core.sse_parser_new(.OpenAIChat)
+    let deltas = myss_core.sse_parser_feed(
+        mut sse,
+        "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+    )
+    if deltas.len() != 1u64 || deltas[0u64] != "你好" {
+        std.sys.Stdio.eprintln("self-test FAIL: LLM SSE chunk parser mismatch")
+        return 26u8
+    }
+    let cfg_json = myss_core.encode_app_config(myss_core.default_app_config())
+    let cfg_ok = try {
+        let _ = myss_core.decode_app_config(cfg_json)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !cfg_ok {
+        std.sys.Stdio.eprintln("self-test FAIL: AppConfig JSON round-trip failed")
+        return 27u8
+    }
+    let copy_policy = myss_core.auto_copy_policy_new()
+    if myss_core.auto_copy_is_synthetic(copy_policy, 0i32, 500i64) {
+        std.sys.Stdio.eprintln("self-test FAIL: hardware pid=0 Cmd+C rejected")
+        return 28u8
+    }
+
+    let _ = try {
+        std.sys.Stdio.write_out(
+            "MySs self-test PASS: ABI v${ver}, baked ${baked.width}x${baked.height}, PNG ${png.len()}B, stitched ${stitched.width}x${stitched.height}, Vision+CommonCrypto+SSE+Config OK\n",
+        )?
+    } catch {
+        std.sys.IoError { .. } => return 29u8
+    }
+    0u8
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("MySs 0.1.0 (pure Blood macOS rewrite of MSnip)\n")?
+    std.sys.Stdio.write_out(
+        "Usage: MySs [--version | --help | --self-test | --vision-worker | --ocr-file <path>]\n",
+    )?
+}
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, myss_mac.MacSys, myss_mac.MacHost.Live } {
         let args = std.os.args()
-        if args.len() > 0u64 && args[0u64] == "--version" {
-            let ver = myss_mac.MacHost.abi_version()
-            let scale = myss_mac.MacHost.main_screen_scale()
-            std.sys.Stdio.write_out("MySs 0.1.0 (pure Blood, macOS ABI v$ver, scale $scale)\n")?
-            return 0u8
+        if args.len() > 0u64 {
+            let cmd = args[0u64]
+            if cmd == "--version" || cmd == "-v" {
+                let ver = myss_mac.MacHost.abi_version()
+                let scale = myss_mac.MacHost.main_screen_scale()
+                let perm = myss_mac.MacHost.has_screen_capture_permission()
+                std.sys.Stdio.write_out(
+                    "MySs 0.1.0 (pure Blood 0.0.25, macOS ABI v${ver}, scale ${scale}, screen_capture_perm=${perm})\n",
+                )?
+                return 0u8
+            }
+            if cmd == "--help" || cmd == "-h" {
+                print_usage()?
+                return 0u8
+            }
+            if cmd == "--self-test" {
+                return run_self_test()
+            }
+            if cmd == "--vision-worker" {
+                return run_vision_worker()
+            }
+            if cmd == "--ocr-file" {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("myss: --ocr-file requires a file path")
+                    return 2u8
+                }
+                return run_ocr_file(args[1u64])
+            }
+            std.sys.Stdio.eprintln("myss: unknown option: $cmd")
+            print_usage()?
+            return 2u8
         }
-        let buf = myss_core.pixel_buffer_blank(2u32, 2u32, myss_core.rgba(255u8, 0u8, 0u8, 255u8), 2.0)
-        let n = buf.data.len()
-        std.sys.Stdio.write_out("MySs ready (core buffer $n bytes)\n")?
-        0u8
+        run_gui_app()
     }
 }

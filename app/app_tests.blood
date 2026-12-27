@@ -1,0 +1,43 @@
+namespace myss
+
+test "dispatch_event handles quit cleanly under Stub host" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/myss-test")
+        assert rt.running
+        let quit_ev = myss_mac.HostEvent {
+            kind: myss_mac.EVENT_MENU_QUIT,
+            param1: 0i64,
+            param2: 0i64,
+            param3: 0i64,
+            param4: 0i64,
+            payload: [],
+        }
+        dispatch_event(mut rt, quit_ev)
+        assert !rt.running
+    }
+}
+
+test "dispatch_event overlay copy records capture history under Stub host" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/myss-test")
+        let buf = myss_core.pixel_buffer_blank(4u32, 4u32, myss_core.rgba(12u8, 34u8, 56u8, 255u8), 2.0)
+        let ev = myss_mac.HostEvent {
+            kind: myss_mac.EVENT_OVERLAY_COPY,
+            param1: 4i64,
+            param2: 4i64,
+            param3: 200i64,
+            param4: 0i64,
+            payload: buf.data,
+        }
+        dispatch_event(mut rt, ev)
+        assert myss_core.history_ring_entries(rt.history).len() == 1u64
+    }
+}
+
+@target(os: "macos")
+test "end-to-end native self_test passes on macOS" {
+    provide { std.sys.Stdio.Capture, myss_mac.MacSys, myss_mac.MacHost.Live } {
+        let code = run_self_test()
+        assert code == 0u8
+    }
+}
