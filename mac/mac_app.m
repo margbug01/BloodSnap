@@ -6,6 +6,8 @@
 
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import "shortcuts.h"
+#import "update_check.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -403,7 +405,107 @@ void myss_mac_event_clear(void) {
 
 /* ---- Menu-Bar Status Item & App Shell ---- */
 
-@interface MyssStatusMenuTarget : NSObject
+#import "capture_session.h"
+
+@interface MyssCountdown : NSView
+@property (strong) NSPanel *panel;
+@property (strong) NSTimer *timer;
+@property (strong) id localMonitor;
+@property (strong) id globalMonitor;
+@property NSTimeInterval deadline;
+@property NSInteger seconds;
+@end
+
+@implementation MyssCountdown
+- (BOOL)isFlipped { return YES; }
+- (void)cancel {
+    [_timer invalidate];
+    _timer = nil;
+    if (_localMonitor) [NSEvent removeMonitor:_localMonitor];
+    if (_globalMonitor) [NSEvent removeMonitor:_globalMonitor];
+    _localMonitor = nil;
+    _globalMonitor = nil;
+    [_panel orderOut:nil];
+    _panel.contentView = nil;
+    _panel = nil;
+}
+- (void)fire {
+    if (!_panel) return;
+    [self cancel];
+    [CATransaction flush];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_AREA, 0, 0, 0, 0, 0, 0);
+    });
+}
+- (void)rightMouseDown:(__unused NSEvent *)event { [self cancel]; }
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (NSPointInRect(pt, NSMakeRect(217,10,24,24))) [self cancel];
+    else if (NSPointInRect(pt, NSMakeRect(143,9,68,26))) [self fire];
+    else [self.window performWindowDragWithEvent:event];
+}
+- (BOOL)acceptsFirstMouse:(__unused NSEvent *)event { return YES; }
+- (void)drawRect:(__unused NSRect)dirty {
+    double remaining = MAX(0, _deadline - CACurrentMediaTime());
+    [[NSColor colorWithWhite:0.11 alpha:0.97] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:22 yRadius:22] fill];
+    NSBezierPath *ring = [NSBezierPath bezierPath];
+    [ring appendBezierPathWithArcWithCenter:NSMakePoint(23,22) radius:11.5 startAngle:-90 endAngle:-90+360*remaining/_seconds];
+    ring.lineWidth = 2.5;
+    ring.lineCapStyle = NSLineCapStyleRound;
+    [NSColor.systemBlueColor set];
+    [ring stroke];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(143,9,68,26) xRadius:13 yRadius:13] fill];
+    [[NSColor colorWithWhite:1 alpha:0.2] setFill];
+    NSRectFill(NSMakeRect(134,13,1,18));
+    void (^label)(NSString *, CGFloat, CGFloat, NSFontWeight) = ^(NSString *text, CGFloat x, CGFloat size, NSFontWeight weight) {
+        NSDictionary *attrs = @{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:size weight:weight], NSForegroundColorAttributeName:NSColor.whiteColor};
+        NSSize s = [text sizeWithAttributes:attrs];
+        [text drawAtPoint:NSMakePoint(round(x-s.width/2),round(22-s.height/2)) withAttributes:attrs];
+    };
+    label(@((int)ceil(remaining)).stringValue,23,remaining>9 ? 10.5 : 12.5,NSFontWeightBold);
+    label(@"即将冻结画面",84,12.5,NSFontWeightMedium);
+    label(@"立即冻结",177,11.5,NSFontWeightSemibold);
+    label(@"×",229,17,NSFontWeightMedium);
+}
+- (void)start:(NSInteger)seconds {
+    [self cancel];
+    myss_mac_overlay_close();
+    _seconds = seconds;
+    _deadline = CACurrentMediaTime() + seconds;
+    NSRect vf = NSScreen.mainScreen.visibleFrame;
+    for (NSScreen *s in NSScreen.screens) if (NSPointInRect(NSEvent.mouseLocation, s.frame)) vf = s.visibleFrame;
+    NSRect frame = NSMakeRect(round(NSMidX(vf)-125),NSMaxY(vf)-60,250,44);
+    _panel = [[NSPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    _panel.opaque = NO;
+    _panel.backgroundColor = NSColor.clearColor;
+    _panel.level = NSScreenSaverWindowLevel;
+    _panel.hidesOnDeactivate = NO;
+    _panel.animationBehavior = NSWindowAnimationBehaviorNone;
+    _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    _panel.contentView = self;
+    [_panel orderFrontRegardless];
+    __weak MyssCountdown *weakSelf = self;
+    _localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+        if (e.keyCode != 53) return e;
+        [weakSelf cancel];
+        return nil;
+    }];
+    _globalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent *e) {
+        if (e.keyCode == 53) [weakSelf cancel];
+    }];
+    _timer = [NSTimer timerWithTimeInterval:1.0/30 repeats:YES block:^(__unused NSTimer *timer) {
+        MyssCountdown *view = weakSelf;
+        if (CACurrentMediaTime() >= view.deadline) [view fire];
+        else view.needsDisplay = YES;
+    }];
+    [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
+}
+@end
+
+@interface MyssStatusMenuTarget : NSObject <NSMenuDelegate>
+@property (weak) NSMenuItem *restorePins;
+@property (strong) MyssCountdown *countdown;
 - (void)onCaptureArea:(id)sender;
 - (void)onCaptureFull:(id)sender;
 - (void)onLongShot:(id)sender;
@@ -412,11 +514,29 @@ void myss_mac_event_clear(void) {
 - (void)onQuit:(id)sender;
 @end
 
+#import "launcher.h"
 @implementation MyssStatusMenuTarget
+- (void)onLauncher:(id)sender { myss_launcher_show(self); }
+- (void)menuNeedsUpdate:(__unused NSMenu *)menu {
+    self.restorePins.hidden=!myss_has_click_through_pins();
+    self.restorePins.title=myss_ui(@"恢复贴图交互",@"恢復貼圖互動",@"Turn Off Click Through for Pins");
+}
+- (void)restorePins:(__unused id)sender { myss_restore_pin_interaction(); }
+- (void)onDelay:(NSMenuItem *)sender {
+    if (!_countdown) _countdown = [[MyssCountdown alloc] initWithFrame:NSMakeRect(0,0,250,44)];
+    if (_countdown.panel && (!sender || sender.tag == 3)) [_countdown cancel];
+    else [_countdown start:sender.tag ?: 3];
+}
+- (void)onRepeat:(__unused id)sender {
+    [_countdown cancel];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ myss_repeat_last_capture(); });
+}
 - (void)onCaptureArea:(__unused id)sender {
+    [_countdown cancel];
     (void)myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_AREA, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onCaptureFull:(__unused id)sender {
+    [_countdown cancel];
     (void)myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_FULL, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onLongShot:(__unused id)sender {
@@ -427,6 +547,16 @@ void myss_mac_event_clear(void) {
 }
 - (void)onCaptureOcr:(__unused id)sender {
     (void)myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_OCR, 0, 0, 0, 0, 0u, 0u);
+}
+- (void)onSystemAudio:(NSMenuItem *)sender {
+    BOOL enabled=sender.state!=NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"MySs.systemAudio"];
+    sender.state=enabled ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (void)onRecoverRecording:(id)sender { myss_mac_rec_recover(); }
+- (void)onRecordMic:(NSMenuItem *)sender {
+    sender.state = sender.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:@"MySs.mic"];
 }
 - (void)onRecordMp4:(__unused id)sender {
     (void)myss_mac_event_push(MYSS_EVENT_MENU_RECORD_MP4, 0, 0, 0, 0, 0u, 0u);
@@ -452,16 +582,42 @@ void myss_mac_event_clear(void) {
 - (void)onPermissions:(__unused id)sender {
     (void)myss_mac_event_push(MYSS_EVENT_MENU_PERMISSIONS, 0, 0, 0, 0, 0u, 0u);
 }
-- (void)onCheckUpdate:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_CHECK_UPDATE, 0, 0, 0, 0, 0u, 0u);
-}
+- (void)onCheckUpdate:(__unused id)sender { myss_check_update(); }
+- (void)onTranslateImage:(__unused id)sender { myss_mac_event_push(MYSS_EVENT_HOTKEY,10,0,0,0,0,0); }
+- (void)onReplaceSelection:(__unused id)sender { myss_mac_event_push(MYSS_EVENT_SELECTION_ACTION,4,0,0,0,0,0); }
 - (void)onQuit:(__unused id)sender {
+    myss_mac_longshot_shutdown();
     (void)myss_mac_event_push(MYSS_EVENT_MENU_QUIT, 0, 0, 0, 0, 0u, 0u);
 }
 @end
 
 static BOOL g_app_initialized = NO;
+static NSArray<NSMenuItem *> *g_shortcuts;
 static NSStatusItem *g_status_item = nil;
+void myss_sync_menu_keys(void) {
+    if (!g_status_item.menu) return;
+    NSArray *selectors=@[@"onCaptureArea:",@"onCaptureFull:",@"onLongShot:",@"onRepeat:",@"onPinClipboard:",@"onCaptureOcr:",@"onRecordMp4:",@"onRecordMic:",@"onRecordGif:",@"onTranslate:",@"onTranslateImage:",@"onReplaceSelection:",@"onCollage:",@"onShelf:",@"onHistory:",@"onPermissions:",@"onSettings:",@"onCheckUpdate:",@"onQuit:"];
+    NSArray *titles=[myss_ui(@"区域截图|截取当前全屏|滚动长截图|重截上次选区|贴图剪贴板|截图识字|录屏 MP4|MP4 录制麦克风|录屏 GIF|划词翻译|截图翻译|原地翻译选中文字|拼图工作室|暂存架|截图历史|权限引导…|设置…|检查更新|退出 MySs",@"區域截圖|擷取目前全螢幕|捲動長截圖|重截上次選區|剪貼簿貼圖|截圖辨識|錄製 MP4|MP4 錄製麥克風|錄製 GIF|劃詞翻譯|截圖翻譯|原地翻譯選取文字|拼圖工作室|暫存架|截圖記錄|權限引導…|設定…|檢查更新|結束 MySs",@"Capture Area|Capture Screen|Scrolling Capture|Repeat Last Selection|Pin Clipboard|Recognize Text|Record MP4|Record Microphone in MP4|Record GIF|Translate Selection|Translate Screenshot|Replace Selection|Collage Studio|Shelf|Capture History|Permissions…|Settings…|Check for Updates|Quit MySs") componentsSeparatedByString:@"|"];
+    for (NSMenuItem *item in g_status_item.menu.itemArray) {
+        if (item.action) {
+            NSUInteger i=[selectors indexOfObject:NSStringFromSelector(item.action)];
+            if (i<titles.count) item.title=titles[i];
+            if (item.action==@selector(onLauncher:)) item.title=myss_ui(@"快捷操作…",@"快速操作…",@"Quick Actions…");
+            if (item.action==@selector(onSystemAudio:)) item.title=myss_ui(@"MP4 录制系统声音",@"MP4 錄製系統聲音",@"Record System Audio in MP4");
+            if (item.action==@selector(onRecoverRecording:)) item.title=myss_ui(@"恢复录屏…",@"復原錄影…",@"Recover Recording…");
+        }
+        if (item.submenu.numberOfItems && [item.submenu itemAtIndex:0].action==@selector(onDelay:)) {
+            item.title=myss_ui(@"延时截图",@"延時截圖",@"Delayed Capture");
+            for (NSMenuItem *preset in item.submenu.itemArray) preset.title=[NSString stringWithFormat:@"%ld %@",preset.tag,myss_ui(@"秒后截图",@"秒後截圖",@"seconds")];
+        }
+    }
+    NSArray<NSNumber *> *keys=myss_saved_keys();
+    for (NSUInteger i=0;i<g_shortcuts.count;i++) {
+        unsigned key=keys[i].unsignedIntValue;
+        g_shortcuts[i].keyEquivalent=myss_key_name(key&255).lowercaseString;
+        g_shortcuts[i].keyEquivalentModifierMask=myss_modifiers(key);
+    }
+}
 static MyssStatusMenuTarget *g_menu_target = nil;
 
 static void myss_init_app_on_main(void) {
@@ -477,7 +633,7 @@ static void myss_init_app_on_main(void) {
     g_menu_target = [[MyssStatusMenuTarget alloc] init];
     g_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     if (g_status_item != nil && g_status_item.button != nil) {
-        NSImage *img = [NSImage imageWithSystemSymbolName:@"camera.viewfinder"
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"viewfinder.circle"
                                  accessibilityDescription:@"MySs"];
         if (img != nil) {
             img.template = YES;
@@ -489,24 +645,48 @@ static void myss_init_app_on_main(void) {
 
         NSMenu *menu = [[NSMenu alloc] initWithTitle:@"MySs"];
         menu.autoenablesItems = NO;
+        NSMenuItem *launcher=[menu addItemWithTitle:@"MySs" action:@selector(onLauncher:) keyEquivalent:@""];
+        launcher.image=[NSImage imageWithSystemSymbolName:@"square.grid.2x2" accessibilityDescription:nil];
+        launcher.target=g_menu_target;
+        [menu addItem:NSMenuItem.separatorItem];
 
-        NSMenuItem *itArea = [[NSMenuItem alloc] initWithTitle:@"区域截图 ⌥A"
+        NSMenuItem *itArea = [[NSMenuItem alloc] initWithTitle:@"区域截图"
                                                         action:@selector(onCaptureArea:)
-                                                 keyEquivalent:@""];
+                                                 keyEquivalent:@"a"];
+        itArea.keyEquivalentModifierMask = NSEventModifierFlagOption;
+        itArea.image = [NSImage imageWithSystemSymbolName:@"viewfinder" accessibilityDescription:nil];
         itArea.target = g_menu_target;
         [menu addItem:itArea];
 
-        NSMenuItem *itFull = [[NSMenuItem alloc] initWithTitle:@"全屏截图"
+        NSMenuItem *itFull = [[NSMenuItem alloc] initWithTitle:@"截取当前全屏"
                                                         action:@selector(onCaptureFull:)
-                                                 keyEquivalent:@""];
+                                                 keyEquivalent:@"a"];
+        itFull.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagShift;
+        itFull.image = [NSImage imageWithSystemSymbolName:@"rectangle.dashed" accessibilityDescription:nil];
         itFull.target = g_menu_target;
         [menu addItem:itFull];
 
-        NSMenuItem *itLong = [[NSMenuItem alloc] initWithTitle:@"长截图"
+        NSMenuItem *itLong = [[NSMenuItem alloc] initWithTitle:@"滚动长截图"
                                                         action:@selector(onLongShot:)
-                                                 keyEquivalent:@""];
+                                                 keyEquivalent:@"l"];
+        itLong.keyEquivalentModifierMask = NSEventModifierFlagOption;
+        itLong.image = [NSImage imageWithSystemSymbolName:@"scroll" accessibilityDescription:nil];
         itLong.target = g_menu_target;
         [menu addItem:itLong];
+        NSMenuItem *delay = [menu addItemWithTitle:@"延时截图" action:nil keyEquivalent:@""];
+        delay.image = [NSImage imageWithSystemSymbolName:@"timer" accessibilityDescription:nil];
+        NSMenu *presets = [NSMenu new];
+        for (NSNumber *seconds in @[@3, @5, @10]) {
+            NSString *title = [NSString stringWithFormat:@"%@ 秒后冻结截屏", seconds];
+            NSMenuItem *item = [presets addItemWithTitle:title action:@selector(onDelay:) keyEquivalent:seconds.intValue == 3 ? @"w" : @""];
+            item.keyEquivalentModifierMask = NSEventModifierFlagOption;
+            item.target = g_menu_target;
+            item.tag = seconds.integerValue;
+        }
+        delay.submenu = presets;
+        NSMenuItem *repeat = [menu addItemWithTitle:@"重截上次选区" action:@selector(onRepeat:) keyEquivalent:@""];
+        repeat.target = g_menu_target;
+        repeat.image = [NSImage imageWithSystemSymbolName:@"arrow.counterclockwise" accessibilityDescription:nil];
 
         [menu addItem:[NSMenuItem separatorItem]];
 
@@ -515,18 +695,29 @@ static void myss_init_app_on_main(void) {
                                                 keyEquivalent:@""];
         itPin.target = g_menu_target;
         [menu addItem:itPin];
+        menu.delegate=g_menu_target;
+        g_menu_target.restorePins=[menu addItemWithTitle:@"" action:@selector(restorePins:) keyEquivalent:@""];
+        g_menu_target.restorePins.target=g_menu_target;
+        g_menu_target.restorePins.hidden=YES;
 
-        NSMenuItem *itOcr = [[NSMenuItem alloc] initWithTitle:@"截图识字 ⌥O"
+        NSMenuItem *itOcr = [[NSMenuItem alloc] initWithTitle:@"截图识字"
                                                        action:@selector(onCaptureOcr:)
                                                 keyEquivalent:@""];
         itOcr.target = g_menu_target;
         [menu addItem:itOcr];
 
-        NSMenuItem *itRecMp4 = [[NSMenuItem alloc] initWithTitle:@"录屏 MP4 ⌥R"
+        NSMenuItem *itRecMp4 = [[NSMenuItem alloc] initWithTitle:@"录屏 MP4"
                                                           action:@selector(onRecordMp4:)
                                                    keyEquivalent:@""];
         itRecMp4.target = g_menu_target;
         [menu addItem:itRecMp4];
+        NSMenuItem *mic = [menu addItemWithTitle:myss_ui(@"MP4 录制麦克风", @"MP4 錄製麥克風", @"Record microphone in MP4") action:@selector(onRecordMic:) keyEquivalent:@""];
+        mic.target = g_menu_target;
+        NSMenuItem *audio=[menu addItemWithTitle:myss_ui(@"MP4 录制系统声音",@"MP4 錄製系統聲音",@"Record System Audio in MP4") action:@selector(onSystemAudio:) keyEquivalent:@""];
+        audio.target=g_menu_target;
+        audio.state=[NSUserDefaults.standardUserDefaults boolForKey:@"MySs.systemAudio"] ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItemWithTitle:myss_ui(@"恢复录屏…",@"復原錄影…",@"Recover Recording…") action:@selector(onRecoverRecording:) keyEquivalent:@""].target=g_menu_target;
+        mic.state = [NSUserDefaults.standardUserDefaults boolForKey:@"MySs.mic"] ? NSControlStateValueOn : NSControlStateValueOff;
 
         NSMenuItem *itRecGif = [[NSMenuItem alloc] initWithTitle:@"录屏 GIF"
                                                           action:@selector(onRecordGif:)
@@ -536,11 +727,14 @@ static void myss_init_app_on_main(void) {
 
         [menu addItem:[NSMenuItem separatorItem]];
 
-        NSMenuItem *itTrans = [[NSMenuItem alloc] initWithTitle:@"文本翻译 ⌥T"
+        NSMenuItem *itTrans = [[NSMenuItem alloc] initWithTitle:@"划词翻译"
                                                          action:@selector(onTranslate:)
                                                   keyEquivalent:@""];
         itTrans.target = g_menu_target;
         [menu addItem:itTrans];
+        NSMenuItem *translateImage=[menu addItemWithTitle:@"截图翻译" action:@selector(onTranslateImage:) keyEquivalent:@""];
+        NSMenuItem *replace=[menu addItemWithTitle:@"原地翻译选中文字" action:@selector(onReplaceSelection:) keyEquivalent:@""];
+        translateImage.target=replace.target=g_menu_target;
 
         NSMenuItem *itCollage = [[NSMenuItem alloc] initWithTitle:@"拼图工作室"
                                                            action:@selector(onCollage:)
@@ -558,6 +752,7 @@ static void myss_init_app_on_main(void) {
                                                            action:@selector(onHistory:)
                                                     keyEquivalent:@""];
         itHistory.target = g_menu_target;
+        myss_mac_history_menu(menu);
         [menu addItem:itHistory];
 
         [menu addItem:[NSMenuItem separatorItem]];
@@ -589,6 +784,14 @@ static void myss_init_app_on_main(void) {
         [menu addItem:itQuit];
 
         g_status_item.menu = menu;
+        g_shortcuts=@[itArea,itFull,itLong,itPin,itOcr,itRecMp4,itTrans,itShelf,[presets itemAtIndex:0],translateImage,replace];
+        myss_sync_menu_keys();
+        NSArray<NSNumber *> *keys=myss_saved_keys();
+        for (unsigned i=0;i<keys.count;i++) {
+            unsigned key=keys[i].unsignedIntValue;
+            if (myss_mac_register_hotkey(i+1,key&255,key&~255u)!=MYSS_MAC_OK)
+                myss_notice([myss_ui(@"快捷键已占用 ",@"快速鍵已佔用 ",@"Shortcut unavailable · ") stringByAppendingString:myss_shortcut_title(key)]);
+        }
     }
     g_app_initialized = YES;
 }
@@ -704,6 +907,15 @@ static OSStatus myss_carbon_hotkey_cb(
     if (st != noErr || hk_id.signature != MYSS_HOTKEY_SIG) {
         return eventNotHandledErr;
     }
+    if (hk_id.id == 11) {
+        [g_menu_target onReplaceSelection:nil];
+        return noErr;
+    }
+    if (hk_id.id == 9) {
+        [g_menu_target onDelay:nil];
+        return noErr;
+    }
+    if (hk_id.id == 1 || hk_id.id == 2 || hk_id.id == 5) [g_menu_target.countdown cancel];
     (void)myss_mac_event_push(MYSS_EVENT_HOTKEY, (int64_t)hk_id.id, 0, 0, 0, 0u, 0u);
     return noErr;
 }
@@ -1051,7 +1263,10 @@ int32_t myss_mac_save_panel(
                 if (defaultName.length > 0) {
                     panel.nameFieldStringValue = defaultName;
                 }
-                panel.allowedContentTypes = @[UTTypePNG, UTTypeJPEG];
+                NSString *ext = defaultName.pathExtension.lowercaseString;
+                panel.allowsOtherFileTypes = NO;
+                panel.allowedContentTypes = [ext isEqual:@"mp4"] ? @[UTTypeMPEG4Movie] :
+                    [ext isEqual:@"gif"] ? @[UTTypeGIF] : @[UTTypePNG, UTTypeJPEG];
                 if (@available(macOS 14.0, *)) {
                     [NSApp activate];
                 } else {

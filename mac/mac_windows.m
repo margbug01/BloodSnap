@@ -181,22 +181,74 @@ static void win_activate_app(void) {
     }
 }
 
+#include "language_services.h"
+#include "selection_tools.h"
+
+static void myss_surface(NSWindow *window) {
+    NSInteger surface=[NSUserDefaults.standardUserDefaults integerForKey:@"MySs.surface"];
+    if (!surface) return;
+    NSView *content=window.contentView;
+    NSView *back=nil;
+    if (@available(macOS 26,*)) {
+        if (surface==2) {
+            NSGlassEffectView *glass=[[NSGlassEffectView alloc] initWithFrame:content.bounds];
+            glass.cornerRadius=16;
+            back=glass;
+        }
+    }
+    if (!back) {
+        NSVisualEffectView *blur=[[NSVisualEffectView alloc] initWithFrame:content.bounds];
+        blur.material=NSVisualEffectMaterialHUDWindow;
+        blur.blendingMode=NSVisualEffectBlendingModeBehindWindow;
+        back=blur;
+    }
+    window.opaque=NO; window.backgroundColor=NSColor.clearColor;
+    back.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
+    [content addSubview:back positioned:NSWindowBelow relativeTo:nil];
+}
+static void myss_present_ocr(NSWindow *window) {
+    myss_surface(window);
+    NSInteger position=[NSUserDefaults.standardUserDefaults integerForKey:@"MySs.ocrPosition"];
+    [window center];
+    if (position==1) { [window setFrameAutosaveName:@"MySsOCR"]; [window setFrameUsingName:@"MySsOCR"]; }
+    if (position==2) {
+        NSPoint p=NSEvent.mouseLocation;
+        for (NSScreen *screen in NSScreen.screens) if (NSPointInRect(p,screen.frame)) {
+            NSRect v=screen.visibleFrame;
+            [window setFrameOrigin:NSMakePoint(MAX(NSMinX(v),MIN(p.x+10,NSMaxX(v)-NSWidth(window.frame))),MAX(NSMinY(v),MIN(p.y-NSHeight(window.frame),NSMaxY(v)-NSHeight(window.frame))))];
+            break;
+        }
+    }
+    [window makeKeyAndOrderFront:nil];
+}
 /* ---- Dual-Pane OCR & Custom Aspect-Fit LiveTextImageView ---- */
 
 @interface MyssLiveTextImageView : NSView
 @property (nonatomic, strong) NSImage *image;
-@property (nonatomic, strong) NSArray<NSValue *> *normBoxes; /* CGRect in [0,1] top-left origin */
-@property (nonatomic, assign) NSInteger hoverIndex;
+@property (nonatomic, strong) NSArray<NSValue *> *normBoxes; /* Vision and this unflipped view both use bottom-left coordinates. */
+@property(nonatomic,weak) NSTextView *editor;
+@property(nonatomic,copy) NSArray<NSString *> *observations;
+@property(nonatomic,copy) NSArray<NSValue *> *ranges;
+@property(nonatomic) CGFloat zoom;
+@property(nonatomic) NSPoint pan;
+@property(nonatomic) BOOL hideBoxes, handTool;
+- (void)mapText;
+- (void)zoomBy:(CGFloat)factor at:(NSPoint)point;
 @end
 
-@implementation MyssLiveTextImageView
+@implementation MyssLiveTextImageView {
+    NSPoint _start, _previous;
+    NSRect _marquee;
+    BOOL _dragImage;
+}
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self != nil) {
-        _hoverIndex = -1;
+        _zoom = 1;
         self.accessibilityRole = NSAccessibilityImageRole;
-        self.accessibilityLabel = @"OCR Live Text preview";
+        self.accessibilityLabel = myss_ui(@"拖动框选文字，按住 ⌥ 拖动图片",@"拖動框選文字，按住 ⌥ 拖動圖片",@"Drag to select text. Option-drag to pan.");
+        self.toolTip=self.accessibilityLabel;
     }
     return self;
 }
@@ -208,37 +260,119 @@ static void win_activate_app(void) {
     NSSize isz = self.image.size;
     NSSize bsz = self.bounds.size;
     CGFloat s = MIN(bsz.width / isz.width, bsz.height / isz.height);
-    CGFloat dw = isz.width * s;
-    CGFloat dh = isz.height * s;
-    return NSMakeRect((bsz.width - dw) * 0.5, (bsz.height - dh) * 0.5, dw, dh);
+    CGFloat dw=isz.width*s*_zoom, dh=isz.height*s*_zoom;
+    CGFloat dx=MAX(0,(dw-bsz.width)/2), dy=MAX(0,(dh-bsz.height)/2);
+    _pan.x=MIN(dx,MAX(-dx,_pan.x)); _pan.y=MIN(dy,MAX(-dy,_pan.y));
+    return NSMakeRect((bsz.width-dw)/2+_pan.x,(bsz.height-dh)/2+_pan.y,dw,dh);
+}
+- (void)mapText {
+    NSString *text=self.editor.string;
+    NSMutableArray *ranges=[NSMutableArray array];
+    NSMutableDictionary<NSString *,NSNumber *> *offsets=[NSMutableDictionary dictionary];
+    for (NSString *line in self.observations) {
+        NSString *needle=[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSUInteger start=offsets[needle].unsignedIntegerValue;
+        NSRange found=needle.length ? [text rangeOfString:needle options:NSLiteralSearch range:NSMakeRange(start,text.length-start)] : NSMakeRange(NSNotFound,0);
+        if (found.length) offsets[needle]=@(NSMaxRange(found));
+        [ranges addObject:[NSValue valueWithRange:found]];
+    }
+    self.ranges=ranges;
+    self.needsDisplay=YES;
+}
+- (NSRect)boxAt:(NSUInteger)i fit:(NSRect)fit {
+    NSRect b=_normBoxes[i].rectValue;
+    return NSMakeRect(fit.origin.x+b.origin.x*fit.size.width,fit.origin.y+b.origin.y*fit.size.height,b.size.width*fit.size.width,b.size.height*fit.size.height);
+}
+- (void)zoomBy:(CGFloat)factor at:(NSPoint)point {
+    NSRect fit=[self aspectFitRect];
+    CGFloat old=_zoom;
+    _zoom=MIN(64,MAX(1,_zoom*factor));
+    _pan.x+=(point.x-NSMidX(fit))*(1-_zoom/old);
+    _pan.y+=(point.y-NSMidY(fit))*(1-_zoom/old);
+    [self aspectFitRect];
+    self.needsDisplay=YES;
+}
+- (void)magnifyWithEvent:(NSEvent *)event {
+    [self zoomBy:1+event.magnification at:[self convertPoint:event.locationInWindow fromView:nil]];
+}
+- (void)scrollWheel:(NSEvent *)event {
+    if (event.modifierFlags & NSEventModifierFlagCommand) {
+        [self zoomBy:exp(event.scrollingDeltaY*.02) at:[self convertPoint:event.locationInWindow fromView:nil]];
+    } else {
+        CGFloat scale=event.hasPreciseScrollingDeltas ? 1 : 12;
+        _pan.x+=event.scrollingDeltaX*scale; _pan.y-=event.scrollingDeltaY*scale;
+        [self aspectFitRect]; self.needsDisplay=YES;
+    }
+}
+- (void)mouseDown:(NSEvent *)event {
+    _start=_previous=[self convertPoint:event.locationInWindow fromView:nil];
+    _dragImage=self.handTool || (event.modifierFlags & NSEventModifierFlagOption);
+    if (_dragImage) [NSCursor.closedHandCursor set];
+}
+- (void)mouseDragged:(NSEvent *)event {
+    NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
+    if (_dragImage) {
+        _pan.x+=p.x-_previous.x; _pan.y+=p.y-_previous.y;
+        _previous=p; [self aspectFitRect];
+    } else {
+        _marquee=NSMakeRect(MIN(_start.x,p.x),MIN(_start.y,p.y),MAX(1,fabs(_start.x-p.x)),MAX(1,fabs(_start.y-p.y)));
+    }
+    self.needsDisplay=YES;
+}
+- (void)mouseUp:(NSEvent *)event {
+    [self mouseDragged:event];
+    if (_dragImage) { [NSCursor.arrowCursor set]; return; }
+    NSRect fit=[self aspectFitRect];
+    NSMutableIndexSet *characters=[NSMutableIndexSet indexSet];
+    for (NSUInteger i=0;i<MIN(_normBoxes.count,_ranges.count);i++) {
+        NSRange range=_ranges[i].rangeValue;
+        if (range.length && NSMaxRange(range)<=_editor.string.length && NSIntersectsRect(_marquee,[self boxAt:i fit:fit])) [characters addIndexesInRange:range];
+    }
+    _marquee=NSZeroRect;
+    NSMutableArray *selection=[NSMutableArray array];
+    [characters enumerateRangesUsingBlock:^(NSRange range, __unused BOOL *stop){ [selection addObject:[NSValue valueWithRange:range]]; }];
+    if (selection.count) {
+        [self.window makeFirstResponder:_editor];
+        _editor.selectedRanges=selection;
+        [_editor scrollRangeToVisible:_editor.selectedRange];
+    } else _editor.selectedRange=NSMakeRange(0,0);
+    self.needsDisplay=YES;
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    [[NSColor colorWithCalibratedWhite:0.12 alpha:1.0] setFill];
+    [NSColor.underPageBackgroundColor setFill];
     NSRectFill(self.bounds);
     NSRect fit = [self aspectFitRect];
     if (self.image != nil) {
         [self.image drawInRect:fit fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
     }
-    for (NSUInteger i = 0; i < self.normBoxes.count; i++) {
-        CGRect nb = self.normBoxes[i].rectValue;
-        CGFloat rx = fit.origin.x + nb.origin.x * fit.size.width;
-        CGFloat ry = fit.origin.y + (1.0 - nb.origin.y - nb.size.height) * fit.size.height;
-        CGFloat rw = nb.size.width * fit.size.width;
-        CGFloat rh = nb.size.height * fit.size.height;
-        NSRect box = NSMakeRect(rx, ry, rw, rh);
-        if ((NSInteger)i == self.hoverIndex) {
-            [[NSColor colorWithCalibratedRed:0.15 green:0.52 blue:1.0 alpha:0.28] setFill];
-            NSRectFillUsingOperation(box, NSCompositingOperationSourceOver);
+    NSMutableIndexSet *selected=[NSMutableIndexSet indexSet];
+    for (NSValue *value in _editor.selectedRanges) if (value.rangeValue.length) [selected addIndexesInRange:value.rangeValue];
+    for (NSUInteger i=0;i<_normBoxes.count;i++) {
+        NSRect box=[self boxAt:i fit:fit];
+        if (!NSIntersectsRect(box,dirtyRect)) continue;
+        BOOL highlight=!NSIsEmptyRect(_marquee) ? NSIntersectsRect(box,_marquee) : i<_ranges.count && _ranges[i].rangeValue.length && [selected intersectsIndexesInRange:_ranges[i].rangeValue];
+        if (_hideBoxes && !highlight) continue;
+        if (highlight) {
+            [[NSColor.systemBlueColor colorWithAlphaComponent:.28] setFill];
+            NSRectFillUsingOperation(box,NSCompositingOperationSourceOver);
         }
-        [[NSColor colorWithCalibratedRed:0.22 green:0.62 blue:1.0 alpha:0.65] setStroke];
-        [NSBezierPath strokeRect:box];
+        [[NSColor.systemBlueColor colorWithAlphaComponent:highlight ? 1 : .52] setStroke];
+        [[NSBezierPath bezierPathWithRoundedRect:box xRadius:3 yRadius:3] stroke];
+    }
+    if (!NSIsEmptyRect(_marquee)) {
+        [[NSColor.systemBlueColor colorWithAlphaComponent:.12] setFill];
+        NSRectFillUsingOperation(_marquee,NSCompositingOperationSourceOver);
+        [NSColor.systemBlueColor setStroke]; [NSBezierPath strokeRect:_marquee];
     }
 }
 
 @end
 
+#include "text_workspace.h"
+static void workspace_translate(MyssTextWorkspace *root);
+static void workspace_end(MyssTextWorkspace *root);
 @interface MyssOcrWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) MyssLiveTextImageView *liveView;
@@ -252,9 +386,10 @@ static void win_activate_app(void) {
     myss_mac_event_push_bytes(MYSS_EVENT_OCR_COPY_TEXT, 0, 0, 0, 0, (const uint8_t *)d.bytes, (uint64_t)d.length);
 }
 - (void)onTranslate:(id)sender {
-    (void)sender;
-    NSData *d = [(self.textView.string ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_event_push_bytes(MYSS_EVENT_OCR_TRANSLATE, 0, 0, 0, 0, (const uint8_t *)d.bytes, (uint64_t)d.length);
+    workspace_translate((MyssTextWorkspace *)self.window.contentView);
+}
+- (void)collapse:(id)sender {
+    workspace_end((MyssTextWorkspace *)self.window.contentView);
 }
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
@@ -276,29 +411,17 @@ static MyssOcrWindowController *win_build_ocr_controller(
                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
-    win.title = @"MySs OCR & Live Text";
+    win.title = myss_ui(@"MySs 识字与翻译",@"MySs 辨識與翻譯",@"MySs OCR & Translation");
     win.releasedWhenClosed = NO;
     win.delegate = ctrl;
 
-    NSView *root = win.contentView;
-    MyssLiveTextImageView *lv = [[MyssLiveTextImageView alloc] initWithFrame:NSMakeRect(14, 54, 390, 432)];
+    MyssLiveTextImageView *lv = [[MyssLiveTextImageView alloc] initWithFrame:NSZeroRect];
     lv.image = img;
     lv.normBoxes = boxes;
-    [root addSubview:lv];
-
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(416, 54, 390, 432)];
-    scroll.hasVerticalScroller = YES;
-    scroll.borderType = NSBezelBorder;
-    NSTextView *tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 386, 430)];
-    tv.string = text ?: @"";
-    tv.font = [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular];
-    tv.editable = YES;
-    tv.accessibilityLabel = @"Recognized OCR text";
-    scroll.documentView = tv;
-    [root addSubview:scroll];
-
-    [root addSubview:win_make_button(copyTitle, @"Copy OCR text", @selector(onCopy:), ctrl, NSMakeRect(560, 14, 114, 28))];
-    [root addSubview:win_make_button(transTitle, @"Translate OCR text", @selector(onTranslate:), ctrl, NSMakeRect(684, 14, 122, 28))];
+    MyssTextWorkspace *root=workspace_create(win,lv,text,@"",ctrl,transTitle);
+    root.sourceCopy.toolTip=copyTitle;
+    [root showResult:NO compare:NO];
+    NSTextView *tv=root.source.documentView;
 
     ctrl.window = win;
     ctrl.liveView = lv;
@@ -314,7 +437,9 @@ int32_t myss_mac_ocr_window_show(
     const double *boxes_f64,
     uint64_t boxes_f64_len,
     const uint8_t *text_utf8,
-    uint64_t text_len
+    uint64_t text_len,
+    const uint8_t *observation_utf8,
+    uint64_t observation_len
 ) {
     @autoreleasepool {
         if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
@@ -329,11 +454,12 @@ int32_t myss_mac_ocr_window_show(
             }
         }
         NSString *text = win_copy_utf8(text_utf8, text_len);
-        MyssOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, @"Copy Text", @"Translate");
+        MyssOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, myss_ui(@"复制文字",@"複製文字",@"Copy Text"), myss_ui(@"翻译",@"翻譯",@"Translate"));
+        ctrl.liveView.observations=[win_copy_utf8(observation_utf8,observation_len) componentsSeparatedByString:@"\n"];
+        [ctrl.liveView mapText];
         g_ocr_ctrl = ctrl;
         win_activate_app();
-        [ctrl.window center];
-        [ctrl.window makeKeyAndOrderFront:nil];
+        myss_present_ocr(ctrl.window);
         return MYSS_MAC_OK;
     }
 }
@@ -344,7 +470,9 @@ int32_t myss_mac_ocr_window_show_cached(
     const double *boxes_f64,
     uint64_t boxes_f64_len,
     const uint8_t *text_utf8,
-    uint64_t text_len
+    uint64_t text_len,
+    const uint8_t *observation_utf8,
+    uint64_t observation_len
 ) {
     @autoreleasepool {
         if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
@@ -364,11 +492,12 @@ int32_t myss_mac_ocr_window_show_cached(
             }
         }
         NSString *text = win_copy_utf8(text_utf8, text_len);
-        MyssOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, @"Copy Text", @"Translate");
+        MyssOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, myss_ui(@"复制文字",@"複製文字",@"Copy Text"), myss_ui(@"翻译",@"翻譯",@"Translate"));
+        ctrl.liveView.observations=[win_copy_utf8(observation_utf8,observation_len) componentsSeparatedByString:@"\n"];
+        [ctrl.liveView mapText];
         g_ocr_ctrl = ctrl;
         win_activate_app();
-        [ctrl.window center];
-        [ctrl.window makeKeyAndOrderFront:nil];
+        myss_present_ocr(ctrl.window);
         return MYSS_MAC_OK;
     }
 }
@@ -379,6 +508,10 @@ void myss_mac_ocr_window_close(void) {
         g_ocr_ctrl = nil;
         if (ctrl != nil) {
             ctrl.window.delegate = nil;
+            workspace_end((MyssTextWorkspace *)ctrl.window.contentView);
+            ctrl.liveView.image=nil;
+            [ctrl.window makeFirstResponder:nil];
+            ctrl.window.contentView=nil;
             [ctrl.window orderOut:nil];
             [ctrl.window close];
             ctrl.window = nil;
@@ -426,18 +559,22 @@ static MyssLatexWindowController *win_build_latex_controller(NSString *latex, NS
                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
-    win.title = @"MySs LaTeX Formula";
+    win.title = myss_ui(@"MySs 公式预览",@"MySs 公式預覽",@"MySs Formula Preview");
+    win.contentMinSize=NSMakeSize(400,240);
     win.releasedWhenClosed = NO;
     win.delegate = ctrl;
 
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
     WKWebView *wv = [[WKWebView alloc] initWithFrame:NSMakeRect(12, 52, 536, 276) configuration:cfg];
+    wv.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     wv.accessibilityLabel = @"LaTeX formula preview";
     [wv loadHTMLString:(html ?: @"") baseURL:nil];
     [win.contentView addSubview:wv];
 
-    [win.contentView addSubview:win_make_button(@"Copy LaTeX", @"Copy LaTeX source", @selector(onCopyLatex:), ctrl, NSMakeRect(426, 12, 122, 28))];
+    NSButton *copy=win_make_button(myss_ui(@"复制 LaTeX",@"複製 LaTeX",@"Copy LaTeX"),nil,@selector(onCopyLatex:),ctrl,NSMakeRect(426,12,122,28));
+    copy.autoresizingMask=NSViewMinXMargin;
+    [win.contentView addSubview:copy];
     ctrl.window = win;
     ctrl.webView = wv;
     return ctrl;
@@ -484,83 +621,98 @@ void myss_mac_latex_window_close(void) {
 
 @interface MyssTranslateWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSPanel *panel;
+@property(nonatomic,strong) MyssTextWorkspace *workspace;
 @property (nonatomic, strong) NSTextView *sourceView;
-@property (nonatomic, strong) NSTextView *resultView;
-@property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSTextView *resultView, *comparison;
+@property (nonatomic, strong) MyssLanguageJob *localJob, *remoteJob;
+@property(nonatomic) BOOL awaitingProfile;
 @end
 
 @implementation MyssTranslateWindowController
 - (void)onTranslate:(id)sender {
-    (void)sender;
-    NSData *d = [(self.sourceView.string ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_event_push_bytes(MYSS_EVENT_TRANSLATE_SUBMIT, 0, 0, 0, 0, (const uint8_t *)d.bytes, (uint64_t)d.length);
+    MyssTextWorkspace *root=self.workspace;
+    if (root.state==MyssRunning) { workspace_stop(root); return; }
+    if (![self.sourceView.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
+        root.status.stringValue=myss_ui(@"请先输入原文",@"請先輸入原文",@"Enter source text first");
+        [root.window makeFirstResponder:self.sourceView]; return;
+    }
+    NSData *d=[self.sourceView.string dataUsingEncoding:NSUTF8StringEncoding];
+    if (root.engine.indexOfSelectedItem==MyssProfile) {
+        self.awaitingProfile=YES;
+        [root showResult:YES compare:NO];
+        [root display:@"" secondary:NO valid:NO];
+        root.state=MyssRunning;
+        myss_mac_event_push_bytes(MYSS_EVENT_TRANSLATE_SUBMIT,root.from.indexOfSelectedItem,root.to.indexOfSelectedItem,0,0,d.bytes,d.length);
+    } else myss_mac_translate_native(d.bytes,d.length,0,0);
 }
 - (void)onSpeak:(id)sender {
-    (void)sender;
-    NSData *d = [(self.resultView.string ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    NSTextView *result=sender==self.workspace.otherSpeak ? self.comparison : self.resultView;
+    NSData *d=[result.string dataUsingEncoding:NSUTF8StringEncoding];
     myss_mac_event_push_bytes(MYSS_EVENT_TRANSLATE_SPEAK, 0, 0, 0, 0, (const uint8_t *)d.bytes, (uint64_t)d.length);
 }
-- (void)onCopyResult:(id)sender {
-    (void)sender;
-    NSPasteboard *pb = [NSPasteboard generalPasteboard];
-    [pb clearContents];
-    [pb setString:(self.resultView.string ?: @"") forType:NSPasteboardTypeString];
+- (void)copyResult:(NSButton *)sender toBoard:(NSPasteboard *)pb {
+    if (!sender.enabled) return;
+    NSTextView *result=sender==self.workspace.otherCopy ? self.comparison : self.resultView;
+    [pb clearContents]; [pb setString:result.string forType:NSPasteboardTypeString];
+}
+- (void)onCopyResult:(NSButton *)sender {
+    [self copyResult:sender toBoard:NSPasteboard.generalPasteboard];
 }
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    [self.localJob cancel]; [self.remoteJob cancel];
+    self.awaitingProfile=NO;
     myss_mac_event_push(MYSS_EVENT_TRANSLATE_CLOSED, 0, 0, 0, 0, 0, 0);
 }
 @end
 
 static MyssTranslateWindowController *g_trans_ctrl = nil;
+static void workspace_stop(MyssTextWorkspace *root) {
+    if (g_trans_ctrl.workspace!=root) return;
+    [g_trans_ctrl.localJob cancel]; [g_trans_ctrl.remoteJob cancel];
+    g_trans_ctrl.localJob=nil; g_trans_ctrl.remoteJob=nil;
+    g_trans_ctrl.awaitingProfile=NO;
+    if (!root.resultCopy.enabled) [root display:@"" secondary:NO valid:NO];
+    if (!root.otherCopy.enabled) [root display:@"" secondary:YES valid:NO];
+    myss_mac_event_push(MYSS_EVENT_TRANSLATE_CLOSED,1,0,0,0,0,0);
+    root.state=MyssStopped;
+}
 
+static void workspace_bind(MyssTranslateWindowController *ctrl, MyssTextWorkspace *root) {
+    ctrl.workspace=root;
+    ctrl.sourceView=root.source.documentView;
+    ctrl.resultView=root.result.documentView;
+    ctrl.comparison=root.other.documentView;
+    root.speak.target=root.resultCopy.target=root.otherCopy.target=root.otherSpeak.target=ctrl;
+}
+static void workspace_translate(MyssTextWorkspace *root) {
+    if (g_trans_ctrl.workspace!=root) {
+        myss_mac_translate_window_close();
+        g_trans_ctrl=[MyssTranslateWindowController new];
+        workspace_bind(g_trans_ctrl,root);
+    }
+    [g_trans_ctrl onTranslate:nil];
+}
+static void workspace_end(MyssTextWorkspace *root) {
+    if (root && g_trans_ctrl.workspace==root) {
+        myss_mac_translate_window_close();
+        myss_mac_event_push(MYSS_EVENT_TRANSLATE_CLOSED,1,0,0,0,0,0);
+    }
+}
 static MyssTranslateWindowController *win_build_translate_controller(NSString *source, NSString *result) {
     MyssTranslateWindowController *ctrl = [[MyssTranslateWindowController alloc] init];
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(260, 200, 520, 420)
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(260, 200, 680, 480)
                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskNonactivatingPanel)
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
-    panel.title = @"MySs Translate";
+    panel.title = myss_ui(@"MySs 翻译",@"MySs 翻譯",@"MySs Translate");
+    panel.releasedWhenClosed=NO;
     panel.level = NSFloatingWindowLevel;
     panel.floatingPanel = YES;
     panel.delegate = ctrl;
 
-    NSView *cv = panel.contentView;
-    NSScrollView *srcScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(14, 238, 492, 168)];
-    srcScroll.hasVerticalScroller = YES;
-    srcScroll.borderType = NSBezelBorder;
-    NSTextView *sv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 488, 164)];
-    sv.string = source ?: @"";
-    sv.font = [NSFont systemFontOfSize:13.0];
-    sv.accessibilityLabel = @"Source text";
-    srcScroll.documentView = sv;
-    [cv addSubview:srcScroll];
-
-    NSScrollView *resScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(14, 52, 492, 174)];
-    resScroll.hasVerticalScroller = YES;
-    resScroll.borderType = NSBezelBorder;
-    NSTextView *rv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 488, 170)];
-    rv.string = result ?: @"";
-    rv.font = [NSFont systemFontOfSize:13.0];
-    rv.editable = NO;
-    rv.accessibilityLabel = @"Translated result";
-    resScroll.documentView = rv;
-    [cv addSubview:resScroll];
-
-    NSTextField *st = [NSTextField labelWithString:@"Ready"];
-    st.frame = NSMakeRect(14, 16, 170, 20);
-    st.font = [NSFont systemFontOfSize:11.0];
-    st.accessibilityLabel = @"Translation status";
-    [cv addSubview:st];
-
-    [cv addSubview:win_make_button(@"Translate", @"Translate text", @selector(onTranslate:), ctrl, NSMakeRect(196, 12, 98, 28))];
-    [cv addSubview:win_make_button(@"Speak", @"Speak translation", @selector(onSpeak:), ctrl, NSMakeRect(302, 12, 86, 28))];
-    [cv addSubview:win_make_button(@"Copy", @"Copy translation", @selector(onCopyResult:), ctrl, NSMakeRect(396, 12, 110, 28))];
-
-    ctrl.panel = panel;
-    ctrl.sourceView = sv;
-    ctrl.resultView = rv;
-    ctrl.statusLabel = st;
+    ctrl.panel=panel;
+    workspace_bind(ctrl,workspace_create(panel,nil,source,result,ctrl,myss_ui(@"翻译",@"翻譯",@"Translate")));
     return ctrl;
 }
 
@@ -577,11 +729,59 @@ int32_t myss_mac_translate_window_show(
         NSString *res = win_copy_utf8(result_utf8, result_len);
         MyssTranslateWindowController *ctrl = win_build_translate_controller(src, res);
         g_trans_ctrl = ctrl;
+        myss_surface(ctrl.panel);
         [ctrl.panel center];
         [ctrl.panel makeKeyAndOrderFront:nil];
         return MYSS_MAC_OK;
     }
 }
+
+int32_t myss_mac_translate_profile_pending(void) {
+    return g_trans_ctrl.awaitingProfile && g_trans_ctrl.workspace.engine.indexOfSelectedItem==MyssProfile;
+}
+
+int32_t myss_mac_translate_native(const uint8_t *source, uint64_t length, int32_t replace, int32_t configured) {
+    if (replace) { myss_replace_selected(); return 1; }
+    MyssTranslateWindowController *ctrl=g_trans_ctrl;
+    MyssTextWorkspace *root=ctrl.workspace;
+    NSString *text=win_copy_utf8(source,length);
+    if (!ctrl || ![ctrl.sourceView.string isEqual:text]) return 1;
+    MyssEngine engine=root.engine.indexOfSelectedItem;
+    BOOL compare=engine==MyssCompare;
+    if (engine==MyssProfile && root.state==MyssStopped) return 1;
+    [root showResult:YES compare:compare];
+    if (engine==MyssProfile) {
+        ctrl.awaitingProfile=configured;
+        root.state=configured ? MyssRunning : MyssFailed;
+        if (!configured) [root display:myss_ui(@"未找到配置文件服务，请选择 Apple 或设置自定义模型",@"找不到設定檔服務，請選擇 Apple 或設定自訂模型",@"No profile available. Choose Apple or configure a custom model.") secondary:NO valid:NO];
+        return !configured;
+    }
+    [ctrl.localJob cancel]; [ctrl.remoteJob cancel];
+    BOOL retry=compare && root.state==MyssFailed;
+    ctrl.localJob=engine==MyssModel || (retry && root.resultCopy.enabled) ? nil : [MyssLanguageJob new];
+    ctrl.remoteJob=engine==MyssApple || (retry && root.otherCopy.enabled) ? nil : [MyssLanguageJob new];
+    root.state=MyssRunning;
+    for (int index=0;index<(compare?2:1);index++) {
+        BOOL remote=index || engine==MyssModel;
+        MyssLanguageJob *job=remote ? ctrl.remoteJob : ctrl.localJob;
+        if (!job) continue;
+        job.sourceLanguage=root.sourceCode; job.targetLanguage=root.targetCode;
+        [root display:root.status.stringValue secondary:index valid:NO];
+        __weak MyssTranslateWindowController *weak=ctrl;
+        [job run:@[text] image:nil remote:remote completion:^(NSArray *lines,NSString *error){
+            MyssTranslateWindowController *owner=weak;
+            MyssTextWorkspace *view=owner.workspace;
+            if (remote) owner.remoteJob=nil; else owner.localJob=nil;
+            [view display:lines.firstObject ?: error secondary:index valid:lines.count>0];
+            if (!owner.remoteJob && !owner.localJob) {
+                view.state=view.resultCopy.enabled && (!compare || view.otherCopy.enabled) ? MyssDone : MyssFailed;
+            }
+        }];
+    }
+    return 1;
+}
+
+#include "image_translation.h"
 
 int32_t myss_mac_translate_window_update(
     const uint8_t *result_utf8,
@@ -592,9 +792,21 @@ int32_t myss_mac_translate_window_update(
     @autoreleasepool {
         MyssTranslateWindowController *ctrl = g_trans_ctrl;
         if (ctrl == nil) return MYSS_MAC_ERR_NOT_FOUND;
-        ctrl.resultView.string = win_copy_utf8(result_utf8, result_len);
-        NSString *st = win_copy_utf8(status_utf8, status_len);
-        if (st.length > 0) ctrl.statusLabel.stringValue = st;
+        if (!ctrl.awaitingProfile) return MYSS_MAC_OK;
+        NSString *text=win_copy_utf8(result_utf8,result_len);
+        NSString *st=win_copy_utf8(status_utf8,status_len);
+        BOOL running=[st hasPrefix:@"Streaming"], done=[st isEqual:@"Done"] && text.length;
+        ctrl.awaitingProfile=running;
+        if (!running && !done) {
+            NSInteger code=[st isEqual:@"Auth required"] ? 401 : 0;
+            for (NSNumber *candidate in @[@401,@403,@402,@429,@408,@500,@503]) {
+                if ([st containsString:candidate.stringValue]) code=candidate.integerValue;
+            }
+            if ([st containsString:@"413"]) text=myss_ui(@"译文过长，请分段翻译",@"譯文過長，請分段翻譯",@"Response too long. Translate in smaller sections.");
+            else if (![st isEqual:@"Auth required"] || !text.length) text=myss_service_error(code,nil,nil);
+        }
+        [ctrl.workspace display:text secondary:NO valid:done];
+        ctrl.workspace.state=running ? MyssRunning : done ? MyssDone : MyssFailed;
         return MYSS_MAC_OK;
     }
 }
@@ -603,8 +815,19 @@ void myss_mac_translate_window_close(void) {
     @autoreleasepool {
         MyssTranslateWindowController *ctrl = g_trans_ctrl;
         g_trans_ctrl = nil;
-        if (ctrl != nil) {
+        [ctrl.localJob cancel]; [ctrl.remoteJob cancel];
+        ctrl.localJob=nil; ctrl.remoteJob=nil;
+        ctrl.awaitingProfile=NO;
+        if (ctrl.workspace.preview) {
+            [ctrl.workspace showResult:NO compare:NO];
+            [ctrl.workspace display:@"" secondary:NO valid:NO];
+            [ctrl.workspace display:@"" secondary:YES valid:NO];
+            ctrl.workspace.state=MyssReady;
+        }
+        if (ctrl.panel != nil) {
             ctrl.panel.delegate = nil;
+            [ctrl.panel makeFirstResponder:nil];
+            ctrl.panel.contentView=nil;
             [ctrl.panel orderOut:nil];
             [ctrl.panel close];
             ctrl.panel = nil;
@@ -616,6 +839,8 @@ void myss_mac_translate_window_close(void) {
 
 @interface MyssSseStreamDelegate : NSObject <NSURLSessionDataDelegate>
 @property (nonatomic, assign) uint64_t streamId;
+@property (nonatomic) NSUInteger received;
+@property (nonatomic, strong) NSData *partialUTF8;
 @property (nonatomic, assign) NSInteger statusCode;
 @property (nonatomic, strong) NSURLSession *session;
 @property (nonatomic, strong) NSURLSessionDataTask *task;
@@ -642,8 +867,25 @@ didReceiveResponse:(NSURLResponse *)response
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
     (void)session;
-    (void)dataTask;
-    if (data.length > 0) {
+    if (self.statusCode<200 || self.statusCode>=300) { [dataTask cancel]; return; }
+    if (data.length>2097152-self.received) { self.statusCode=413; [dataTask cancel]; return; }
+    self.received+=data.length;
+    // NSURLSession may split a multibyte character at any byte boundary.
+    if (self.partialUTF8.length) {
+        NSMutableData *joined=self.partialUTF8.mutableCopy;
+        [joined appendData:data]; data=joined;
+        self.partialUTF8=nil;
+    }
+    if (data.length) {
+        const uint8_t *bytes=data.bytes;
+        NSUInteger last=data.length-1;
+        while (last && data.length-last<4 && (bytes[last]&0xc0)==0x80) last--;
+        NSUInteger expected=bytes[last]>=0xf0 ? 4 : bytes[last]>=0xe0 ? 3 : bytes[last]>=0xc0 ? 2 : 1;
+        if (data.length-last<expected) {
+            self.partialUTF8=[data subdataWithRange:NSMakeRange(last,data.length-last)];
+            if (!last) return;
+            data=[data subdataWithRange:NSMakeRange(0,last)];
+        }
         myss_mac_event_push_bytes(
             MYSS_EVENT_SSE_CHUNK,
             (int64_t)self.streamId,
@@ -659,8 +901,8 @@ didReceiveResponse:(NSURLResponse *)response
               task:(NSURLSessionTask *)task
 didCompleteWithError:(NSError *)error {
     (void)task;
-    if (error != nil) {
-        NSData *msg = [(error.localizedDescription ?: @"stream error") dataUsingEncoding:NSUTF8StringEncoding];
+    if (error || self.statusCode<200 || self.statusCode>=300 || self.partialUTF8.length) {
+        NSData *msg = [[NSString stringWithFormat:@"HTTP %ld",(long)self.statusCode] dataUsingEncoding:NSUTF8StringEncoding];
         myss_mac_event_push_bytes(
             MYSS_EVENT_SSE_ERROR,
             (int64_t)self.streamId,
@@ -674,7 +916,7 @@ didCompleteWithError:(NSError *)error {
         myss_mac_event_push(MYSS_EVENT_SSE_DONE, (int64_t)self.streamId, (int64_t)self.statusCode, 0, 0, 0, 0);
     }
     pthread_mutex_lock(&g_sse_mu);
-    [g_sse_streams removeObjectForKey:@(self.streamId)];
+    if (g_sse_streams[@(self.streamId)]==self) [g_sse_streams removeObjectForKey:@(self.streamId)];
     pthread_mutex_unlock(&g_sse_mu);
     [session finishTasksAndInvalidate];
 }
@@ -806,10 +1048,7 @@ int32_t myss_mac_nl_detect_language(
 @end
 
 @implementation MyssSelectionBubbleController
-- (void)onTranslate:(id)sender { (void)sender; myss_mac_event_push(MYSS_EVENT_SELECTION_ACTION, 1, 0, 0, 0, 0, 0); }
-- (void)onDict:(id)sender      { (void)sender; myss_mac_event_push(MYSS_EVENT_SELECTION_ACTION, 2, 0, 0, 0, 0, 0); }
-- (void)onSpeak:(id)sender     { (void)sender; myss_mac_event_push(MYSS_EVENT_SELECTION_ACTION, 3, 0, 0, 0, 0, 0); }
-- (void)onReplace:(id)sender   { (void)sender; myss_mac_event_push(MYSS_EVENT_SELECTION_ACTION, 4, 0, 0, 0, 0, 0); }
+- (void)act:(NSButton *)sender { myss_selection_action(sender.tag); }
 @end
 
 static MyssSelectionBubbleController *g_bubble_ctrl = nil;
@@ -818,7 +1057,19 @@ int32_t myss_mac_selection_bubble_show(double x, double y, int32_t editable) {
     @autoreleasepool {
         if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
         myss_mac_selection_bubble_close();
-        CGFloat bw = (editable != 0) ? 316.0 : 236.0;
+        NSArray *order=[NSUserDefaults.standardUserDefaults arrayForKey:@"MySs.actions"] ?: @[@1,@2,@3,@4,@5,@6,@7,@8,@9,@10,@11];
+        NSMutableOrderedSet *visible=[NSMutableOrderedSet orderedSet];
+        for (id value in order) {
+            if (![value respondsToSelector:@selector(integerValue)]) continue;
+            NSInteger i=[value integerValue];
+            if (i>=1 && i<=11 && (i!=4 || editable)) [visible addObject:@(i)];
+        }
+        if (!visible.count) return MYSS_MAC_OK;
+        CGFloat bw=12+visible.count*34;
+        for (NSScreen *screen in NSScreen.screens) if (NSPointInRect(NSEvent.mouseLocation,screen.frame)) {
+            NSRect v=screen.visibleFrame;
+            x=MAX(NSMinX(v),MIN(x,NSMaxX(v)-bw)); y=MAX(NSMinY(v),MIN(y,NSMaxY(v)-36));
+        }
         NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect((CGFloat)x, (CGFloat)y, bw, 36.0)
                                                     styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
                                                       backing:NSBackingStoreBuffered
@@ -830,11 +1081,15 @@ int32_t myss_mac_selection_bubble_show(double x, double y, int32_t editable) {
 
         MyssSelectionBubbleController *ctrl = [[MyssSelectionBubbleController alloc] init];
         NSView *cv = panel.contentView;
-        [cv addSubview:win_make_button(@"Translate", @"Translate selection", @selector(onTranslate:), ctrl, NSMakeRect(6, 5, 78, 26))];
-        [cv addSubview:win_make_button(@"Define",    @"Look up in Dictionary", @selector(onDict:), ctrl, NSMakeRect(88, 5, 68, 26))];
-        [cv addSubview:win_make_button(@"Speak",     @"Speak selection", @selector(onSpeak:), ctrl, NSMakeRect(160, 5, 68, 26))];
-        if (editable != 0) {
-            [cv addSubview:win_make_button(@"Replace", @"Replace in place", @selector(onReplace:), ctrl, NSMakeRect(232, 5, 78, 26))];
+        NSArray *icons=@[@"character.bubble",@"book",@"speaker.wave.2",@"arrow.left.arrow.right",@"magnifyingglass",@"link",@"doc.on.doc",@"plus.rectangle",@"text.alignleft",@"tray",@"pin"];
+        NSArray *titles=[myss_ui(@"翻译 词典 朗读 原地替换 搜索 打开 复制 追加复制 单行复制 暂存 贴图",@"翻譯 詞典 朗讀 原地替換 搜尋 開啟 複製 追加複製 單行複製 暫存 貼圖",@"Translate Define Speak Replace Search Open Copy Append Single-line Shelf Pin") componentsSeparatedByString:@" "];
+        NSUInteger xPos=6;
+        for (NSNumber *number in visible) {
+            NSInteger i=number.integerValue-1;
+            NSButton *b=win_make_button(@"",titles[i],@selector(act:),ctrl,NSMakeRect(xPos,4,32,28));
+            b.bordered=NO; b.tag=i+1; b.toolTip=titles[i];
+            b.image=[NSImage imageWithSystemSymbolName:icons[i] accessibilityDescription:titles[i]];
+            [cv addSubview:b]; xPos+=34;
         }
         ctrl.panel = panel;
         g_bubble_ctrl = ctrl;
@@ -925,6 +1180,13 @@ int32_t myss_mac_ax_read_selection_ex(
             CFRelease(subroleVal);
         }
 
+        CFTypeRef protectedValue=NULL;
+        AXUIElementCopyAttributeValue(elem,CFSTR("AXContainsProtectedContent"),&protectedValue);
+        if (protectedValue) {
+            BOOL secure=CFEqual(protectedValue,kCFBooleanTrue);
+            CFRelease(protectedValue);
+            if (secure) { *out_is_secure=1; CFRelease(focused); return MYSS_MAC_ERR_NO_PERMISSION; }
+        }
         Boolean settable = false;
         if (AXUIElementIsAttributeSettable(elem, kAXSelectedTextAttribute, &settable) == kAXErrorSuccess && settable) {
             *out_is_editable = 1;
@@ -939,6 +1201,19 @@ int32_t myss_mac_ax_read_selection_ex(
             CFRelease(selVal);
         }
 
+        // Some editors only supply the selected range and AXStringForRange.
+        if (!selected.length) {
+            CFTypeRef range=NULL;
+            AXUIElementCopyAttributeValue(elem,kAXSelectedTextRangeAttribute,&range);
+            CFRange span={0};
+            if (range && CFGetTypeID(range)==AXValueGetTypeID() && AXValueGetValue((AXValueRef)range,kAXValueCFRangeType,&span) && span.location>=0 && span.length>0 && span.length<=65536) {
+                CFTypeRef value=NULL;
+                AXUIElementCopyParameterizedAttributeValue(elem,kAXStringForRangeParameterizedAttribute,range,&value);
+                if (value && CFGetTypeID(value)==CFStringGetTypeID()) selected=[(__bridge NSString *)value copy];
+                if (value) CFRelease(value);
+            }
+            if (range) CFRelease(range);
+        }
         /* Chromium/WebKit AXTextMarkerRange fallback via dlsym */
         if (selected == nil || selected.length == 0) {
             typedef CFTypeID (*marker_type_fn)(void);
@@ -972,9 +1247,34 @@ int32_t myss_mac_input_replace_paste_to_pid(int32_t pid, const uint8_t *utf8, ui
         if (pid <= 0 || utf8 == NULL || len == 0u) return MYSS_MAC_ERR_INVALID_ARG;
         NSString *text = win_copy_utf8(utf8, len);
         if (text.length == 0) return MYSS_MAC_ERR_INVALID_ARG;
+        if (!AXIsProcessTrusted() || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid) return MYSS_MAC_ERR_NO_PERMISSION;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents];
-        [pb setString:text forType:NSPasteboardTypeString];
+        // Do not materialize a large image or destroy non-text pasteboard items.
+        if (pb.pasteboardItems.count>1 || (pb.types.count && (pb.types.count>1 || ![pb.types containsObject:NSPasteboardTypeString]))) {
+            AXUIElementRef app=AXUIElementCreateApplication(pid);
+            CFTypeRef focus=NULL;
+            AXUIElementSetMessagingTimeout(app,.08);
+            AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute,&focus);
+            CFRelease(app);
+            if (!focus) return MYSS_MAC_ERR_FAILED;
+            AXError err=AXUIElementSetAttributeValue((AXUIElementRef)focus,kAXSelectedTextAttribute,(__bridge CFStringRef)text);
+            CFRelease(focus);
+            return err==kAXErrorSuccess ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+        }
+        NSInteger before=pb.changeCount;
+        NSString *old=[pb stringForType:NSPasteboardTypeString];
+        if ((pb.types.count && !old) || pb.changeCount!=before || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid) return MYSS_MAC_ERR_FAILED;
+        NSInteger cleared=[pb clearContents];
+        if (pb.changeCount!=cleared || ![pb setString:text forType:NSPasteboardTypeString]) {
+            if (old && pb.changeCount==cleared) [pb setString:old forType:NSPasteboardTypeString];
+            return MYSS_MAC_ERR_FAILED;
+        }
+        NSInteger change=pb.changeCount;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+            if (pb.changeCount!=change) return;
+            [pb clearContents];
+            if (old) [pb setString:old forType:NSPasteboardTypeString];
+        });
 
         /* Post tagged Cmd+V (kVK_ANSI_V = 9) directly to target PID */
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
@@ -991,401 +1291,35 @@ int32_t myss_mac_input_replace_paste_to_pid(int32_t pid, const uint8_t *utf8, ui
         if (down != NULL) CFRelease(down);
         if (up != NULL) CFRelease(up);
         if (src != NULL) CFRelease(src);
-        return MYSS_MAC_OK;
+        return down && up ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
     }
 }
 
 /* ---- Collage Studio Window, Notch-Aware Shelf Panel, 4-Tab Settings, History & QuickAccess ---- */
 
-@interface MyssCollageWindowController : NSObject <NSWindowDelegate>
-@property (nonatomic, strong) NSWindow *window;
-@property (nonatomic, strong) NSImageView *previewView;
-@property (nonatomic, strong) NSSegmentedControl *layoutSeg;
-@end
-
-@implementation MyssCollageWindowController
-- (void)onExport:(id)sender {
-    (void)sender;
-    myss_mac_event_push(MYSS_EVENT_COLLAGE_EXPORT, (int64_t)self.layoutSeg.selectedSegment, 0, 0, 0, 0, 0);
-}
-- (void)windowWillClose:(NSNotification *)notification {
-    (void)notification;
-    myss_mac_event_push(MYSS_EVENT_COLLAGE_CLOSED, 0, 0, 0, 0, 0, 0);
-}
-@end
-
-static MyssCollageWindowController *g_collage_ctrl = nil;
-
-static MyssCollageWindowController *win_build_collage_controller(NSImage *preview) {
-    MyssCollageWindowController *ctrl = [[MyssCollageWindowController alloc] init];
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(180, 140, 760, 520)
-                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
-                                                  backing:NSBackingStoreBuffered
-                                                    defer:NO];
-    win.title = @"MySs Collage Studio";
-    win.releasedWhenClosed = NO;
-    win.delegate = ctrl;
-
-    NSView *cv = win.contentView;
-    NSSegmentedControl *seg = [NSSegmentedControl segmentedControlWithLabels:@[@"Horizontal", @"Vertical", @"Grid", @"Masonry"]
-                                                                trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                                      target:nil
-                                                                      action:nil];
-    seg.selectedSegment = 0;
-    seg.frame = NSMakeRect(16, 476, 360, 28);
-    seg.accessibilityLabel = @"Collage layout mode";
-    [cv addSubview:seg];
-
-    [cv addSubview:win_make_button(@"Export PNG", @"Export collage PNG", @selector(onExport:), ctrl, NSMakeRect(628, 476, 116, 28))];
-
-    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(16, 16, 728, 448)];
-    iv.image = preview;
-    iv.imageScaling = NSImageScaleProportionallyUpOrDown;
-    iv.wantsLayer = YES;
-    iv.layer.cornerRadius = 10.0;
-    iv.layer.borderWidth = 1.0;
-    iv.layer.borderColor = [NSColor separatorColor].CGColor;
-    iv.accessibilityLabel = @"Collage preview";
-    [cv addSubview:iv];
-
-    ctrl.window = win;
-    ctrl.previewView = iv;
-    ctrl.layoutSeg = seg;
-    return ctrl;
-}
-
-int32_t myss_mac_collage_window_show(const uint8_t *preview_rgba, uint64_t preview_len, uint32_t w, uint32_t h) {
-    @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        myss_mac_collage_window_close();
-        NSImage *img = win_image_from_rgba(preview_rgba, preview_len, w, h);
-        MyssCollageWindowController *ctrl = win_build_collage_controller(img);
-        g_collage_ctrl = ctrl;
-        win_activate_app();
-        [ctrl.window center];
-        [ctrl.window makeKeyAndOrderFront:nil];
-        return MYSS_MAC_OK;
-    }
-}
-
-void myss_mac_collage_window_close(void) {
-    @autoreleasepool {
-        MyssCollageWindowController *ctrl = g_collage_ctrl;
-        g_collage_ctrl = nil;
-        if (ctrl != nil) {
-            ctrl.window.delegate = nil;
-            [ctrl.window orderOut:nil];
-            [ctrl.window close];
-            ctrl.window = nil;
-        }
-    }
-}
-
-/* ---- Notch-Aware Top-Edge Shelf NSPanel ---- */
-
-@interface MyssShelfController : NSObject <NSWindowDelegate>
-@property (nonatomic, strong) NSPanel *panel;
-@property (nonatomic, strong) NSStackView *stack;
-@end
-
-@implementation MyssShelfController
-- (void)onItemCopy:(NSButton *)sender {
-    myss_mac_event_push(MYSS_EVENT_SHELF_ITEM_COPY, (int64_t)sender.tag, 0, 0, 0, 0, 0);
-}
-- (void)windowWillClose:(NSNotification *)notification {
-    (void)notification;
-    myss_mac_event_push(MYSS_EVENT_SHELF_CLOSED, 0, 0, 0, 0, 0, 0);
-}
-@end
-
-static MyssShelfController *g_shelf_ctrl = nil;
-
-static MyssShelfController *win_build_shelf_controller(void) {
-    MyssShelfController *ctrl = [[MyssShelfController alloc] init];
-    NSScreen *screen = [NSScreen mainScreen];
-    NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-    CGFloat w = 440.0, h = 110.0;
-    CGFloat x = NSMidX(vis) - w * 0.5;
-    CGFloat y = NSMaxY(vis) - h - 8.0;
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(x, y, w, h)
-                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskNonactivatingPanel)
-                                                  backing:NSBackingStoreBuffered
-                                                    defer:NO];
-    panel.title = @"MySs Shelf";
-    panel.level = NSFloatingWindowLevel;
-    panel.floatingPanel = YES;
-    panel.delegate = ctrl;
-
-    NSStackView *stack = [NSStackView stackViewWithViews:@[]];
-    stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    stack.alignment = NSLayoutAttributeCenterY;
-    stack.distribution = NSStackViewDistributionFillEqually;
-    stack.spacing = 10.0;
-    stack.edgeInsets = NSEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
-    stack.frame = NSMakeRect(0, 0, w, h);
-    stack.accessibilityLabel = @"Shelf items";
-    [panel.contentView addSubview:stack];
-
-    ctrl.panel = panel;
-    ctrl.stack = stack;
-    return ctrl;
-}
-
-int32_t myss_mac_shelf_show(void) {
-    @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        if (g_shelf_ctrl == nil) {
-            g_shelf_ctrl = win_build_shelf_controller();
-        } else if (g_shelf_ctrl.stack != nil) {
-            NSArray<NSView *> *existing = [g_shelf_ctrl.stack.arrangedSubviews copy];
-            for (NSView *v in existing) {
-                [g_shelf_ctrl.stack removeArrangedSubview:v];
-                [v removeFromSuperview];
-            }
-        }
-        [g_shelf_ctrl.panel orderFrontRegardless];
-        return MYSS_MAC_OK;
-    }
-}
-
-int32_t myss_mac_shelf_add_item(
-    uint64_t item_id,
-    const uint8_t *title_utf8,
-    uint64_t title_len,
-    const uint8_t *path_utf8,
-    uint64_t path_len
-) {
-    @autoreleasepool {
-        if (g_shelf_ctrl == nil) {
-            int32_t rc = myss_mac_shelf_show();
-            if (rc != MYSS_MAC_OK) return rc;
-        }
-        NSString *title = win_copy_utf8(title_utf8, title_len);
-        NSString *path = win_copy_utf8(path_utf8, path_len);
-        NSButton *btn = win_make_button(title.length > 0 ? title : @"Capture", title, @selector(onItemCopy:), g_shelf_ctrl, NSMakeRect(0, 0, 128, 62));
-        btn.bezelStyle = NSBezelStyleRegularSquare;
-        [btn.heightAnchor constraintEqualToConstant:62.0].active = YES;
-        btn.tag = (NSInteger)item_id;
-        btn.toolTip = path;
-        [g_shelf_ctrl.stack addArrangedSubview:btn];
-        return MYSS_MAC_OK;
-    }
-}
-
-void myss_mac_shelf_close(void) {
-    @autoreleasepool {
-        MyssShelfController *ctrl = g_shelf_ctrl;
-        g_shelf_ctrl = nil;
-        if (ctrl != nil) {
-            ctrl.panel.delegate = nil;
-            [ctrl.panel orderOut:nil];
-            [ctrl.panel close];
-            ctrl.panel = nil;
-        }
-    }
-}
+#include "capture_library.h"
 
 /* ---- 4-Tab Settings Window with VoiceOver NSAccessibility ---- */
 
-@interface MyssSettingsWindowController : NSObject <NSWindowDelegate>
-@property (nonatomic, strong) NSWindow *window;
-@property (nonatomic, strong) NSSegmentedControl *tabSegment;
-@property (nonatomic, strong) NSTabView *tabView;
-@property (nonatomic, strong) NSButton *autoCopyCheck;
-@property (nonatomic, strong) NSButton *loginItemCheck;
-@property (nonatomic, strong) NSPopUpButton *formatPopup;
-@property (nonatomic, strong) NSPopUpButton *langPopup;
-@property (nonatomic, strong) NSSlider *qualitySlider;
-@property (nonatomic, copy) NSString *loadedJson;
-@end
-
-@implementation MyssSettingsWindowController
-- (void)onTabChanged:(NSSegmentedControl *)sender {
-    NSInteger idx = sender.selectedSegment;
-    if (idx >= 0 && idx < self.tabView.numberOfTabViewItems) {
-        [self.tabView selectTabViewItemAtIndex:idx];
-    }
-}
-- (void)onSave:(id)sender {
-    (void)sender;
-    int64_t flags = (self.autoCopyCheck.state == NSControlStateValueOn ? 1 : 0)
-                  | (self.loginItemCheck.state == NSControlStateValueOn ? 2 : 0);
-    int64_t fmt = (int64_t)self.formatPopup.indexOfSelectedItem;
-    int64_t lang = (int64_t)self.langPopup.indexOfSelectedItem;
-    int64_t qual = (int64_t)llround(self.qualitySlider.doubleValue);
-    myss_mac_event_push(MYSS_EVENT_SETTINGS_SAVED, flags, fmt, lang, qual, 0, 0);
-}
-- (void)onOpenPermissions:(id)sender {
-    (void)sender;
-    myss_mac_event_push(MYSS_EVENT_MENU_PERMISSIONS, 0, 0, 0, 0, 0, 0);
-}
-- (void)windowWillClose:(NSNotification *)notification {
-    (void)notification;
-    myss_mac_event_push(MYSS_EVENT_SETTINGS_CLOSED, 0, 0, 0, 0, 0, 0);
-}
-@end
-
-static MyssSettingsWindowController *g_settings_ctrl = nil;
-
-static MyssSettingsWindowController *win_build_settings_controller(NSString *langTag, NSString *cfgJson) {
-    BOOL isEn = [langTag isEqualToString:@"en"];
-    BOOL isHant = [langTag isEqualToString:@"zh-Hant"];
-    NSString *titleStr = isEn ? @"MySs Settings" : (isHant ? @"MySs 設定" : @"MySs 设置");
-    NSString *tab1 = isEn ? @"General" : (isHant ? @"一般" : @"通用");
-    NSString *tab2 = isEn ? @"Capture" : (isHant ? @"擷取" : @"截图");
-    NSString *tab3 = isEn ? @"OCR & Translate" : (isHant ? @"辨識與翻譯" : @"识字与翻译");
-    NSString *tab4 = isEn ? @"Shortcuts" : (isHant ? @"快捷鍵" : @"快捷键");
-
-    MyssSettingsWindowController *ctrl = [[MyssSettingsWindowController alloc] init];
-    ctrl.loadedJson = cfgJson ?: @"{}";
-
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(220, 180, 620, 420)
-                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
-                                                  backing:NSBackingStoreBuffered
-                                                    defer:NO];
-    win.title = titleStr;
-    win.releasedWhenClosed = NO;
-    win.delegate = ctrl;
-
-    NSSegmentedControl *tabSeg = [NSSegmentedControl segmentedControlWithLabels:@[tab1, tab2, tab3, tab4]
-                                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                                         target:ctrl
-                                                                         action:@selector(onTabChanged:)];
-    tabSeg.selectedSegment = 0;
-    tabSeg.frame = NSMakeRect(100, 376, 420, 28);
-    tabSeg.accessibilityLabel = titleStr;
-    [win.contentView addSubview:tabSeg];
-
-    NSTabView *tabs = [[NSTabView alloc] initWithFrame:NSMakeRect(16, 54, 588, 312)];
-    tabs.tabViewType = NSNoTabsBezelBorder;
-    tabs.accessibilityLabel = titleStr;
-
-    /* Tab 1: General */
-    NSTabViewItem *it1 = [[NSTabViewItem alloc] initWithIdentifier:@"general"];
-    it1.label = tab1;
-    NSView *v1 = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 310)];
-    NSTextField *langLbl = [NSTextField labelWithString:(isEn ? @"Interface Language" : (isHant ? @"介面語言" : @"界面语言"))];
-    langLbl.frame = NSMakeRect(20, 250, 180, 22);
-    langLbl.accessibilityLabel = langLbl.stringValue;
-    [v1 addSubview:langLbl];
-
-    NSPopUpButton *langPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(210, 246, 220, 26) pullsDown:NO];
-    [langPop addItemsWithTitles:@[@"简体中文", @"繁體中文", @"English"]];
-    langPop.accessibilityLabel = langLbl.stringValue;
-    [v1 addSubview:langPop];
-
-    NSButton *loginChk = [NSButton checkboxWithTitle:(isEn ? @"Launch MySs at login" : (isHant ? @"登入時自動啟動 MySs" : @"登录时自动启动 MySs"))
-                                              target:nil action:nil];
-    loginChk.frame = NSMakeRect(20, 200, 320, 24);
-    loginChk.accessibilityLabel = loginChk.title;
-    [v1 addSubview:loginChk];
-
-    NSButton *copyChk = [NSButton checkboxWithTitle:(isEn ? @"Copy screenshot automatically" : (isHant ? @"完成截圖後自動複製" : @"完成截图后自动复制"))
-                                             target:nil action:nil];
-    copyChk.state = NSControlStateValueOn;
-    copyChk.frame = NSMakeRect(20, 164, 340, 24);
-    copyChk.accessibilityLabel = copyChk.title;
-    [v1 addSubview:copyChk];
-
-    NSString *permBtnTitle = isEn ? @"Open Permission Guide..." : (isHant ? @"開啟權限引導…" : @"打开权限引导…");
-    [v1 addSubview:win_make_button(permBtnTitle, permBtnTitle, @selector(onOpenPermissions:), ctrl, NSMakeRect(20, 108, 210, 28))];
-    it1.view = v1;
-
-    /* Tab 2: Capture */
-    NSTabViewItem *it2 = [[NSTabViewItem alloc] initWithIdentifier:@"capture"];
-    it2.label = tab2;
-    NSView *v2 = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 310)];
-    NSTextField *fmtLbl = [NSTextField labelWithString:(isEn ? @"Default Export Format" : (isHant ? @"預設匯出格式" : @"默认导出格式"))];
-    fmtLbl.frame = NSMakeRect(20, 250, 180, 22);
-    fmtLbl.accessibilityLabel = fmtLbl.stringValue;
-    [v2 addSubview:fmtLbl];
-
-    NSPopUpButton *fmtPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(210, 246, 200, 26) pullsDown:NO];
-    [fmtPop addItemsWithTitles:@[@"PNG", @"JPEG", @"GIF", @"MP4"]];
-    fmtPop.accessibilityLabel = fmtLbl.stringValue;
-    [v2 addSubview:fmtPop];
-
-    NSTextField *qLbl = [NSTextField labelWithString:(isEn ? @"JPEG Quality (50-100)" : (isHant ? @"JPEG 畫質 (50-100)" : @"JPEG 质量 (50-100)"))];
-    qLbl.frame = NSMakeRect(20, 204, 180, 22);
-    qLbl.accessibilityLabel = qLbl.stringValue;
-    [v2 addSubview:qLbl];
-
-    NSSlider *qSlider = [NSSlider sliderWithValue:90.0 minValue:50.0 maxValue:100.0 target:nil action:nil];
-    qSlider.frame = NSMakeRect(210, 202, 220, 24);
-    qSlider.accessibilityLabel = qLbl.stringValue;
-    [v2 addSubview:qSlider];
-    it2.view = v2;
-
-    /* Tab 3: OCR & Translate */
-    NSTabViewItem *it3 = [[NSTabViewItem alloc] initWithIdentifier:@"ocr"];
-    it3.label = tab3;
-    NSView *v3 = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 310)];
-    NSTextField *ocrInfo = [NSTextField labelWithString:(isEn ? @"OCR Engine: Isolated --vision-worker subprocess (120s cold / 20s warm)"
-                                                              : (isHant ? @"辨識引擎：獨立 --vision-worker 子行程（冷啟動 120s / 熱啟動 20s）"
-                                                                        : @"识字引擎：独立 --vision-worker 子进程（冷启动 120s / 热启动 20s）"))];
-    ocrInfo.frame = NSMakeRect(20, 250, 520, 22);
-    ocrInfo.accessibilityLabel = ocrInfo.stringValue;
-    [v3 addSubview:ocrInfo];
-
-    NSTextField *trInfo = [NSTextField labelWithString:(isEn ? @"Translate: OpenAI / Anthropic / Gemini SSE + Cloud + Local Dictionary + TTS"
-                                                             : (isHant ? @"翻譯引擎：OpenAI / Anthropic / Gemini 串流 + 雲端 + 本機詞典 + 朗讀"
-                                                                       : @"翻译引擎：OpenAI / Anthropic / Gemini 流式 + 云端 + 本地词典 + 朗读"))];
-    trInfo.frame = NSMakeRect(20, 214, 520, 22);
-    trInfo.accessibilityLabel = trInfo.stringValue;
-    [v3 addSubview:trInfo];
-
-    NSTextField *kcInfo = [NSTextField labelWithString:(isEn ? @"API Keys: Stored in macOS Keychain (service: myss), never plaintext"
-                                                             : (isHant ? @"金鑰安全：僅存於 macOS 鑰匙圈（服務名 myss），不寫入明文"
-                                                                       : @"密钥安全：仅存于 macOS 钥匙串（服务名 myss），不写入明文"))];
-    kcInfo.frame = NSMakeRect(20, 178, 520, 22);
-    kcInfo.accessibilityLabel = kcInfo.stringValue;
-    [v3 addSubview:kcInfo];
-    it3.view = v3;
-
-    /* Tab 4: Shortcuts */
-    NSTabViewItem *it4 = [[NSTabViewItem alloc] initWithIdentifier:@"shortcuts"];
-    it4.label = tab4;
-    NSView *v4 = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 310)];
-    NSArray<NSString *> *hkRows = isEn
-        ? @[@"Area Capture: Opt+A", @"Fullscreen Capture: Opt+Shift+A", @"Long Screenshot: Opt+L", @"Pin Clipboard: Opt+P", @"OCR Capture: Opt+O", @"Record MP4: Opt+R", @"Translate: Opt+T  |  Shelf: Opt+S"]
-        : (isHant
-            ? @[@"區域截圖：⌥A", @"全螢幕截圖：⌥⇧A", @"長截圖：⌥L", @"貼圖剪貼板：⌥P", @"截圖辨識：⌥O", @"錄屏 MP4：⌥R", @"文本翻譯：⌥T  |  暫存架：⌥S"]
-            : @[@"区域截图：⌥A", @"全屏截图：⌥⇧A", @"长截图：⌥L", @"贴图剪贴板：⌥P", @"截图识字：⌥O", @"录屏 MP4：⌥R", @"文本翻译：⌥T  |  暂存架：⌥S"]);
-    for (NSUInteger i = 0; i < hkRows.count; i++) {
-        NSTextField *row = [NSTextField labelWithString:hkRows[i]];
-        row.frame = NSMakeRect(20, 254.0 - (CGFloat)i * 32.0, 500, 22);
-        row.accessibilityLabel = row.stringValue;
-        [v4 addSubview:row];
-    }
-    it4.view = v4;
-
-    [tabs addTabViewItem:it1];
-    [tabs addTabViewItem:it2];
-    [tabs addTabViewItem:it3];
-    [tabs addTabViewItem:it4];
-    [win.contentView addSubview:tabs];
-
-    NSString *saveStr = isEn ? @"Save Settings" : (isHant ? @"儲存設定" : @"保存设置");
-    [win.contentView addSubview:win_make_button(saveStr, saveStr, @selector(onSave:), ctrl, NSMakeRect(468, 14, 136, 28))];
-
-    ctrl.window = win;
-    ctrl.tabSegment = tabSeg;
-    ctrl.tabView = tabs;
-    ctrl.autoCopyCheck = copyChk;
-    ctrl.loginItemCheck = loginChk;
-    ctrl.formatPopup = fmtPop;
-    ctrl.langPopup = langPop;
-    ctrl.qualitySlider = qSlider;
-    return ctrl;
-}
+#include "settings_window.h"
 
 int32_t myss_mac_settings_window_show(const uint8_t *config_json, uint64_t config_len) {
     @autoreleasepool {
         if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
+        BOOL services=workspace_services_requested;
+        workspace_services_requested=NO;
+        if (g_settings_ctrl.window.visible) {
+            if (services) [g_settings_ctrl selectPage:4];
+            win_activate_app();
+            [g_settings_ctrl.window makeKeyAndOrderFront:nil];
+            return MYSS_MAC_OK;
+        }
         myss_mac_settings_window_close();
         NSString *json = win_copy_utf8(config_json, config_len);
         MyssSettingsWindowController *ctrl = win_build_settings_controller(@"zh-Hans", json);
         g_settings_ctrl = ctrl;
+        if (services) [ctrl selectPage:4];
+        myss_surface(ctrl.window);
         win_activate_app();
         [ctrl.window center];
         [ctrl.window makeKeyAndOrderFront:nil];
@@ -1407,28 +1341,6 @@ void myss_mac_settings_window_close(void) {
 }
 
 /* ---- History Preview & QuickAccess Floating Card ---- */
-
-@interface MyssHistoryWindowDelegate : NSObject <NSWindowDelegate>
-@property (nonatomic, strong) NSWindow *window;
-@end
-
-static NSWindow *g_history_win = nil;
-static MyssHistoryWindowDelegate *g_history_del = nil;
-
-@implementation MyssHistoryWindowDelegate
-- (void)windowWillClose:(NSNotification *)notification {
-    (void)notification;
-    if (g_history_win == self.window) {
-        g_history_win = nil;
-    }
-    if (g_history_del == self) {
-        g_history_del = nil;
-    }
-    self.window.delegate = nil;
-    self.window = nil;
-    myss_mac_event_push(MYSS_EVENT_HISTORY_CLOSED, 0, 0, 0, 0, 0, 0);
-}
-@end
 
 @interface MyssQuickAccessController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSPanel *panel;
@@ -1461,54 +1373,6 @@ static MyssQuickAccessController *g_quick_ctrl = nil;
     myss_mac_reclaim_memory();
 }
 @end
-
-int32_t myss_mac_history_window_show(const uint8_t *summary_utf8, uint64_t summary_len) {
-    @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        myss_mac_history_window_close();
-        NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(200, 200, 520, 360)
-                                                    styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
-                                                      backing:NSBackingStoreBuffered
-                                                        defer:NO];
-        win.title = @"MySs Capture History";
-        win.releasedWhenClosed = NO;
-        MyssHistoryWindowDelegate *del = [[MyssHistoryWindowDelegate alloc] init];
-        del.window = win;
-        win.delegate = del;
-        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(12, 12, 496, 336)];
-        scroll.hasVerticalScroller = YES;
-        NSTextView *tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 492, 332)];
-        tv.string = win_copy_utf8(summary_utf8, summary_len);
-        tv.editable = NO;
-        tv.font = [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular];
-        tv.accessibilityLabel = @"Capture history list";
-        scroll.documentView = tv;
-        [win.contentView addSubview:scroll];
-        g_history_del = del;
-        g_history_win = win;
-        win_activate_app();
-        [win center];
-        [win makeKeyAndOrderFront:nil];
-        return MYSS_MAC_OK;
-    }
-}
-
-void myss_mac_history_window_close(void) {
-    @autoreleasepool {
-        NSWindow *win = g_history_win;
-        MyssHistoryWindowDelegate *del = g_history_del;
-        g_history_win = nil;
-        g_history_del = nil;
-        if (del != nil) {
-            del.window = nil;
-        }
-        if (win != nil) {
-            win.delegate = nil;
-            [win orderOut:nil];
-            [win close];
-        }
-    }
-}
 
 static NSImage *win_thumbnail_from_cgimage(CGImageRef src, uint32_t max_edge) {
     if (src == NULL) return nil;
@@ -1653,14 +1517,16 @@ static MyssLazyPngProvider *g_lazy_provider = nil;
 @implementation MyssLazyPngProvider
 - (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
     (void)pasteboard;
-    if ([type isEqualToString:NSPasteboardTypePNG]) {
+    if ([type isEqualToString:NSPasteboardTypePNG] || [type isEqualToString:NSPasteboardTypeTIFF]) {
         NSData *data = self.pngData;
         if (data == nil && self.filePath.length > 0) {
             data = [NSData dataWithContentsOfFile:self.filePath options:NSDataReadingMappedIfSafe error:nil];
         }
-        if (data != nil) {
-            [item setData:data forType:NSPasteboardTypePNG];
+        if (data && [type isEqualToString:NSPasteboardTypeTIFF]) {
+            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:data];
+            data = rep.TIFFRepresentation;
         }
+        if (data) [item setData:data forType:type];
     } else if ([type isEqualToString:NSPasteboardTypeFileURL] && self.filePath.length > 0) {
         NSURL *u = [NSURL fileURLWithPath:self.filePath];
         [item setString:u.absoluteString forType:NSPasteboardTypeFileURL];
@@ -1679,8 +1545,32 @@ static MyssLazyPngProvider *g_lazy_provider = nil;
 }
 @end
 
-/* mode: 0=ImageOnly, 1=ImageAndFileUrl, 2=TempPngPathText, 3=LazyImagePromise */
-int32_t myss_mac_clipboard_write_smart(
+static int myss_projection(NSString *bundle) {
+    if ([bundle isEqual:@"com.apple.finder"]) return 1;
+    if ([@[@"com.apple.Terminal",@"com.googlecode.iterm2",@"dev.warp.Warp-Stable",@"com.mitchellh.ghostty",@"net.kovidgoyal.kitty",@"org.alacritty",@"com.github.wez.wezterm"] containsObject:bundle]) return 2;
+    return 3;
+}
+
+static int32_t myss_promise_png(NSPasteboard *pb, NSData *owned, NSString *path, BOOL includeURL) {
+    MyssLazyPngProvider *provider=[MyssLazyPngProvider new];
+    provider.pngData=owned;
+    provider.filePath=path;
+    NSPasteboardItem *item=[NSPasteboardItem new];
+    // TIFF is decoded on demand. Avoid offering a second full bitmap for long captures.
+    uint32_t w = 0, h = 0;
+    if (owned.length >= 24 && !memcmp(owned.bytes,"\x89PNG\r\n\x1a\n",8)) {
+        memcpy(&w,(const uint8_t *)owned.bytes+16,4);
+        memcpy(&h,(const uint8_t *)owned.bytes+20,4);
+    }
+    BOOL tiff = w && h && (uint64_t)ntohl(w)*ntohl(h) <= 12000000;
+    [item setDataProvider:provider forTypes:tiff ? @[NSPasteboardTypePNG,NSPasteboardTypeTIFF] : @[NSPasteboardTypePNG]];
+    if (includeURL) [item setString:[NSURL fileURLWithPath:path].absoluteString forType:NSPasteboardTypeFileURL];
+    if (![pb writeObjects:@[item]]) return MYSS_MAC_ERR_FAILED;
+    g_lazy_provider=provider;
+    return MYSS_MAC_OK;
+}
+
+static int32_t myss_write_projection(NSPasteboard *pb, NSString *bundle,
     const uint8_t *png,
     uint64_t png_len,
     const uint8_t *file_path,
@@ -1691,42 +1581,49 @@ int32_t myss_mac_clipboard_write_smart(
         if (png == NULL || png_len == 0u || png_len > MYSS_MAC_MAX_BUF_BYTES) {
             return MYSS_MAC_ERR_INVALID_ARG;
         }
-        NSData *pngData = [NSData dataWithBytes:png length:(size_t)png_len];
+        NSData *pngData = [NSData dataWithBytesNoCopy:(void *)png length:(size_t)png_len freeWhenDone:NO];
         NSString *pathStr = win_copy_utf8(file_path, file_path_len);
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (mode == 3) {
+            mode = myss_projection(bundle);
+            if (mode == 3 && !pathStr.length) {
+                NSData *owned = [NSData dataWithBytes:png length:(NSUInteger)png_len];
+                [pb clearContents];
+                return myss_promise_png(pb,owned,nil,NO);
+            }
+            if (!pathStr.length) {
+                NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"MySs-Clipboard"];
+                NSFileManager *files = NSFileManager.defaultManager;
+                [files createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil];
+                for (NSString *name in [files contentsOfDirectoryAtPath:dir error:nil]) {
+                    if (![name hasPrefix:@"clip-"] || ![name hasSuffix:@".png"]) continue;
+                    NSString *path = [dir stringByAppendingPathComponent:name];
+                    if ([files attributesOfItemAtPath:path error:nil].fileModificationDate.timeIntervalSinceNow < -86400) [files removeItemAtPath:path error:nil];
+                }
+                pathStr = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"clip-%@.png", NSUUID.UUID.UUIDString]];
+            }
+        }
+        if (mode && (!pathStr.length || ![pngData writeToFile:pathStr atomically:YES])) mode = 0;
+        if (mode==0) pngData = [NSData dataWithBytes:png length:(size_t)png_len];
         [pb clearContents];
 
         if (mode == 2 && pathStr.length > 0) {
             g_lazy_provider = nil;
-            [pngData writeToFile:pathStr atomically:YES];
             return [pb setString:pathStr forType:NSPasteboardTypeString] ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
         }
-        if (mode == 3) {
-            MyssLazyPngProvider *prov = [[MyssLazyPngProvider alloc] init];
-            if (pathStr.length > 0 && [pngData writeToFile:pathStr atomically:YES]) {
-                prov.pngData = nil; /* Keep zero PNG bytes resident in RAM; stream on demand from disk */
-                prov.filePath = pathStr;
-            } else {
-                prov.pngData = pngData;
-                prov.filePath = pathStr;
-            }
-            g_lazy_provider = prov;
-            NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
-            NSMutableArray<NSPasteboardType> *types = [NSMutableArray arrayWithObject:NSPasteboardTypePNG];
-            if (pathStr.length > 0) [types addObject:NSPasteboardTypeFileURL];
-            [item setDataProvider:prov forTypes:types];
-            return [pb writeObjects:@[item]] ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
-        }
+        if (mode==3 || mode==1) return myss_promise_png(pb,nil,pathStr,mode==1);
         g_lazy_provider = nil;
         NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
         [item setData:pngData forType:NSPasteboardTypePNG];
-        if (mode == 1 && pathStr.length > 0) {
-            [pngData writeToFile:pathStr atomically:YES];
-            [item setString:[NSURL fileURLWithPath:pathStr].absoluteString forType:NSPasteboardTypeFileURL];
-        }
         return [pb writeObjects:@[item]] ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
     }
 }
+
+int32_t myss_mac_clipboard_write_smart(const uint8_t *png,uint64_t len,const uint8_t *path,uint64_t pathLen,int32_t mode) {
+    NSString *bundle=NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
+    return myss_write_projection(NSPasteboard.generalPasteboard,bundle,png,len,path,pathLen,mode);
+}
+
+#include "longshot_process.h"
 
 /* ---- SMAppService Login Item, CopySymbolicHotKeys Conflict Scanner, OS Build & Memory Relief ---- */
 
@@ -2355,6 +2252,9 @@ void myss_mac_permission_guide_close(void) {
 static void audit_collect_views(NSView *root, NSMutableArray<NSView *> *out) {
     if (root == nil) return;
     [out addObject:root];
+    // AppKit may create private text fields for a button's title after layout.
+    // VoiceOver exposes the labeled button as a single control.
+    if ([root isKindOfClass:NSButton.class]) return;
     for (NSView *sub in root.subviews) {
         audit_collect_views(sub, out);
     }
@@ -2463,7 +2363,12 @@ int32_t myss_mac_debug_render_audit(
         if (dir.length == 0) return MYSS_MAC_ERR_INVALID_ARG;
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 
-        /* Ensure AppKit is initialized in accessory mode without activating foreground UI */
+        // Scope the language override to this debug-render process.
+        NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+        NSDictionary *previous=[defaults volatileDomainForName:NSArgumentDomain];
+        NSMutableDictionary *args=[previous mutableCopy] ?: [NSMutableDictionary new];
+        args[@"MySs.language"]=[lang hasPrefix:@"en"] ? @"En" : [lang isEqual:@"zh-Hant"] ? @"ZhHant" : @"ZhHans";
+        [defaults setVolatileDomain:args forName:NSArgumentDomain];
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
@@ -2483,29 +2388,25 @@ int32_t myss_mac_debug_render_audit(
             NSImage *ocrSample = audit_make_sample_image(360.0, 220.0, NO);
             NSImage *collageSample = audit_make_sample_image(640.0, 400.0, YES);
             NSArray<NSValue *> *sampleBoxes = @[
-                [NSValue valueWithRect:CGRectMake(0.04, 0.06, 0.62, 0.13)],
-                [NSValue valueWithRect:CGRectMake(0.05, 0.30, 0.86, 0.12)],
-                [NSValue valueWithRect:CGRectMake(0.05, 0.47, 0.72, 0.12)],
-                [NSValue valueWithRect:CGRectMake(0.05, 0.64, 0.84, 0.12)]
+                [NSValue valueWithRect:CGRectMake(0.04, 0.86, 0.51, 0.09)],
+                [NSValue valueWithRect:CGRectMake(0.05, 0.59, 0.86, 0.10)],
+                [NSValue valueWithRect:CGRectMake(0.05, 0.42, 0.72, 0.10)],
+                [NSValue valueWithRect:CGRectMake(0.05, 0.27, 0.84, 0.10)]
             ];
             NSString *sampleOcrText = @"MySs Pure Blood Rewrite\nLine 1: ScreenCaptureKit + Display P3\nLine 2: Vision OCR 隔离进程识别\nLine 3: 16-Band SIMD Scroll Stitcher";
 
             MyssSettingsWindowController *sc = win_build_settings_controller(lang, @"{}");
-            MyssOcrWindowController *oc = win_build_ocr_controller(ocrSample, sampleBoxes, sampleOcrText, @"Copy Text", @"Translate");
+            MyssOcrWindowController *oc = win_build_ocr_controller(ocrSample, sampleBoxes, sampleOcrText, myss_ui(@"复制文字",@"複製文字",@"Copy Text"),myss_ui(@"翻译",@"翻譯",@"Translate"));
             MyssTranslateWindowController *tc = win_build_translate_controller(
                 @"MySs is a native macOS screenshot, OCR, and recording tool rewritten in Blood.",
                 @"MySs 是一款使用 Blood 语言重写的原生 macOS 截图、识字与录屏工具。"
             );
-            MyssCollageWindowController *cc = win_build_collage_controller(collageSample);
-            MyssShelfController *sh = win_build_shelf_controller();
+            MyssCollageWindowController *cc = win_build_collage_controller();
+            cc.previewView.image = collageSample;
+            cc.status.stringValue = @"640 × 400";
+            MyssShelfController *sh = win_build_shelf_controller(NO);
             MyssPermissionGuideController *pg = win_build_permission_guide_controller(MYSS_PERM_SCREEN_RECORDING, lang);
-            for (NSUInteger s = 0; s < 3; s++) {
-                NSString *lbl = [NSString stringWithFormat:@"Shot #%lu", (unsigned long)(s + 1)];
-                NSButton *card = win_make_button(lbl, lbl, nil, nil, NSMakeRect(0, 0, 128, 62));
-                card.bezelStyle = NSBezelStyleRegularSquare;
-                [card.heightAnchor constraintEqualToConstant:62.0].active = YES;
-                [sh.stack addArrangedSubview:card];
-            }
+            [sh reload];
 
             weakSettings = sc;
             weakOcr = oc;
@@ -2514,10 +2415,10 @@ int32_t myss_mac_debug_render_audit(
             weakShelf = sh;
             weakPerm = pg;
 
-            /* LiveText aspect-fit check on 200x100 image inside 390x432 view */
+            /* Verify aspect fit after expanding the window as well as at launch. */
             oc.liveView.image = [[NSImage alloc] initWithSize:NSMakeSize(200, 100)];
             NSRect fit = [oc.liveView aspectFitRect];
-            if (fabs(fit.size.width - 390.0) > 1.0 || fabs(fit.size.height - 195.0) > 1.0) {
+            if (fit.size.width<380 || fabs(fit.size.width-NSWidth(oc.liveView.bounds))>1 || fabs(fit.size.height*2-fit.size.width)>1) {
                 liveTextOk = false;
             }
             oc.liveView.image = ocrSample;
@@ -2525,9 +2426,6 @@ int32_t myss_mac_debug_render_audit(
             /* Inspect every control across all windows & all 4 Settings tabs before snapshot layout */
             NSMutableArray<NSView *> *allViews = [NSMutableArray array];
             audit_collect_views(sc.window.contentView, allViews);
-            for (NSTabViewItem *tab in sc.tabView.tabViewItems) {
-                audit_collect_views(tab.view, allViews);
-            }
             audit_collect_views(oc.window.contentView, allViews);
             audit_collect_views(tc.panel.contentView, allViews);
             audit_collect_views(cc.window.contentView, allViews);
@@ -2561,17 +2459,26 @@ int32_t myss_mac_debug_render_audit(
             }
 
             /* Render offscreen window PNG snapshots for visual verification */
-            NSArray<NSString *> *tabSlugs = @[@"general", @"capture", @"ocr", @"shortcuts"];
-            for (NSInteger ti = 0; ti < 4; ti++) {
-                sc.tabSegment.selectedSegment = ti;
-                [sc.tabView selectTabViewItemAtIndex:ti];
+            NSArray<NSString *> *tabSlugs = @[@"general", @"capture", @"ocr", @"shortcuts", @"services", @"appearance"];
+            for (NSInteger ti = 0; ti < (NSInteger)tabSlugs.count; ti++) {
+                [sc selectPage:ti];
                 NSString *fname = [NSString stringWithFormat:@"settings-%@-%@.png", tabSlugs[(NSUInteger)ti], lang];
                 audit_save_window_png(sc.window, [dir stringByAppendingPathComponent:fname]);
             }
-            sc.tabSegment.selectedSegment = 0;
-            [sc.tabView selectTabViewItemAtIndex:0];
+            [sc selectPage:0];
 
             audit_save_window_png(oc.window, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"ocr-livetext-%@.png", lang]]);
+            [oc.window setContentSize:NSMakeSize(1088,864)];
+            MyssTextWorkspace *workspace=(MyssTextWorkspace *)oc.window.contentView;
+            [workspace showResult:YES compare:NO];
+            [workspace display:@"MySs 是一款原生截图工具。\n它支持截图识字和滚动长截图。" secondary:NO valid:YES];
+            workspace.state=MyssDone;
+            if (NSHeight(oc.liveView.frame)<740 || NSMaxX(workspace.source.frame)<1070) liveTextOk=false;
+            audit_save_window_png(oc.window,[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"ocr-translation-%@.png",lang]]);
+            [workspace.engine selectItemAtIndex:MyssCompare];
+            [workspace showResult:YES compare:YES];
+            [workspace display:@"MySs 支持在同一窗口识字和翻译。" secondary:YES valid:YES];
+            audit_save_window_png(oc.window,[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"ocr-compare-%@.png",lang]]);
             audit_save_window_png(tc.panel,  [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"translate-%@.png", lang]]);
             audit_save_window_png(cc.window, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"collage-%@.png", lang]]);
             audit_save_window_png(sh.panel,  [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"shelf-%@.png", lang]]);
@@ -2617,6 +2524,7 @@ int32_t myss_mac_debug_render_audit(
 
         myss_mac_reclaim_memory();
 
+        [defaults setVolatileDomain:previous ?: @{} forName:NSArgumentDomain];
         if (truncIssues.count > 0) return 2;
         if (leakIssues.count > 0)  return 3;
         if (!liveTextOk)           return 4;

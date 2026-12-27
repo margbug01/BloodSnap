@@ -17,7 +17,7 @@ priv const MAC_ERR_UNSUPPORTED: i32 = -8i32
 priv const CS_SRGB: i32 = 0i32
 priv const CS_DISPLAY_P3: i32 = 1i32
 
-priv const MAX_BUF_BYTES: u64 = 134217728u64
+pub const MAX_BUF_BYTES: u64 = 134217728u64
 priv const MAX_SECRET_BYTES: u64 = 65536u64
 
 /// Event inbox codes (`HostEvent.kind`).
@@ -56,6 +56,7 @@ pub const EVENT_LONGSHOT_UNDO: u32 = 42u32
 pub const EVENT_LONGSHOT_STOP: u32 = 43u32
 pub const EVENT_LONGSHOT_COPY: u32 = 44u32
 pub const EVENT_LONGSHOT_SAVE: u32 = 45u32
+pub const EVENT_LONGSHOT_AXIS: u32 = 46u32
 pub const EVENT_REC_STOP: u32 = 50u32
 pub const EVENT_REC_PAUSE_TOGGLE: u32 = 51u32
 pub const EVENT_REC_CANCEL: u32 = 52u32
@@ -73,7 +74,7 @@ pub const EVENT_OCR_TRANSLATE: u32 = 81u32
 pub const EVENT_OCR_CLOSED: u32 = 82u32
 pub const EVENT_SETTINGS_SAVED: u32 = 85u32
 pub const EVENT_SETTINGS_CLOSED: u32 = 86u32
-pub const EVENT_COLLAGE_EXPORT: u32 = 90u32
+pub const EVENT_COLLAGE_LAYOUT: u32 = 90u32
 pub const EVENT_COLLAGE_CLOSED: u32 = 91u32
 pub const EVENT_SHELF_ITEM_COPY: u32 = 95u32
 pub const EVENT_SHELF_ITEM_DELETE: u32 = 96u32
@@ -258,6 +259,8 @@ pub extern service MacSys {
 
     fn event_clear() = "myss_mac_event_clear"
 
+    fn longshot_worker_init() -> i32 = "myss_mac_longshot_worker_init"
+    fn longshot_worker_result() -> i32 = "myss_mac_longshot_worker_result"
     fn app_init() -> i32 = "myss_mac_app_init"
     fn pump_events(timeout_ms: u32) -> i32 = "myss_mac_pump_events"
     fn register_hotkey(id: u32, keycode: u32, modifiers: u32) -> i32 = "myss_mac_register_hotkey"
@@ -326,7 +329,7 @@ pub extern service MacSys {
         mut out_len: u64,
     ) -> i32 = "myss_mac_render_annotations_rgba"
 
-    fn capture_and_begin_overlay(display_id: u32, lang_tag: [u8]) -> i32 = "myss_mac_capture_and_begin_overlay"
+    fn capture_and_begin_overlay(display_id: u32, action: u32, lang_tag: [u8]) -> i32 = "myss_mac_capture_and_begin_overlay"
 
     fn overlay_begin(
         rgba: [u8],
@@ -407,7 +410,8 @@ pub extern service MacSys {
     fn ax_selected_text(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_ax_selected_text"
 
     // Wave 2: LongShot SCStream + Synthetic Scroll + Live Preview
-    fn longshot_stream_start(display_id: u32, x: f64, y: f64, w: f64, h: f64, fps: u32) -> i32 = "myss_mac_longshot_stream_start"
+    fn longshot_window(display_id: u32, x: f64, y: f64, w: f64, h: f64, mut wx: f64, mut wy: f64, mut ww: f64, mut wh: f64) -> f64 = "myss_mac_longshot_window"
+    fn longshot_stream_start(display_id: u32, x: f64, y: f64, w: f64, h: f64, fps: u32, horizontal: i32) -> i32 = "myss_mac_longshot_stream_start"
     fn longshot_stream_poll_frame(
         mut out_w: u32,
         mut out_h: u32,
@@ -419,10 +423,18 @@ pub extern service MacSys {
     fn post_synthetic_scroll(screen_x: f64, screen_y: f64, delta_y: i32, delta_x: i32, scroll_count: u32) -> i32 = "myss_mac_post_synthetic_scroll"
     fn seconds_since_user_input() -> f64 = "myss_mac_seconds_since_user_input"
     fn longshot_preview_show(anchor_x: f64, anchor_y: f64) -> i32 = "myss_mac_longshot_preview_show"
-    fn longshot_preview_update(rgba: [u8], w: u32, h: u32, status: [u8]) -> i32 = "myss_mac_longshot_preview_update"
+    fn longshot_committed(save: i32) = "myss_mac_longshot_committed"
+    fn longshot_store_close() = "myss_mac_longshot_store_close"
+    fn longshot_pressure() -> i32 = "myss_mac_longshot_pressure"
+    fn longshot_append(strip: [u8], frame: [u8], keep: u64, width: u32, top: i32, horizontal: i32) -> i32 = "myss_mac_longshot_append"
+    fn longshot_pop(mut frame: [u8]) -> i32 = "myss_mac_longshot_pop"
+    fn longshot_render(low: [u8], high: [u8], width: u32, height: u32, top: i32, bottom: i32,
+        before: u32, after: u32, horizontal: i32, scale: f64, action: i32, status: [u8]) -> i32 = "myss_mac_longshot_render"
     fn longshot_preview_close() = "myss_mac_longshot_preview_close"
 
     // Wave 2: Screen Recording (MP4 / SparseGIF / Trim / HUD)
+    fn rec_mic_enabled() -> i32 = "myss_mac_rec_mic_enabled"
+    fn rec_cancel_live() = "myss_mac_rec_cancel_live"
     fn rec_start_live(
         display_id: u32,
         x: f64,
@@ -478,11 +490,13 @@ pub extern service MacSys {
     fn rec_recovered_dir(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_rec_recovered_dir"
 
     // Wave 3: Full UI Suite, SSE, TTS/NL, Extended AX, Smart Clipboard & Debug Audit
-    fn ocr_window_show(rgba: [u8], w: u32, h: u32, boxes_f64: [f64], text_utf8: [u8]) -> i32 = "myss_mac_ocr_window_show"
-    fn ocr_window_show_cached(boxes_f64: [f64], text_utf8: [u8]) -> i32 = "myss_mac_ocr_window_show_cached"
+    fn ocr_window_show(rgba: [u8], w: u32, h: u32, boxes_f64: [f64], text_utf8: [u8], observation_text: [u8]) -> i32 = "myss_mac_ocr_window_show"
+    fn ocr_window_show_cached(boxes_f64: [f64], text_utf8: [u8], observation_text: [u8]) -> i32 = "myss_mac_ocr_window_show_cached"
     fn ocr_window_close() = "myss_mac_ocr_window_close"
     fn latex_window_show(latex_utf8: [u8], html_utf8: [u8]) -> i32 = "myss_mac_latex_window_show"
     fn latex_window_close() = "myss_mac_latex_window_close"
+    fn translate_profile_pending() -> i32 = "myss_mac_translate_profile_pending"
+    fn translate_native(source: [u8], replace: i32, configured: i32) -> i32 = "myss_mac_translate_native"
     fn translate_window_show(source_utf8: [u8], result_utf8: [u8]) -> i32 = "myss_mac_translate_window_show"
     fn translate_window_update(result_utf8: [u8], status_utf8: [u8]) -> i32 = "myss_mac_translate_window_update"
     fn translate_window_close() = "myss_mac_translate_window_close"
@@ -508,14 +522,18 @@ pub extern service MacSys {
     ) -> i32 = "myss_mac_ax_read_selection_ex"
     fn input_replace_paste_to_pid(pid: i32, utf8: [u8]) -> i32 = "myss_mac_input_replace_paste_to_pid"
     fn frontmost_app_info(mut out_pid: i32, mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_frontmost_app_info"
-    fn collage_window_show(preview_rgba: [u8], w: u32, h: u32) -> i32 = "myss_mac_collage_window_show"
+    fn collage_window_show() -> i32 = "myss_mac_collage_window_show"
+    fn collage_layout(revision: i64, w: u32, h: u32, cells: [i32]) = "myss_mac_collage_layout"
     fn collage_window_close() = "myss_mac_collage_window_close"
     fn shelf_show() -> i32 = "myss_mac_shelf_show"
-    fn shelf_add_item(item_id: u64, title_utf8: [u8], path_utf8: [u8]) -> i32 = "myss_mac_shelf_add_item"
+    fn history_add(image: [u8]) -> i32 = "myss_mac_history_add"
+    fn history_configure(limit: u32) = "myss_mac_history_configure"
+    fn history_shutdown() = "myss_mac_history_shutdown"
     fn shelf_close() = "myss_mac_shelf_close"
     fn settings_window_show(config_json: [u8]) -> i32 = "myss_mac_settings_window_show"
     fn settings_window_close() = "myss_mac_settings_window_close"
-    fn history_window_show(summary_utf8: [u8]) -> i32 = "myss_mac_history_window_show"
+    fn settings_apply(config_json: [u8]) = "myss_mac_settings_apply"
+    fn history_window_show() -> i32 = "myss_mac_history_window_show"
     fn history_window_close() = "myss_mac_history_window_close"
     fn quick_access_show(rgba: [u8], w: u32, h: u32, title_utf8: [u8]) -> i32 = "myss_mac_quick_access_show"
     fn quick_access_close() = "myss_mac_quick_access_close"
@@ -567,7 +585,7 @@ pub service MacHost {
 
     fn render_annotations(base: myss_core.PixelBuffer, cmds: [f64]) -> myss_core.PixelBuffer fails { MacError }
 
-    fn capture_and_begin_overlay(display_id: u32, lang_tag: str) fails { MacError }
+    fn capture_and_begin_overlay(display_id: u32, action: u32, lang_tag: str) fails { MacError }
     fn overlay_begin(backdrop: myss_core.PixelBuffer, snap_rects: [myss_core.Rect]) fails { MacError }
     fn overlay_close()
     fn pin_show(img: myss_core.PixelBuffer, x: f64, y: f64) -> u32 fails { MacError }
@@ -591,16 +609,23 @@ pub service MacHost {
     fn ax_selected_text() -> Option<str> fails { MacError }
 
     // LongShot streaming, synthetic scrolling, live preview
-    fn longshot_stream_start(display_id: u32, bounds: myss_core.Rect, fps: u32) fails { MacError }
+    fn longshot_plan(display_id: u32, bounds: myss_core.Rect, axis: myss_core.ScrollAxis) -> myss_core.ScrollCapturePlan
+    fn longshot_stream_start(display_id: u32, plan: myss_core.ScrollCapturePlan, fps: u32) fails { MacError }
     fn longshot_stream_poll_frame() -> Option<LongShotFrame> fails { MacError }
     fn longshot_stream_stop()
     fn post_synthetic_scroll(pt: myss_core.Point, delta_y: i32, delta_x: i32, scroll_count: u32) fails { MacError }
     fn seconds_since_user_input() -> f64
     fn longshot_preview_show(anchor: myss_core.Point) fails { MacError }
-    fn longshot_preview_update(img: myss_core.PixelBuffer, status: str) fails { MacError }
+    fn longshot_committed(save: bool)
+    fn longshot_store_close()
+    fn longshot_append(mut canvas: myss_core.ScrollPageCanvas, dy: i32, axis: myss_core.ScrollAxis) -> bool
+    fn longshot_restore(mut canvas: myss_core.ScrollPageCanvas) -> bool
+    fn longshot_render(canvas: myss_core.ScrollPageCanvas, plan: myss_core.ScrollCapturePlan, preview: bool, status: str) -> bool
     fn longshot_preview_close()
 
     // Screen Recording (MP4 / SparseGIF / Trim / HUD)
+    fn rec_mic_enabled() -> bool
+    fn rec_cancel_live()
     fn rec_start_live(opts: RecLiveOptions) fails { MacError }
     fn rec_pause_toggle() -> bool fails { MacError }
     fn rec_stop_live() -> RecStopSummary fails { MacError }
@@ -614,11 +639,13 @@ pub service MacHost {
     fn rec_recovered_dir() -> str fails { MacError }
 
     // Full UI Window Suite, Streaming SSE, TTS/NL, Extended AX, Smart Clipboard & Audit
-    fn ocr_window_show(img: myss_core.PixelBuffer, boxes: [myss_core.Rect], text: str) fails { MacError }
-    fn ocr_window_show_cached(boxes: [myss_core.Rect], text: str) fails { MacError }
+    fn ocr_window_show(img: myss_core.PixelBuffer, boxes: [myss_core.Rect], text: str, observation_text: str) fails { MacError }
+    fn ocr_window_show_cached(boxes: [myss_core.Rect], text: str, observation_text: str) fails { MacError }
     fn ocr_window_close()
     fn latex_window_show(latex: str, html: str) fails { MacError }
     fn latex_window_close()
+    fn translate_profile_pending() -> bool
+    fn translate_native(source: str, replace: bool, configured: bool) -> bool
     fn translate_window_show(source: str, result: str) fails { MacError }
     fn translate_window_update(result: str, status: str) fails { MacError }
     fn translate_window_close()
@@ -632,14 +659,18 @@ pub service MacHost {
     fn ax_read_selection_ex() -> AxSelectionResult fails { MacError }
     fn input_replace_paste_to_pid(pid: i32, text: str) fails { MacError }
     fn frontmost_app_info() -> Option<FrontmostAppInfo> fails { MacError }
-    fn collage_window_show(preview: myss_core.PixelBuffer) fails { MacError }
+    fn collage_window_show() fails { MacError }
+    fn collage_layout(revision: i64, w: u32, h: u32, cells: [myss_core.IntRect])
     fn collage_window_close()
     fn shelf_show() fails { MacError }
-    fn shelf_add_item(item_id: u64, title: str, path: str) fails { MacError }
+    fn history_add(image: [u8]) fails { MacError }
+    fn history_configure(limit: u32)
+    fn history_shutdown()
     fn shelf_close()
     fn settings_window_show(config_json: str) fails { MacError }
     fn settings_window_close()
-    fn history_window_show(summary: str) fails { MacError }
+    fn settings_apply(config_json: str)
+    fn history_window_show() fails { MacError }
     fn history_window_close()
     fn quick_access_show(img: myss_core.PixelBuffer, title: str) fails { MacError }
     fn quick_access_close()
@@ -1088,9 +1119,9 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         }
     }
 
-    fn capture_and_begin_overlay(display_id: u32, lang_tag: str) fails { MacError } {
+    fn capture_and_begin_overlay(display_id: u32, action: u32, lang_tag: str) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
-        let rc = MacSys.capture_and_begin_overlay(display_id, lang_tag)
+        let rc = MacSys.capture_and_begin_overlay(display_id, action, lang_tag)
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
@@ -1286,9 +1317,16 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         .Some(bytes_to_str(bytes)?)
     }
 
-    fn longshot_stream_start(display_id: u32, bounds: myss_core.Rect, fps: u32) fails { MacError } {
+    fn longshot_plan(display_id: u32, bounds: myss_core.Rect, axis: myss_core.ScrollAxis) -> myss_core.ScrollCapturePlan {
+        let window = bounds
+        let scale = MacSys.longshot_window(display_id, bounds.x, bounds.y, bounds.w, bounds.h, mut window.x, mut window.y, mut window.w, mut window.h)
+        myss_core.plan_scroll_capture(bounds, window, scale, axis)
+    }
+
+    fn longshot_stream_start(display_id: u32, plan: myss_core.ScrollCapturePlan, fps: u32) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
-        let rc = MacSys.longshot_stream_start(display_id, bounds.x, bounds.y, bounds.w, bounds.h, fps)
+        let bounds = plan.capture_rect
+        let rc = MacSys.longshot_stream_start(display_id, bounds.x, bounds.y, bounds.w, bounds.h, fps, if plan.axis is .Horizontal { 1i32 } else { 0i32 })
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
@@ -1339,10 +1377,29 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
-    fn longshot_preview_update(img: myss_core.PixelBuffer, status: str) fails { MacError } {
-        if !(std.os.target() is .MacOs) { fail .Unsupported }
-        let rc = MacSys.longshot_preview_update(img.data, img.width, img.height, status)
-        if rc != MAC_OK { fail status_to_error(rc) }
+    fn longshot_committed(save: bool) { MacSys.longshot_committed(if save { 1i32 } else { 0i32 }) }
+    fn longshot_store_close() { MacSys.longshot_store_close() }
+
+    fn longshot_append(mut canvas: myss_core.ScrollPageCanvas, dy: i32, axis: myss_core.ScrollAxis) -> bool {
+        let top = if dy < 0 { canvas.low_top } else { canvas.high_top }
+        let (strip, frame, keep) = myss_core.scroll_take_extension(mut canvas, MacSys.longshot_pressure() != 0i32)
+        let ok = MacSys.longshot_append(strip, frame, keep, canvas.width, top, if axis is .Horizontal { 1i32 } else { 0i32 }) == MAC_OK
+        if !ok { myss_core.scroll_restore_undo_pixels(mut canvas, move frame) }
+        ok
+    }
+
+    fn longshot_restore(mut canvas: myss_core.ScrollPageCanvas) -> bool {
+        if !myss_core.scroll_canvas_can_undo(canvas) { return true }
+        let pixels = Vec.filled<u8>(canvas.width.to_u64() * canvas.frame_height.to_u64() * 4u64, 0u8)
+        if MacSys.longshot_pop(mut pixels) != MAC_OK { return false }
+        myss_core.scroll_restore_undo_pixels(mut canvas, move pixels)
+        true
+    }
+
+    fn longshot_render(canvas: myss_core.ScrollPageCanvas, plan: myss_core.ScrollCapturePlan, preview: bool, status: str) -> bool {
+        MacSys.longshot_render(canvas.low_frame.data, canvas.high_frame.data, canvas.width, canvas.frame_height,
+            canvas.low_top, canvas.high_top, plan.selection_start_px, plan.total_length_px - plan.selection_end_px,
+            if plan.axis is .Horizontal { 1i32 } else { 0i32 }, canvas.scale, if preview { -1i32 } else { 0i32 }, status) == MAC_OK
     }
 
     fn longshot_preview_close() {
@@ -1350,6 +1407,8 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         MacSys.longshot_preview_close()
     }
 
+    fn rec_mic_enabled() -> bool { MacSys.rec_mic_enabled() != 0i32 }
+    fn rec_cancel_live() { MacSys.rec_cancel_live() }
     fn rec_start_live(opts: RecLiveOptions) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let rc = MacSys.rec_start_live(
@@ -1453,7 +1512,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         bytes_to_str(bytes)?
     }
 
-    fn ocr_window_show(img: myss_core.PixelBuffer, boxes: [myss_core.Rect], text: str) fails { MacError } {
+    fn ocr_window_show(img: myss_core.PixelBuffer, boxes: [myss_core.Rect], text: str, observation_text: str) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let flat = Vec.with_capacity<f64>(boxes.len() * 4u64)
         for i in 0..boxes.len() {
@@ -1462,11 +1521,11 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
             flat.push(boxes[i].w)
             flat.push(boxes[i].h)
         }
-        let rc = MacSys.ocr_window_show(img.data, img.width, img.height, flat, text)
+        let rc = MacSys.ocr_window_show(img.data, img.width, img.height, flat, text, observation_text)
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
-    fn ocr_window_show_cached(boxes: [myss_core.Rect], text: str) fails { MacError } {
+    fn ocr_window_show_cached(boxes: [myss_core.Rect], text: str, observation_text: str) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let flat = Vec.with_capacity<f64>(boxes.len() * 4u64)
         for i in 0..boxes.len() {
@@ -1475,7 +1534,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
             flat.push(boxes[i].w)
             flat.push(boxes[i].h)
         }
-        let rc = MacSys.ocr_window_show_cached(flat, text)
+        let rc = MacSys.ocr_window_show_cached(flat, text, observation_text)
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
@@ -1495,6 +1554,10 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         MacSys.latex_window_close()
     }
 
+    fn translate_profile_pending() -> bool { MacSys.translate_profile_pending() != 0i32 }
+    fn translate_native(source: str, replace: bool, configured: bool) -> bool {
+        MacSys.translate_native(source, if replace { 1i32 } else { 0i32 }, if configured { 1i32 } else { 0i32 }) != 0i32
+    }
     fn translate_window_show(source: str, result: str) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let rc = MacSys.translate_window_show(source, result)
@@ -1602,10 +1665,22 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         .Some(FrontmostAppInfo { pid, bundle_id: bytes_to_str(bytes)? })
     }
 
-    fn collage_window_show(preview: myss_core.PixelBuffer) fails { MacError } {
+    fn collage_window_show() fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
-        let rc = MacSys.collage_window_show(preview.data, preview.width, preview.height)
+        let rc = MacSys.collage_window_show()
         if rc != MAC_OK { fail status_to_error(rc) }
+    }
+
+    fn collage_layout(revision: i64, w: u32, h: u32, cells: [myss_core.IntRect]) {
+        if !(std.os.target() is .MacOs) { return }
+        let packed: Vec<i32> = []
+        for i in 0..cells.len() {
+            packed.push(cells[i].x)
+            packed.push(cells[i].y)
+            packed.push(cells[i].w)
+            packed.push(cells[i].h)
+        }
+        MacSys.collage_layout(revision, w, h, packed)
     }
 
     fn collage_window_close() {
@@ -1619,9 +1694,17 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
-    fn shelf_add_item(item_id: u64, title: str, path: str) fails { MacError } {
+    fn history_configure(limit: u32) {
+        if std.os.target() is .MacOs { MacSys.history_configure(limit) }
+    }
+
+    fn history_shutdown() {
+        if std.os.target() is .MacOs { MacSys.history_shutdown() }
+    }
+
+    fn history_add(image: [u8]) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
-        let rc = MacSys.shelf_add_item(item_id, title, path)
+        let rc = MacSys.history_add(image)
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
@@ -1636,14 +1719,18 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
+    fn settings_apply(config_json: str) {
+        if std.os.target() is .MacOs { MacSys.settings_apply(config_json) }
+    }
+
     fn settings_window_close() {
         if !(std.os.target() is .MacOs) { return }
         MacSys.settings_window_close()
     }
 
-    fn history_window_show(summary: str) fails { MacError } {
+    fn history_window_show() fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
-        let rc = MacSys.history_window_show(summary)
+        let rc = MacSys.history_window_show()
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
@@ -1802,7 +1889,7 @@ pub layer MacHost.Stub: MacHost {
         }
     }
 
-    fn capture_and_begin_overlay(_display_id: u32, _lang_tag: str) fails { MacError } {}
+    fn capture_and_begin_overlay(_display_id: u32, _action: u32, _lang_tag: str) fails { MacError } {}
     fn overlay_begin(_backdrop: myss_core.PixelBuffer, _snap_rects: [myss_core.Rect]) fails { MacError } {}
     fn overlay_close() {}
     fn pin_show(_img: myss_core.PixelBuffer, _x: f64, _y: f64) -> u32 fails { MacError } { 1u32 }
@@ -1836,15 +1923,24 @@ pub layer MacHost.Stub: MacHost {
     fn dict_lookup(_word: str) -> Option<str> fails { MacError } { .None }
     fn ax_selected_text() -> Option<str> fails { MacError } { .None }
 
-    fn longshot_stream_start(_display_id: u32, _bounds: myss_core.Rect, _fps: u32) fails { MacError } {}
+    fn longshot_plan(_display_id: u32, bounds: myss_core.Rect, axis: myss_core.ScrollAxis) -> myss_core.ScrollCapturePlan {
+        myss_core.plan_scroll_capture(bounds, bounds, 1.0, axis)
+    }
+    fn longshot_stream_start(_display_id: u32, _plan: myss_core.ScrollCapturePlan, _fps: u32) fails { MacError } {}
     fn longshot_stream_poll_frame() -> Option<LongShotFrame> fails { MacError } { .None }
     fn longshot_stream_stop() {}
     fn post_synthetic_scroll(_pt: myss_core.Point, _delta_y: i32, _delta_x: i32, _scroll_count: u32) fails { MacError } {}
     fn seconds_since_user_input() -> f64 { 0.0 }
     fn longshot_preview_show(_anchor: myss_core.Point) fails { MacError } {}
-    fn longshot_preview_update(_img: myss_core.PixelBuffer, _status: str) fails { MacError } {}
+    fn longshot_committed(_save: bool) {}
+    fn longshot_store_close() {}
+    fn longshot_append(mut _canvas: myss_core.ScrollPageCanvas, _dy: i32, _axis: myss_core.ScrollAxis) -> bool { true }
+    fn longshot_restore(mut _canvas: myss_core.ScrollPageCanvas) -> bool { true }
+    fn longshot_render(_canvas: myss_core.ScrollPageCanvas, _plan: myss_core.ScrollCapturePlan, _preview: bool, _status: str) -> bool { true }
     fn longshot_preview_close() {}
 
+    fn rec_mic_enabled() -> bool { false }
+    fn rec_cancel_live() {}
     fn rec_start_live(_opts: RecLiveOptions) fails { MacError } {}
     fn rec_pause_toggle() -> bool fails { MacError } { false }
     fn rec_stop_live() -> RecStopSummary fails { MacError } {
@@ -1859,11 +1955,13 @@ pub layer MacHost.Stub: MacHost {
     fn rec_trim_close() {}
     fn rec_recovered_dir() -> str fails { MacError } { "/tmp/myss-recovered" }
 
-    fn ocr_window_show(_img: myss_core.PixelBuffer, _boxes: [myss_core.Rect], _text: str) fails { MacError } {}
-    fn ocr_window_show_cached(_boxes: [myss_core.Rect], _text: str) fails { MacError } {}
+    fn ocr_window_show(_img: myss_core.PixelBuffer, _boxes: [myss_core.Rect], _text: str, _observation_text: str) fails { MacError } {}
+    fn ocr_window_show_cached(_boxes: [myss_core.Rect], _text: str, _observation_text: str) fails { MacError } {}
     fn ocr_window_close() {}
     fn latex_window_show(_latex: str, _html: str) fails { MacError } {}
     fn latex_window_close() {}
+    fn translate_profile_pending() -> bool { true }
+    fn translate_native(_source: str, _replace: bool, _configured: bool) -> bool { false }
     fn translate_window_show(_source: str, _result: str) fails { MacError } {}
     fn translate_window_update(_result: str, _status: str) fails { MacError } {}
     fn translate_window_close() {}
@@ -1879,14 +1977,18 @@ pub layer MacHost.Stub: MacHost {
     }
     fn input_replace_paste_to_pid(_pid: i32, _text: str) fails { MacError } {}
     fn frontmost_app_info() -> Option<FrontmostAppInfo> fails { MacError } { .None }
-    fn collage_window_show(_preview: myss_core.PixelBuffer) fails { MacError } {}
+    fn collage_window_show() fails { MacError } {}
+    fn collage_layout(_revision: i64, _w: u32, _h: u32, _cells: [myss_core.IntRect]) {}
     fn collage_window_close() {}
     fn shelf_show() fails { MacError } {}
-    fn shelf_add_item(_item_id: u64, _title: str, _path: str) fails { MacError } {}
+    fn history_add(_image: [u8]) fails { MacError } {}
+    fn history_configure(_limit: u32) {}
+    fn history_shutdown() {}
     fn shelf_close() {}
     fn settings_window_show(_config_json: str) fails { MacError } {}
     fn settings_window_close() {}
-    fn history_window_show(_summary: str) fails { MacError } {}
+    fn settings_apply(_config_json: str) {}
+    fn history_window_show() fails { MacError } {}
     fn history_window_close() {}
     fn quick_access_show(_img: myss_core.PixelBuffer, _title: str) fails { MacError } {}
     fn quick_access_close() {}

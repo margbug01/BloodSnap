@@ -1,12 +1,12 @@
 /* Screen recording subsystem for MySs (ARC only):
  * - SCStream + AVAssetWriter zero-copy H.264/AAC (60_000 timescale) + AVCaptureSession mic
- * - Post-recording AVAssetReaderAudioMixOutput dual-track mixdown
- * - Disk-spooled LZ4 GIF recorder + binary GIF89a SparseGIF patcher
+ * - Seekable video source, streaming GIF export and deterministic SparseGIF encoder
  * - AVMutableComposition / AVMutableVideoComposition / AVAssetExportSession trim/crop/speed/MP4->GIF
  * - Click-through recording border HUD, countdown, control bar, RecordingTrimWindow (AVPlayerLayer)
  * - Crash-recovery directory helper (`~/Library/Application Support/MySs/Recovered Recordings`)
  */
 #include "bridge.h"
+#import "ui_language.h"
 #include "bridge_recording.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -451,7 +451,10 @@ int32_t myss_mac_rec_encode_mp4_frames(
                 usleep(2000);
                 spin++;
             }
-            if (!input.isReadyForMoreMediaData) break;
+            if (!input.isReadyForMoreMediaData) {
+                [writer cancelWriting];
+                return MYSS_MAC_ERR_TIMEOUT;
+            }
             const uint8_t *cur = frames_rgba + (size_t)i * frameBytes;
             CVPixelBufferRef pb = myss_alloc_bgra_pixelbuffer(adaptor.pixelBufferPool, cur, evenW, evenH);
             if (pb == NULL) {
@@ -482,11 +485,47 @@ int32_t myss_mac_rec_encode_mp4_frames(
 
 /* ---- Lossless Trim / Crop / Speed / MP4->GIF Exporter ---- */
 
-int32_t myss_mac_rec_export_clip(
-    const uint8_t *src_path,
-    uint64_t src_path_len,
-    const uint8_t *dst_path,
-    uint64_t dst_path_len,
+// ImageIO retains frames until finalize. Encode one opaque frame at a time and
+// move its global palette into the local image descriptor of the animation.
+static BOOL rec_write_gif_frame(FILE *file, CGImageRef frame, uint16_t delay, BOOL first) {
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
+        (__bridge CFStringRef)UTTypeGIF.identifier, 1, NULL);
+    if (!dest) return NO;
+    CGImageDestinationAddImage(dest, frame, NULL);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    if (!ok || data.length < 14) return NO;
+    uint8_t *bytes = data.mutableBytes;
+    size_t n = data.length - 1;
+    if (memcmp(bytes,"GIF",3) || bytes[n] != 0x3b) return NO;
+    size_t palette = myss_gif_table_bytes(bytes[10]);
+    size_t offset = 13 + palette;
+    while (offset < n && bytes[offset] == 0x21) {
+        offset += 2;
+        while (offset < n && bytes[offset]) offset += 1 + bytes[offset];
+        offset++;
+    }
+    if (offset + 11 >= n || bytes[offset] != 0x2c) return NO;
+    if (first) {
+        static const uint8_t loop[] = {0x21,0xff,11,'N','E','T','S','C','A','P','E','2','.','0',3,1,0,0,0};
+        memcpy(bytes,"GIF89a",6);
+        fwrite(bytes,1,13+palette,file);
+        fwrite(loop,1,sizeof(loop),file);
+    }
+    uint8_t control[] = {0x21,0xf9,4,4,delay & 255,delay >> 8,0,0};
+    fwrite(control,1,sizeof(control),file);
+    if (!(bytes[offset+9] & 0x80)) {
+        if (!palette) return NO;
+        bytes[offset+9] = (bytes[offset+9] & 0x40) | 0x80 | (bytes[10] & 7);
+        fwrite(bytes+offset,1,10,file);
+        fwrite(bytes+13,1,palette,file);
+        offset += 10;
+    }
+    return fwrite(bytes+offset,1,n-offset,file) == n-offset && !ferror(file);
+}
+
+static int32_t rec_export(NSURL *srcURL, NSURL *dstURL,
     double trim_start_sec,
     double trim_end_sec,
     double speed_mult,
@@ -497,15 +536,6 @@ int32_t myss_mac_rec_export_clip(
     int32_t to_gif
 ) {
     @autoreleasepool {
-        NSString *srcStr = rec_copy_utf8(src_path, src_path_len);
-        NSString *dstStr = rec_copy_utf8(dst_path, dst_path_len);
-        if (srcStr == nil || dstStr == nil) {
-            return MYSS_MAC_ERR_INVALID_ARG;
-        }
-        NSURL *srcURL = [NSURL fileURLWithPath:srcStr];
-        NSURL *dstURL = [NSURL fileURLWithPath:dstStr];
-        [[NSFileManager defaultManager] removeItemAtURL:dstURL error:nil];
-
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:srcURL options:nil];
         dispatch_semaphore_t loadSem = dispatch_semaphore_create(0);
         __block CMTime totalDur = kCMTimeZero;
@@ -532,69 +562,53 @@ int32_t myss_mac_rec_export_clip(
             return MYSS_MAC_ERR_FAILED;
         }
 
-        double s0 = (trim_start_sec > 0.0 && trim_start_sec < durSec) ? trim_start_sec : 0.0;
-        double s1 = (trim_end_sec > s0 && trim_end_sec <= durSec) ? trim_end_sec : durSec;
+        double s0 = trim_start_sec;
+        double s1 = trim_end_sec == 0 ? durSec : MIN(trim_end_sec, durSec);
+        if (!isfinite(s0) || !isfinite(trim_end_sec) || s0 < 0 || s0 >= s1) return MYSS_MAC_ERR_INVALID_ARG;
         double sp = (speed_mult >= 0.25 && speed_mult <= 4.0) ? speed_mult : 1.0;
 
-        /* MP4 -> GIF path using AVAssetImageGenerator + SparseGIF */
+        /* Stream frames directly to the file instead of retaining the decoded movie. */
         if (to_gif != 0) {
             AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
             gen.appliesPreferredTrackTransform = YES;
             gen.requestedTimeToleranceBefore = kCMTimeZero;
-            gen.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(0.05, 600);
+            gen.requestedTimeToleranceAfter = kCMTimeZero;
             double span = s1 - s0;
-            uint32_t fps = 12u;
-            uint32_t count = (uint32_t)llround((span / sp) * (double)fps);
-            if (count < 1u) count = 1u;
-            if (count > 240u) count = 240u;
-
-            NSMutableData *rawFrames = [NSMutableData data];
-            uint32_t fw = 0u, fh = 0u;
-            uint32_t captured = 0u;
-            for (uint32_t i = 0; i < count; i++) {
-                double t = s0 + (span * (double)i) / (double)MAX(1u, count);
-                CMTime cm = CMTimeMakeWithSeconds(t, 600);
-                __block CGImageRef frameCG = NULL;
-                dispatch_semaphore_t fSem = dispatch_semaphore_create(0);
-                [gen generateCGImageAsynchronouslyForTime:cm completionHandler:^(CGImageRef img, CMTime actual, NSError *gErr) {
-                    (void)actual;
-                    (void)gErr;
-                    if (img != NULL) frameCG = CGImageRetain(img);
-                    dispatch_semaphore_signal(fSem);
+            uint32_t count = MAX(1, MIN(240, llround(span * 12 / sp)));
+            if (span * 100 / (sp * count) > UINT16_MAX) return MYSS_MAC_ERR_INVALID_ARG;
+            FILE *gif = fopen(dstURL.fileSystemRepresentation, "wbx");
+            if (!gif) return MYSS_MAC_ERR_FAILED;
+            BOOL ok = YES;
+            for (uint32_t i = 0; i < count; i++) @autoreleasepool {
+                CMTime t = CMTimeMakeWithSeconds(s0 + span * i / count, 60000);
+                dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+                __block id image = nil;
+                [gen generateCGImageAsynchronouslyForTime:t completionHandler:^(CGImageRef img, CMTime actual, NSError *err) {
+                    (void)actual; (void)err;
+                    image = (__bridge id)img;
+                    dispatch_semaphore_signal(ready);
                 }];
-                (void)dispatch_semaphore_wait(fSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-                if (frameCG == NULL) continue;
-                if (crop_w > 0 && crop_h > 0) {
-                    CGRect cr = CGRectMake(crop_x, crop_y, crop_w, crop_h);
-                    CGImageRef cropped = CGImageCreateWithImageInRect(frameCG, cr);
-                    if (cropped != NULL) {
-                        CGImageRelease(frameCG);
-                        frameCG = cropped;
-                    }
+                if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) {
+                    [gen cancelAllCGImageGeneration];
+                    ok = NO;
+                    break;
                 }
-                if (fw == 0u) {
-                    fw = (uint32_t)CGImageGetWidth(frameCG);
-                    fh = (uint32_t)CGImageGetHeight(frameCG);
+                CGImageRef frame = CGImageRetain((__bridge CGImageRef)image);
+                if (frame && crop_w > 0 && crop_h > 0) {
+                    CGImageRef cropped = CGImageCreateWithImageInRect(frame, CGRectMake(crop_x, crop_y, crop_w, crop_h));
+                    CGImageRelease(frame);
+                    frame = cropped;
                 }
-                size_t bytes = (size_t)fw * (size_t)fh * 4u;
-                uint8_t *buf = (uint8_t *)calloc(1u, bytes);
-                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                CGContextRef ctx = CGBitmapContextCreate(buf, fw, fh, 8, (size_t)fw * 4u, cs,
-                                                         (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast));
-                if (ctx != NULL) {
-                    CGContextDrawImage(ctx, CGRectMake(0, 0, fw, fh), frameCG);
-                    CGContextRelease(ctx);
-                    [rawFrames appendBytes:buf length:bytes];
-                    captured += 1u;
-                }
-                CGColorSpaceRelease(cs);
-                free(buf);
-                CGImageRelease(frameCG);
+                if (!frame) { ok = NO; break; }
+                double cs = span * 100 / (sp * count);
+                uint16_t delay = MAX(2, round((i + 1) * cs) - round(i * cs));
+                ok = rec_write_gif_frame(gif, frame, delay, i == 0);
+                CGImageRelease(frame);
+                if (!ok) break;
             }
-            if (captured == 0u) return MYSS_MAC_ERR_FAILED;
-            NSData *gif = myss_encode_gif_from_frames((const uint8_t *)rawFrames.bytes, fw, fh, captured, 1.0 / (double)fps);
-            if (gif == nil) return MYSS_MAC_ERR_FAILED;
-            return [gif writeToURL:dstURL atomically:YES] ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+            if (ok) ok = fputc(0x3b, gif) != EOF;
+            if (fclose(gif)) ok = NO;
+            return ok ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
         }
 
         /* MP4 trim/speed/crop composition */
@@ -605,9 +619,15 @@ int32_t myss_mac_rec_export_clip(
         if (![vComp insertTimeRange:range ofTrack:videoTracks.firstObject atTime:kCMTimeZero error:&insErr]) {
             return MYSS_MAC_ERR_FAILED;
         }
+        NSMutableArray *mixInputs = [NSMutableArray array];
         for (AVAssetTrack *at in audioTracks) {
+            CMTimeRange portion = CMTimeRangeGetIntersection(range, at.timeRange);
+            if (!CMTIMERANGE_IS_VALID(portion) || CMTIMERANGE_IS_EMPTY(portion)) continue;
             AVMutableCompositionTrack *aComp = [comp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
-            (void)[aComp insertTimeRange:range ofTrack:at atTime:kCMTimeZero error:nil];
+            if (![aComp insertTimeRange:portion ofTrack:at atTime:CMTimeSubtract(portion.start, range.start) error:NULL]) return MYSS_MAC_ERR_FAILED;
+            AVMutableAudioMixInputParameters *input = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:aComp];
+            [input setVolume:1 atTime:kCMTimeZero];
+            [mixInputs addObject:input];
         }
         if (fabs(sp - 1.0) > 0.01) {
             CMTime scaledDur = CMTimeMakeWithSeconds((s1 - s0) / sp, 60000);
@@ -618,6 +638,12 @@ int32_t myss_mac_rec_export_clip(
         NSString *preset = needsReencode ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough;
         AVAssetExportSession *session = [[AVAssetExportSession alloc] initWithAsset:comp presetName:preset];
         if (session == nil) return MYSS_MAC_ERR_FAILED;
+        if (mixInputs.count > 1) {
+            AVMutableAudioMix *mix = AVMutableAudioMix.audioMix;
+            mix.inputParameters = mixInputs;
+            session.audioMix = mix;
+        }
+        session.timeRange = CMTimeRangeMake(kCMTimeZero, comp.duration);
         session.outputURL = dstURL;
         session.outputFileType = AVFileTypeMPEG4;
 
@@ -638,15 +664,88 @@ int32_t myss_mac_rec_export_clip(
         [session exportAsynchronouslyWithCompletionHandler:^{
             dispatch_semaphore_signal(expSem);
         }];
-        if (dispatch_semaphore_wait(expSem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) != 0) {
-            [session cancelExport];
-            return MYSS_MAC_ERR_TIMEOUT;
+        float progress = -1;
+        while (dispatch_semaphore_wait(expSem, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC))) {
+            if (session.progress <= progress) {
+                [session cancelExport];
+                return MYSS_MAC_ERR_TIMEOUT;
+            }
+            progress = session.progress;
         }
         return (session.status == AVAssetExportSessionStatusCompleted) ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
     }
 }
 
-/* ---- Live Screen Recorder (SCStream + AVAssetWriter + AVCaptureSession Mic + LZ4 GIF Spool) ---- */
+static BOOL rec_editor_visible(void);
+
+int32_t myss_mac_rec_export_clip(const uint8_t *src, uint64_t srcLen, const uint8_t *dst, uint64_t dstLen,
+                                 double start, double end, double speed, int32_t x, int32_t y, int32_t w, int32_t h, int32_t gif) {
+    @autoreleasepool {
+        NSString *source = rec_copy_utf8(src, srcLen), *target = rec_copy_utf8(dst, dstLen);
+        NSString *ext = gif ? @"gif" : @"mp4";
+        if (!source || ![target.pathExtension.lowercaseString isEqual:ext] ||
+            [source.stringByResolvingSymlinksInPath isEqual:target.stringByResolvingSymlinksInPath]) return MYSS_MAC_ERR_INVALID_ARG;
+        NSURL *out = [NSURL fileURLWithPath:target];
+        NSString *name = [NSString stringWithFormat:@".myss-%@.%@", NSUUID.UUID.UUIDString, ext];
+        NSURL *temp = [out.URLByDeletingLastPathComponent URLByAppendingPathComponent:name];
+        int32_t (^encode)(void) = ^{
+            return rec_export([NSURL fileURLWithPath:source], temp, start, end, speed, x, y, w, h, gif);
+        };
+        __block int32_t result = MYSS_MAC_ERR_FAILED;
+        if (NSThread.isMainThread && rec_editor_visible()) {
+            NSPanel *progress = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,320,60)
+                styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+            progress.title = myss_ui(@"正在导出", @"正在輸出", @"Exporting");
+            NSProgressIndicator *indicator = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20,20,280,20)];
+            indicator.indeterminate = YES;
+            [progress.contentView addSubview:indicator];
+            [indicator startAnimation:nil];
+            [progress center];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                int32_t status = encode();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    result = status;
+                    if (NSApp.modalWindow == progress) [NSApp stopModal];
+                });
+            });
+            [NSApp runModalForWindow:progress];
+            [progress orderOut:nil];
+        } else result = encode();
+        if (result == MYSS_MAC_OK && rename(temp.fileSystemRepresentation, out.fileSystemRepresentation)) result = MYSS_MAC_ERR_FAILED;
+        if (result != MYSS_MAC_OK) [NSFileManager.defaultManager removeItemAtURL:temp error:NULL];
+        return result;
+    }
+}
+
+/* ---- Live recorder ---- */
+
+static void rec_notice(NSString *message) {
+    NSData *body = [message dataUsingEncoding:NSUTF8StringEncoding];
+    myss_mac_show_toast((const uint8_t *)"MySs", 4, body.bytes, body.length, 6000);
+}
+
+static BOOL rec_low_space(NSString *path) {
+    NSNumber *freeBytes = [NSFileManager.defaultManager attributesOfFileSystemForPath:path.stringByDeletingLastPathComponent error:NULL][NSFileSystemFreeSize];
+    return freeBytes && freeBytes.unsignedLongLongValue < 128ULL * 1024 * 1024;
+}
+
+static BOOL rec_is_active(NSString *path);
+
+void myss_mac_rec_recover(void) {
+    NSOpenPanel *panel = NSOpenPanel.openPanel;
+    panel.directoryURL = [NSURL fileURLWithPath:rec_recovered_directory_path()];
+    panel.allowedContentTypes = @[UTTypeMPEG4Movie];
+    panel.prompt = myss_ui(@"打开剪辑", @"打開剪輯", @"Open in editor");
+    if ([panel runModal] != NSModalResponseOK) return;
+    NSData *path = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
+    if (rec_is_active(panel.URL.path) || myss_mac_rec_trim_show(path.bytes, path.length) != MYSS_MAC_OK)
+        rec_notice(myss_ui(@"录屏尚未完成或没有可恢复的片段", @"錄影尚未完成或沒有可恢復的片段", @"Recording is active or no complete fragments could be recovered"));
+}
+
+
+static NSArray<SCWindow *> *rec_excluded_windows(NSArray<SCWindow *> *windows);
+static void rec_hud_started(BOOL mic);
+static void rec_hud_paused(BOOL paused);
 
 @interface MyssLiveRecorder : NSObject <SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate> {
 @public
@@ -656,12 +755,11 @@ int32_t myss_mac_rec_export_clip(
     bool _stopped;
     uint32_t _fps;
     uint32_t _frameCount;
-    uint32_t _gifW;
-    uint32_t _gifH;
     double _startTime;
-    double _lastFrameTime;
+    double _pauseTime, _resumeTime;
+    double _micEnd, _systemEnd;
+    bool _stopRequested;
     int64_t _lastVideoTicks;
-    int _spoolFd;
 }
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic, strong) AVCaptureSession *micSession;
@@ -672,7 +770,8 @@ int32_t myss_mac_rec_export_clip(
 @property (nonatomic, strong) AVAssetWriterInputPixelBufferAdaptor *adaptor;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, copy) NSString *outputPath;
-@property (nonatomic, copy) NSString *spoolPath;
+- (void)stopInputs;
+- (void)requestStop:(NSString *)reason;
 @end
 
 @implementation MyssLiveRecorder
@@ -681,7 +780,6 @@ int32_t myss_mac_rec_export_clip(
     self = [super init];
     if (self != nil) {
         pthread_mutex_init(&_mu, NULL);
-        _spoolFd = -1;
         _lastVideoTicks = -1;
         _queue = dispatch_queue_create("local.myss.recording.queue", DISPATCH_QUEUE_SERIAL);
     }
@@ -689,11 +787,58 @@ int32_t myss_mac_rec_export_clip(
 }
 
 - (void)dealloc {
-    if (_spoolFd >= 0) {
-        close(_spoolFd);
-        _spoolFd = -1;
-    }
     pthread_mutex_destroy(&_mu);
+}
+
+- (void)stopInputs {
+    pthread_mutex_lock(&_mu);
+    _stopped = true;
+    pthread_mutex_unlock(&_mu);
+    [_micSession stopRunning];
+    _micSession = nil;
+    if (_stream) {
+        [_stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:NULL];
+        if (_sysAudioInput) [_stream removeStreamOutput:self type:SCStreamOutputTypeAudio error:NULL];
+        [_stream stopCaptureWithCompletionHandler:nil];
+        _stream = nil;
+    }
+}
+
+- (void)requestStop:(NSString *)reason {
+    pthread_mutex_lock(&_mu);
+    BOOL request = !_stopped && !_stopRequested;
+    if (request) _stopRequested = true;
+    pthread_mutex_unlock(&_mu);
+    if (request) {
+        rec_notice(reason);
+        myss_mac_event_push(MYSS_EVENT_REC_STOP, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+// ScreenCaptureKit uses host time. Convert microphone timestamps before removing pauses.
+- (void)appendAudio:(CMSampleBufferRef)sample to:(AVAssetWriterInput *)input {
+    if (!_startTime || !input.isReadyForMoreMediaData || _writer.status != AVAssetWriterStatusWriting) return;
+    CMSampleTimingInfo timing;
+    if (CMSampleBufferGetSampleTimingInfo(sample, 0, &timing) != noErr) return;
+    CMTime pts = timing.presentationTimeStamp;
+    if (!CMTIME_IS_NUMERIC(pts)) return;
+    BOOL mic = input == _micAudioInput;
+    CMClockRef clock = mic ? _micSession.synchronizationClock : NULL;
+    if (clock) pts = CMSyncConvertTime(pts, clock, CMClockGetHostTimeClock());
+    if (!CMTIME_IS_NUMERIC(pts) || CMTimeGetSeconds(pts) < _resumeTime) return;
+    double *end = mic ? &_micEnd : &_systemEnd;
+    double start = CMTimeGetSeconds(pts) - _startTime;
+    if (start < 0 || start < *end - 0.001) return;
+    timing.presentationTimeStamp = CMTimeMakeWithSeconds(MAX(start, *end), 60000);
+    timing.decodeTimeStamp = kCMTimeInvalid;
+    CMSampleBufferRef adjusted = NULL;
+    if (CMSampleBufferCreateCopyWithNewTiming(NULL, sample, 1, &timing, &adjusted) == noErr) {
+        if ([input appendSampleBuffer:adjusted]) {
+            double duration = CMTimeGetSeconds(CMSampleBufferGetDuration(sample));
+            *end = CMTimeGetSeconds(timing.presentationTimeStamp) + (isfinite(duration) ? duration : 0);
+        }
+        CFRelease(adjusted);
+    }
 }
 
 - (void)stream:(SCStream *)stream
@@ -701,20 +846,15 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
     (void)stream;
     if (sampleBuffer == NULL) return;
-    double now = CACurrentMediaTime();
+    double now = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer));
 
     pthread_mutex_lock(&_mu);
-    if (_stopped || _paused) {
+    if (_stopped || _paused || !isfinite(now) || now < _resumeTime) {
         pthread_mutex_unlock(&_mu);
         return;
     }
-    if (_startTime <= 0.0) _startTime = now;
-    double elapsed = now - _startTime;
-
-    if (type == SCStreamOutputTypeAudio && !_isGif && _sysAudioInput != nil) {
-        if (_sysAudioInput.isReadyForMoreMediaData) {
-            [_sysAudioInput appendSampleBuffer:sampleBuffer];
-        }
+    if (type == SCStreamOutputTypeAudio) {
+        [self appendAudio:sampleBuffer to:_sysAudioInput];
         pthread_mutex_unlock(&_mu);
         return;
     }
@@ -724,54 +864,19 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         return;
     }
     CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (pb == NULL) {
+    NSArray *info = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    NSNumber *status = info.firstObject[SCStreamFrameInfoStatus];
+    if (pb == NULL || (status && status.integerValue != SCFrameStatusComplete)) {
         pthread_mutex_unlock(&_mu);
         return;
     }
 
-    if (_isGif) {
-        double minStep = 1.0 / (double)MAX(5u, _fps);
-        if (_frameCount > 0u && (now - _lastFrameTime) < minStep * 0.9) {
-            pthread_mutex_unlock(&_mu);
-            return;
-        }
-        if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
-            uint32_t w = (uint32_t)CVPixelBufferGetWidth(pb);
-            uint32_t h = (uint32_t)CVPixelBufferGetHeight(pb);
-            size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-            const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
-            if (_gifW == 0u) { _gifW = w; _gifH = h; }
-            if (base != NULL && w == _gifW && h == _gifH && _spoolFd >= 0 && _frameCount < 300u) {
-                size_t rawLen = (size_t)w * (size_t)h * 4u;
-                NSMutableData *raw = [NSMutableData dataWithLength:rawLen];
-                uint8_t *dst = (uint8_t *)raw.mutableBytes;
-                for (uint32_t y = 0; y < h; y++) {
-                    const uint8_t *sr = base + (size_t)y * bpr;
-                    uint8_t *dr = dst + (size_t)y * (size_t)w * 4u;
-                    for (uint32_t x = 0; x < w; x++) {
-                        size_t o = (size_t)x * 4u;
-                        dr[o] = sr[o + 2u]; dr[o + 1] = sr[o + 1u]; dr[o + 2] = sr[o]; dr[o + 3] = 255u;
-                    }
-                }
-                NSError *cErr = nil;
-                NSData *lz4 = [raw compressedDataUsingAlgorithm:NSDataCompressionAlgorithmLZ4 error:&cErr];
-                if (lz4 != nil && cErr == nil) {
-                    uint32_t clen = (uint32_t)lz4.length;
-                    (void)write(_spoolFd, &clen, sizeof(clen));
-                    (void)write(_spoolFd, lz4.bytes, lz4.length);
-                    _frameCount += 1u;
-                    _lastFrameTime = now;
-                }
-            }
-            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-        }
-    } else if (_writer != nil && _writer.status == AVAssetWriterStatusWriting && _videoInput.isReadyForMoreMediaData) {
-        int64_t ticks = (int64_t)llround(elapsed * 60000.0);
-        if (ticks <= _lastVideoTicks) ticks = _lastVideoTicks + 60;
-        if ([_adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(ticks, 60000)]) {
+    if (_writer.status == AVAssetWriterStatusWriting && _videoInput.isReadyForMoreMediaData) {
+        if (!_startTime) _startTime = now;
+        int64_t ticks = (int64_t)llround((now - _startTime) * 60000.0);
+        if (ticks > _lastVideoTicks && [_adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(ticks, 60000)]) {
             _lastVideoTicks = ticks;
             _frameCount += 1u;
-            _lastFrameTime = now;
         }
     }
     pthread_mutex_unlock(&_mu);
@@ -784,20 +889,73 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     (void)connection;
     if (sampleBuffer == NULL) return;
     pthread_mutex_lock(&_mu);
-    if (!_stopped && !_paused && !_isGif && _micAudioInput != nil && _micAudioInput.isReadyForMoreMediaData) {
-        [_micAudioInput appendSampleBuffer:sampleBuffer];
-    }
+    if (!_stopped && !_paused) [self appendAudio:sampleBuffer to:_micAudioInput];
     pthread_mutex_unlock(&_mu);
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
     (void)error;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self requestStop:myss_ui(@"屏幕采集中断，正在保存已录片段", @"螢幕擷取中斷，正在儲存已錄片段", @"Capture interrupted. Saving recorded footage.")];
+    });
 }
 
 @end
 
 static MyssLiveRecorder *g_recorder = nil;
+static BOOL rec_is_active(NSString *path) { return [path isEqual:g_recorder.outputPath]; }
+
+int32_t myss_mac_rec_mic_enabled(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"MySs.mic"];
+}
+
+void myss_mac_rec_cancel_live(void) {
+    MyssLiveRecorder *rec = g_recorder;
+    g_recorder = nil;
+    [rec stopInputs];
+    if (rec.writer.status == AVAssetWriterStatusWriting) [rec.writer cancelWriting];
+}
+
+static BOOL rec_open_writer(MyssLiveRecorder *rec, uint32_t width, uint32_t height, BOOL system, BOOL mic) {
+    NSURL *url = [NSURL fileURLWithPath:rec.outputPath];
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:NULL];
+    if (!writer) return NO;
+    writer.movieFragmentInterval = CMTimeMake(10, 1);
+    if (@available(macOS 14, *)) writer.initialMovieFragmentInterval = CMTimeMake(2, 1);
+    NSDictionary *settings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(width), AVVideoHeightKey: @(height),
+        AVVideoCompressionPropertiesKey: @{
+            AVVideoAverageBitRateKey: @(MAX(2000000u, width * height * 4)),
+            AVVideoExpectedSourceFrameRateKey: @(rec->_fps),
+            AVVideoMaxKeyFrameIntervalDurationKey: @2,
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+        },
+    };
+    rec.videoInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:settings];
+    rec.videoInput.expectsMediaDataInRealTime = YES;
+    rec.adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:rec.videoInput
+        sourcePixelBufferAttributes:@{(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),
+                                      (id)kCVPixelBufferWidthKey:@(width), (id)kCVPixelBufferHeightKey:@(height)}];
+    if (![writer canAddInput:rec.videoInput]) return NO;
+    [writer addInput:rec.videoInput];
+    for (int i = 0; i < 2; i++) {
+        if (!(i ? mic : system)) continue;
+        NSDictionary *audio = @{AVFormatIDKey:@(kAudioFormatMPEG4AAC), AVSampleRateKey:@48000,
+                                AVNumberOfChannelsKey:@2, AVEncoderBitRateKey:@128000};
+        AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audio];
+        input.expectsMediaDataInRealTime = YES;
+        if (![writer canAddInput:input]) return NO;
+        [writer addInput:input];
+        if (i) rec.micAudioInput = input;
+        else rec.sysAudioInput = input;
+    }
+    if (![writer startWriting]) return NO;
+    [writer startSessionAtSourceTime:kCMTimeZero];
+    rec.writer = writer;
+    return YES;
+}
 
 int32_t myss_mac_rec_start_live(
     uint32_t display_id,
@@ -814,7 +972,16 @@ int32_t myss_mac_rec_start_live(
 ) {
     @autoreleasepool {
         NSString *path = rec_copy_utf8(out_path, out_path_len);
-        if (path == nil || w < 32.0 || h < 32.0) return MYSS_MAC_ERR_INVALID_ARG;
+        if (g_recorder || !path || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w < 32.0 || h < 32.0) return MYSS_MAC_ERR_INVALID_ARG;
+        if (is_gif) capture_mic = capture_sys_audio = 0;
+        capture_sys_audio = capture_sys_audio && [NSUserDefaults.standardUserDefaults boolForKey:@"MySs.systemAudio"];
+        if (rec_low_space(path)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                rec_notice(myss_ui(@"磁盘空间不足，请至少腾出 128 MB", @"磁碟空間不足，請至少騰出 128 MB", @"Low disk space. Free at least 128 MB before recording."));
+            });
+            return MYSS_MAC_ERR_FAILED;
+        }
+        if (capture_mic && [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return MYSS_MAC_ERR_NO_PERMISSION;
         if (!CGPreflightScreenCaptureAccess()) return MYSS_MAC_ERR_NO_PERMISSION;
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -836,7 +1003,18 @@ int32_t myss_mac_rec_start_live(
             }
         }
 
-        double scale = myss_mac_main_screen_scale();
+        if (display_id && disp.displayID != display_id) return MYSS_MAC_ERR_FAILED;
+        CGRect screen = CGDisplayBounds(disp.displayID);
+        double scale = CGDisplayPixelsWide(disp.displayID) / MAX(1.0, screen.size.width);
+        for (NSScreen *s in NSScreen.screens) {
+            if ([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == disp.displayID) scale = s.backingScaleFactor;
+        }
+        if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
+            path = [[path.stringByDeletingPathExtension stringByAppendingFormat:@"-%@",NSUUID.UUID.UUIDString] stringByAppendingPathExtension:path.pathExtension];
+        }
+        if (w * scale > 16384 || h * scale > 16384) return MYSS_MAC_ERR_INVALID_ARG;
+        NSArray *exclude = rec_excluded_windows(shareable.windows);
+        if (!exclude) return MYSS_MAC_ERR_FAILED;
         uint32_t pxW = ((uint32_t)llround(w * scale)) & ~1u;
         uint32_t pxH = ((uint32_t)llround(h * scale)) & ~1u;
         if (pxW < 32u) pxW = 32u;
@@ -847,70 +1025,15 @@ int32_t myss_mac_rec_start_live(
         rec->_fps = (fps < 5u) ? (is_gif ? 15u : 30u) : ((fps > 120u) ? 120u : fps);
         rec.outputPath = path;
 
-        if (rec->_isGif) {
-            NSString *spool = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                               [NSString stringWithFormat:@"myss-gifspool-%@.bin", [NSUUID UUID].UUIDString]];
-            rec.spoolPath = spool;
-            rec->_spoolFd = open(spool.fileSystemRepresentation, O_CREAT | O_EXCL | O_RDWR, 0600);
-            if (rec->_spoolFd < 0) return MYSS_MAC_ERR_FAILED;
-        } else {
-            NSURL *url = [NSURL fileURLWithPath:path];
-            [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
-            NSError *wErr = nil;
-            AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&wErr];
-            if (writer == nil || wErr != nil) return MYSS_MAC_ERR_FAILED;
+        if (!rec_open_writer(rec, pxW, pxH, capture_sys_audio, capture_mic)) return MYSS_MAC_ERR_FAILED;
 
-            NSDictionary *vSettings = @{
-                AVVideoCodecKey: AVVideoCodecTypeH264,
-                AVVideoWidthKey: @(pxW),
-                AVVideoHeightKey: @(pxH),
-                AVVideoCompressionPropertiesKey: @{
-                    AVVideoAverageBitRateKey: @(MAX(2000000, (int)pxW * (int)pxH * 4)),
-                    AVVideoExpectedSourceFrameRateKey: @(rec->_fps),
-                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                },
-            };
-            AVAssetWriterInput *vIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vSettings];
-            vIn.expectsMediaDataInRealTime = YES;
-            NSDictionary *bufAttrs = @{
-                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-                (__bridge NSString *)kCVPixelBufferWidthKey: @(pxW),
-                (__bridge NSString *)kCVPixelBufferHeightKey: @(pxH),
-            };
-            AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor
-                assetWriterInputPixelBufferAdaptorWithAssetWriterInput:vIn sourcePixelBufferAttributes:bufAttrs];
-            [writer addInput:vIn];
-            rec.videoInput = vIn;
-            rec.adaptor = adaptor;
-
-            NSDictionary *aSettings = @{
-                AVFormatIDKey: @(kAudioFormatMPEG4AAC),
-                AVSampleRateKey: @48000,
-                AVNumberOfChannelsKey: @2,
-                AVEncoderBitRateKey: @128000,
-            };
-            if (capture_sys_audio != 0) {
-                AVAssetWriterInput *aIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:aSettings];
-                aIn.expectsMediaDataInRealTime = YES;
-                if ([writer canAddInput:aIn]) { [writer addInput:aIn]; rec.sysAudioInput = aIn; }
-            }
-            if (capture_mic != 0) {
-                AVAssetWriterInput *mIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:aSettings];
-                mIn.expectsMediaDataInRealTime = YES;
-                if ([writer canAddInput:mIn]) { [writer addInput:mIn]; rec.micAudioInput = mIn; }
-            }
-            if (![writer startWriting]) return MYSS_MAC_ERR_FAILED;
-            [writer startSessionAtSourceTime:kCMTimeZero];
-            rec.writer = writer;
-        }
-
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:disp excludingWindows:@[]];
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:disp excludingWindows:exclude];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-        cfg.sourceRect = CGRectMake(x, y, w, h);
+        cfg.sourceRect = CGRectMake(x - screen.origin.x, y - screen.origin.y, w, h);
         cfg.width = pxW;
         cfg.height = pxH;
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-        cfg.queueDepth = 6;
+        cfg.queueDepth = 3;
         cfg.showsCursor = YES;
         cfg.capturesAudio = (!rec->_isGif && capture_sys_audio != 0);
         cfg.sampleRate = 48000;
@@ -919,13 +1042,13 @@ int32_t myss_mac_rec_start_live(
 
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:rec];
         NSError *outErr = nil;
-        if (![stream addStreamOutput:rec type:SCStreamOutputTypeScreen sampleHandlerQueue:rec.queue error:&outErr]) {
+        rec.stream = stream;
+        g_recorder = rec;
+        if (![stream addStreamOutput:rec type:SCStreamOutputTypeScreen sampleHandlerQueue:rec.queue error:&outErr] ||
+            (cfg.capturesAudio && ![stream addStreamOutput:rec type:SCStreamOutputTypeAudio sampleHandlerQueue:rec.queue error:&outErr])) {
+            myss_mac_rec_cancel_live();
             return MYSS_MAC_ERR_FAILED;
         }
-        if (cfg.capturesAudio) {
-            (void)[stream addStreamOutput:rec type:SCStreamOutputTypeAudio sampleHandlerQueue:rec.queue error:nil];
-        }
-        rec.stream = stream;
 
         if (!rec->_isGif && capture_mic != 0) {
             AVCaptureDevice *mic = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
@@ -941,6 +1064,10 @@ int32_t myss_mac_rec_start_live(
                     rec.micSession = ms;
                 }
             }
+            if (!rec.micSession.running) {
+                myss_mac_rec_cancel_live();
+                return MYSS_MAC_ERR_FAILED;
+            }
         }
 
         __block NSError *sErr = nil;
@@ -950,22 +1077,32 @@ int32_t myss_mac_rec_start_live(
             dispatch_semaphore_signal(startSem);
         }];
         if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0 || sErr != nil) {
+            myss_mac_rec_cancel_live();
             return MYSS_MAC_ERR_FAILED;
         }
-
-        g_recorder = rec;
+        rec_hud_started(capture_mic != 0);
         return MYSS_MAC_OK;
     }
 }
 
-int32_t myss_mac_rec_pause_toggle(void) {
+static int32_t rec_toggle_at(double now) {
     MyssLiveRecorder *rec = g_recorder;
     if (rec == nil) return MYSS_MAC_ERR_NOT_FOUND;
     pthread_mutex_lock(&rec->_mu);
+    if (!rec->_paused) rec->_pauseTime = now;
+    else {
+        rec->_resumeTime = now;
+        if (rec->_startTime) rec->_startTime += now - rec->_pauseTime;
+    }
     rec->_paused = !rec->_paused;
     int32_t paused = rec->_paused ? 1 : 0;
     pthread_mutex_unlock(&rec->_mu);
+    rec_hud_paused(paused);
     return paused;
+}
+
+int32_t myss_mac_rec_pause_toggle(void) {
+    return rec_toggle_at(CACurrentMediaTime());
 }
 
 int32_t myss_mac_rec_stop_live(
@@ -987,54 +1124,23 @@ int32_t myss_mac_rec_stop_live(
         g_recorder = nil;
         if (rec == nil) return MYSS_MAC_ERR_NOT_FOUND;
 
-        pthread_mutex_lock(&rec->_mu);
-        rec->_stopped = true;
+        double stop = CACurrentMediaTime();
+        [rec stopInputs];
         uint32_t frames = rec->_frameCount;
-        double dur = (rec->_startTime > 0.0 && rec->_lastFrameTime >= rec->_startTime)
-            ? (rec->_lastFrameTime - rec->_startTime) : 0.0;
-        pthread_mutex_unlock(&rec->_mu);
-
-        if (rec.micSession != nil) { [rec.micSession stopRunning]; rec.micSession = nil; }
-        if (rec.stream != nil) {
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            [rec.stream stopCaptureWithCompletionHandler:^(NSError *err) {
-                (void)err;
-                dispatch_semaphore_signal(sem);
-            }];
-            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-            rec.stream = nil;
-        }
-
+        double dur = MAX((rec->_paused ? rec->_pauseTime : stop) - rec->_startTime, rec->_lastVideoTicks / 60000.0 + 1.0 / rec->_fps);
         NSString *finalPath = rec.outputPath;
-        if (rec->_isGif) {
-            if (rec->_spoolFd >= 0 && frames > 0u && rec->_gifW > 0u && rec->_gifH > 0u) {
-                lseek(rec->_spoolFd, 0, SEEK_SET);
-                NSMutableData *allRGBA = [NSMutableData data];
-                uint32_t loaded = 0u;
-                for (uint32_t i = 0; i < frames; i++) {
-                    uint32_t clen = 0u;
-                    if (read(rec->_spoolFd, &clen, sizeof(clen)) != (ssize_t)sizeof(clen) || clen == 0u || clen > 32u * 1024u * 1024u) {
-                        break;
-                    }
-                    NSMutableData *comp = [NSMutableData dataWithLength:clen];
-                    if (read(rec->_spoolFd, comp.mutableBytes, clen) != (ssize_t)clen) break;
-                    NSData *raw = [comp decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmLZ4 error:nil];
-                    if (raw != nil && raw.length == (size_t)rec->_gifW * (size_t)rec->_gifH * 4u) {
-                        [allRGBA appendData:raw];
-                        loaded += 1u;
-                    }
-                }
-                close(rec->_spoolFd);
-                rec->_spoolFd = -1;
-                if (rec.spoolPath != nil) [[NSFileManager defaultManager] removeItemAtPath:rec.spoolPath error:nil];
-                NSData *gif = myss_encode_gif_from_frames((const uint8_t *)allRGBA.bytes, rec->_gifW, rec->_gifH, loaded, 1.0 / (double)MAX(5u, rec->_fps));
-                if (gif != nil && ![gif writeToFile:finalPath atomically:YES]) {
-                    /* Auto-save recovery fallback */
-                    NSString *recov = [rec_recovered_directory_path() stringByAppendingPathComponent:finalPath.lastPathComponent];
-                    if ([gif writeToFile:recov atomically:YES]) finalPath = recov;
-                }
-            }
-        } else if (rec.writer != nil) {
+        if (rec.writer.status != AVAssetWriterStatusWriting) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                rec_notice(myss_ui(@"录制写入失败，请从“恢复录屏”检查已写入片段", @"錄影寫入失敗，請從「恢復錄影」檢查已寫入片段", @"Writing failed. Check Recover Recordings for saved fragments."));
+            });
+            return MYSS_MAC_ERR_FAILED;
+        }
+        if (!frames) {
+            [rec.writer cancelWriting];
+            return MYSS_MAC_ERR_FAILED;
+        }
+        {
+            [rec.writer endSessionAtSourceTime:CMTimeMakeWithSeconds(dur, 60000)];
             [rec.videoInput markAsFinished];
             [rec.sysAudioInput markAsFinished];
             [rec.micAudioInput markAsFinished];
@@ -1042,7 +1148,8 @@ int32_t myss_mac_rec_stop_live(
             [rec.writer finishWritingWithCompletionHandler:^{
                 dispatch_semaphore_signal(finSem);
             }];
-            (void)dispatch_semaphore_wait(finSem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+            if (dispatch_semaphore_wait(finSem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return MYSS_MAC_ERR_TIMEOUT;
+            if (rec.writer.status != AVAssetWriterStatusCompleted) return MYSS_MAC_ERR_FAILED;
         }
 
         *out_frames = frames;
@@ -1069,13 +1176,36 @@ int32_t myss_mac_rec_stop_live(
 }
 @end
 
+#import "recording_ink.h"
+
 @interface MyssRecHudController : NSObject
+@property (nonatomic, strong) NSWindow *inkWin;
+@property (nonatomic, strong) MyssRecordingInk *ink;
+@property (nonatomic, strong) NSPopUpButton *micPicker;
+@property (nonatomic, strong) NSButton *pause;
+@property (nonatomic, strong) NSTimer *clock;
 @property (nonatomic, strong) NSWindow *borderWin;
 @property (nonatomic, strong) NSPanel *barPanel;
 @property (nonatomic, strong) NSTextField *timerLabel;
 @end
 
 @implementation MyssRecHudController
+- (void)selectMic:(NSPopUpButton *)picker {
+    AVCaptureSession *session = g_recorder.micSession;
+    AVCaptureDeviceInput *previous = (id)session.inputs.firstObject;
+    AVCaptureDevice *device = [AVCaptureDevice deviceWithUniqueID:picker.selectedItem.representedObject];
+    AVCaptureDeviceInput *next = device ? [AVCaptureDeviceInput deviceInputWithDevice:device error:NULL] : nil;
+    [session beginConfiguration];
+    if (previous) [session removeInput:previous];
+    BOOL ok = next && [session canAddInput:next];
+    if (ok) [session addInput:next];
+    else if (previous && [session canAddInput:previous]) [session addInput:previous];
+    [session commitConfiguration];
+    if (!ok) {
+        [picker selectItemAtIndex:[picker indexOfItemWithRepresentedObject:previous.device.uniqueID]];
+        rec_notice(myss_ui(@"无法切换麦克风", @"無法切換麥克風", @"Cannot switch microphones"));
+    }
+}
 - (void)onPause:(id)sender { (void)sender; myss_mac_event_push(MYSS_EVENT_REC_PAUSE_TOGGLE, 0, 0, 0, 0, 0, 0); }
 - (void)onStop:(id)sender  { (void)sender; myss_mac_event_push(MYSS_EVENT_REC_STOP, 0, 0, 0, 0, 0, 0); }
 - (void)onCancel:(id)sender { (void)sender; myss_mac_event_push(MYSS_EVENT_REC_CANCEL, 0, 0, 0, 0, 0, 0); }
@@ -1083,13 +1213,66 @@ int32_t myss_mac_rec_stop_live(
 
 static MyssRecHudController *g_rec_hud = nil;
 
+static NSArray<SCWindow *> *rec_excluded_windows(NSArray<SCWindow *> *windows) {
+    if (!g_rec_hud) return @[];
+    NSMutableArray *excluded = [NSMutableArray array];
+    for (SCWindow *window in windows) {
+        if (window.windowID == g_rec_hud.barPanel.windowNumber || window.windowID == g_rec_hud.borderWin.windowNumber)
+            [excluded addObject:window];
+    }
+    return excluded.count == 2 ? excluded : nil;
+}
+
+static void rec_hud_started(BOOL mic) {
+    if (!g_rec_hud) return;
+    if (g_recorder.sysAudioInput) g_rec_hud.barPanel.title = myss_ui(@"录屏 · 系统声音", @"錄影 · 系統聲音", @"Recording · System audio");
+    if (mic) {
+        NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(298,6,176,26) pullsDown:NO];
+        picker.accessibilityLabel = myss_ui(@"麦克风", @"麥克風", @"Microphone");
+        picker.target = g_rec_hud;
+        picker.action = @selector(selectMic:);
+        AVCaptureDeviceInput *current = (id)g_recorder.micSession.inputs.firstObject;
+        AVCaptureDeviceDiscoverySession *devices = [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal] mediaType:AVMediaTypeAudio position:AVCaptureDevicePositionUnspecified];
+        for (AVCaptureDevice *device in devices.devices) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:device.localizedName action:nil keyEquivalent:@""];
+            item.image = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:picker.accessibilityLabel];
+            item.representedObject = device.uniqueID;
+            [picker.menu addItem:item];
+        }
+        [picker selectItemAtIndex:[picker indexOfItemWithRepresentedObject:current.device.uniqueID]];
+        g_rec_hud.micPicker = picker;
+        g_rec_hud.ink.micPicker = picker;
+        [g_rec_hud.barPanel.contentView addSubview:picker positioned:NSWindowBelow relativeTo:g_rec_hud.ink.text];
+    }
+    __block double nextCheck = 0;
+    g_rec_hud.clock = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+        MyssLiveRecorder *rec = g_recorder;
+        if (!rec) { [timer invalidate]; return; }
+        pthread_mutex_lock(&rec->_mu);
+        int seconds = rec->_startTime ? (int)((rec->_paused ? rec->_pauseTime : CACurrentMediaTime()) - rec->_startTime) : 0;
+        pthread_mutex_unlock(&rec->_mu);
+        g_rec_hud.timerLabel.stringValue = [NSString stringWithFormat:@"%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60];
+        if (CACurrentMediaTime() < nextCheck) return;
+        nextCheck = CACurrentMediaTime() + 2;
+        if (rec_low_space(rec.outputPath)) [rec requestStop:myss_ui(@"磁盘空间不足，已停止录屏并尝试保存", @"磁碟空間不足，已停止錄影並嘗試儲存", @"Low disk space. Stopping and saving recording.")];
+        else if (rec.writer.status == AVAssetWriterStatusFailed) [rec requestStop:myss_ui(@"无法继续写入录屏", @"無法繼續寫入錄影", @"Recording could not be written")];
+        else if (rec.micSession && (!rec.micSession.running || ![(AVCaptureDeviceInput *)rec.micSession.inputs.firstObject device].connected))
+            [rec requestStop:myss_ui(@"麦克风已断开，正在保存录屏", @"麥克風已斷開，正在儲存錄影", @"Microphone disconnected. Saving recording.")];
+    }];
+}
+
+static void rec_hud_paused(BOOL paused) {
+    g_rec_hud.pause.title = paused ? myss_ui(@"继续", @"繼續", @"Resume") : myss_ui(@"暂停", @"暫停", @"Pause");
+    g_rec_hud.pause.image = [NSImage imageWithSystemSymbolName:paused ? @"play.fill" : @"pause.fill" accessibilityDescription:nil];
+    g_rec_hud.timerLabel.textColor = paused ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
+}
+
 int32_t myss_mac_rec_hud_show(double x, double y, double w, double h, uint32_t countdown_sec) {
     @autoreleasepool {
         if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
         myss_mac_rec_hud_close();
 
-        NSScreen *screen = [NSScreen mainScreen];
-        CGFloat screenH = screen ? screen.frame.size.height : 900.0;
+        CGFloat screenH = CGRectGetHeight(CGDisplayBounds(CGMainDisplayID()));
         CGFloat cocoaY = screenH - (CGFloat)(y + h);
 
         MyssRecHudController *ctrl = [[MyssRecHudController alloc] init];
@@ -1104,47 +1287,107 @@ int32_t myss_mac_rec_hud_show(double x, double y, double w, double h, uint32_t c
         border.level = NSFloatingWindowLevel;
         border.contentView = [[MyssRecBorderView alloc] initWithFrame:NSMakeRect(0, 0, (CGFloat)w + 6.0, (CGFloat)h + 6.0)];
 
-        NSPanel *bar = [[NSPanel alloc] initWithContentRect:NSMakeRect((CGFloat)x, MAX(24.0, cocoaY - 46.0), 260.0, 38.0)
+        NSWindow *inkWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(x, cocoaY, w, h)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        inkWin.opaque = NO;
+        inkWin.backgroundColor = NSColor.clearColor;
+        inkWin.hasShadow = NO;
+        inkWin.ignoresMouseEvents = YES;
+        inkWin.releasedWhenClosed = NO;
+        inkWin.level = NSFloatingWindowLevel;
+        ctrl.inkWin = inkWin;
+        ctrl.ink = [[MyssRecordingInk alloc] initWithFrame:NSMakeRect(0,0,w,h)];
+        inkWin.contentView = ctrl.ink;
+        NSPanel *bar = [[NSPanel alloc] initWithContentRect:NSMakeRect(x, cocoaY - 106, 484, 74)
                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskNonactivatingPanel)
                                                     backing:NSBackingStoreBuffered
                                                       defer:NO];
-        bar.title = @"Recording";
-        bar.level = NSFloatingWindowLevel;
+        bar.title = myss_ui(@"正在录屏", @"正在錄影", @"Recording");
+        bar.level = NSFloatingWindowLevel + 1;
+        bar.hidesOnDeactivate = NO;
+        bar.releasedWhenClosed = NO;
+        for (NSWindow *win in @[bar, border, inkWin]) win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        for (NSScreen *s in NSScreen.screens) {
+            if (!NSPointInRect(NSMakePoint(x + w/2, cocoaY + h/2), s.frame)) continue;
+            NSRect frame = bar.frame, visible = s.visibleFrame;
+            if (NSMinY(frame) < NSMinY(visible)) frame.origin.y = cocoaY + h + 6;
+            frame.origin.y = MIN(NSMaxY(visible)-frame.size.height, MAX(NSMinY(visible), frame.origin.y));
+            frame.origin.x = MIN(NSMaxX(visible)-frame.size.width, MAX(NSMinX(visible), frame.origin.x));
+            [bar setFrame:frame display:NO];
+            break;
+        }
         bar.floatingPanel = YES;
 
         NSView *cv = bar.contentView;
         NSTextField *lbl = [NSTextField labelWithString:(countdown_sec > 0u ? [NSString stringWithFormat:@"%us", countdown_sec] : @"REC")];
-        lbl.frame = NSMakeRect(10, 9, 44, 20);
+        lbl.frame = NSMakeRect(10, 9, 72, 20);
         lbl.textColor = [NSColor systemRedColor];
         lbl.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightBold];
         [cv addSubview:lbl];
 
-        NSButton *pauseBtn = [[NSButton alloc] initWithFrame:NSMakeRect(58, 6, 62, 26)];
-        pauseBtn.title = @"Pause";
+        NSButton *pauseBtn = [[NSButton alloc] initWithFrame:NSMakeRect(82, 6, 90, 26)];
+        ctrl.pause = pauseBtn;
+        pauseBtn.title = myss_ui(@"暂停", @"暫停", @"Pause");
         pauseBtn.bezelStyle = NSBezelStyleRounded;
         pauseBtn.target = ctrl;
         pauseBtn.action = @selector(onPause:);
         [cv addSubview:pauseBtn];
 
-        NSButton *stopBtn = [[NSButton alloc] initWithFrame:NSMakeRect(124, 6, 62, 26)];
-        stopBtn.title = @"Stop";
+        NSButton *stopBtn = [[NSButton alloc] initWithFrame:NSMakeRect(174, 6, 76, 26)];
+        stopBtn.title = myss_ui(@"完成", @"完成", @"Finish");
         stopBtn.bezelStyle = NSBezelStyleRounded;
         stopBtn.target = ctrl;
         stopBtn.action = @selector(onStop:);
         [cv addSubview:stopBtn];
 
-        NSButton *cancelBtn = [[NSButton alloc] initWithFrame:NSMakeRect(190, 6, 62, 26)];
-        cancelBtn.title = @"Cancel";
+        NSButton *cancelBtn = [[NSButton alloc] initWithFrame:NSMakeRect(252, 6, 42, 26)];
+        cancelBtn.title = myss_ui(@"取消", @"取消", @"Cancel");
         cancelBtn.bezelStyle = NSBezelStyleRounded;
         cancelBtn.target = ctrl;
         cancelBtn.action = @selector(onCancel:);
+        pauseBtn.image = [NSImage imageWithSystemSymbolName:@"pause.fill" accessibilityDescription:nil];
+        stopBtn.image = [NSImage imageWithSystemSymbolName:@"stop.fill" accessibilityDescription:nil];
+        pauseBtn.imagePosition = stopBtn.imagePosition = NSImageLeading;
+        stopBtn.bezelColor = NSColor.systemBlueColor;
+        cancelBtn.image = [NSImage imageWithSystemSymbolName:@"trash" accessibilityDescription:cancelBtn.title];
+        cancelBtn.imagePosition = NSImageOnly;
+        cancelBtn.toolTip = cancelBtn.title;
         [cv addSubview:cancelBtn];
 
+        NSPopUpButton *tools = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(8,40,138,28) pullsDown:NO];
+        [tools addItemsWithTitles:@[myss_ui(@"操作屏幕",@"操作螢幕",@"Interact"), myss_ui(@"画笔",@"畫筆",@"Pen"),
+            myss_ui(@"荧光笔",@"螢光筆",@"Highlighter"), myss_ui(@"箭头",@"箭頭",@"Arrow"),
+            myss_ui(@"矩形",@"矩形",@"Rectangle"), myss_ui(@"椭圆",@"橢圓",@"Ellipse"),
+            myss_ui(@"序号",@"序號",@"Step"), myss_ui(@"文字",@"文字",@"Text"), myss_ui(@"聚光灯",@"聚光燈",@"Spotlight")]];
+        NSArray *symbols = @[@"cursorarrow", @"pencil", @"highlighter", @"arrow.up.right", @"rectangle", @"oval", @"1.circle", @"textformat", @"flashlight.on.fill"];
+        for (NSInteger i = 0; i < tools.numberOfItems; i++)
+            [tools itemAtIndex:i].image = [NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:nil];
+        tools.target = ctrl.ink;
+        tools.action = @selector(choose:);
+        [cv addSubview:tools];
+        ctrl.ink.fade = [NSButton checkboxWithTitle:myss_ui(@"渐隐 2.6 秒", @"漸隱 2.6 秒", @"Fade 2.6 s") target:nil action:nil];
+        ctrl.ink.fade.frame = NSMakeRect(152,42,118,24);
+        [cv addSubview:ctrl.ink.fade];
+        NSButton *undo = [NSButton buttonWithTitle:myss_ui(@"撤销", @"復原", @"Undo") target:ctrl.ink action:@selector(undo:)];
+        undo.frame = NSMakeRect(272,40,94,26);
+        [cv addSubview:undo];
+        NSButton *clear = [NSButton buttonWithTitle:myss_ui(@"清空", @"清空", @"Clear") target:ctrl.ink action:@selector(clear:)];
+        clear.frame = NSMakeRect(370,40,104,26);
+        undo.image = [NSImage imageWithSystemSymbolName:@"arrow.uturn.backward" accessibilityDescription:nil];
+        clear.image = [NSImage imageWithSystemSymbolName:@"eraser" accessibilityDescription:nil];
+        undo.imagePosition = clear.imagePosition = NSImageLeading;
+        [cv addSubview:clear];
+        ctrl.ink.text = [NSTextField textFieldWithString:@""];
+        ctrl.ink.text.placeholderString = myss_ui(@"输入文字再点击画面", @"輸入文字再點擊畫面", @"Type, then click video");
+        ctrl.ink.text.frame = NSMakeRect(298,8,176,24);
+        ctrl.ink.text.hidden = YES;
+        [cv addSubview:ctrl.ink.text];
         ctrl.borderWin = border;
         ctrl.barPanel = bar;
         ctrl.timerLabel = lbl;
         g_rec_hud = ctrl;
         [border orderFrontRegardless];
+        [inkWin orderFrontRegardless];
         [bar orderFrontRegardless];
         return MYSS_MAC_OK;
     }
@@ -1155,6 +1398,9 @@ void myss_mac_rec_hud_close(void) {
         MyssRecHudController *ctrl = g_rec_hud;
         g_rec_hud = nil;
         if (ctrl != nil) {
+            [ctrl.clock invalidate];
+            [ctrl.ink clear:nil];
+            [ctrl.inkWin close];
             [ctrl.borderWin orderOut:nil];
             [ctrl.borderWin close];
             [ctrl.barPanel orderOut:nil];
@@ -1168,101 +1414,233 @@ void myss_mac_rec_hud_close(void) {
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, strong) NSSlider *startSlider;
 @property (nonatomic, strong) NSSlider *endSlider;
+@property (nonatomic, strong) NSSlider *timeline;
+@property (nonatomic, strong) NSTextField *startField, *endField;
+@property (nonatomic, strong) id playbackObserver;
+@property (nonatomic, strong) NSButton *playButton;
 @property (nonatomic, copy) NSString *mediaPath;
+@property (nonatomic, strong) NSTextField *rangeLabel;
+@property (nonatomic, strong) NSPopUpButton *speed;
 @end
 
+static MyssTrimWindowController *g_trim_ctrl = nil;
+static BOOL rec_editor_visible(void) { return g_trim_ctrl.window.visible; }
+
 @implementation MyssTrimWindowController
+- (void)stopPreview {
+    [_player pause];
+    if (_playbackObserver) [_player removeTimeObserver:_playbackObserver];
+    _playbackObserver = nil;
+    [_player replaceCurrentItemWithPlayerItem:nil];
+}
+- (void)updateTime:(double)time {
+    _timeline.doubleValue = time;
+    double length = (_endSlider.doubleValue - _startSlider.doubleValue) * 100 / _speed.selectedItem.tag;
+    _rangeLabel.stringValue = [NSString stringWithFormat:@"%02d:%02d:%06.3f   →   %.2f s", (int)time/3600, (int)time/60%60, fmod(time,60), length];
+    _playButton.image = [NSImage imageWithSystemSymbolName:_player.rate > 0 ? @"pause.fill" : @"play.fill" accessibilityDescription:nil];
+}
+- (void)scrub:(NSSlider *)slider {
+    [_player pause];
+    double time = MAX(_startSlider.doubleValue, MIN(slider.doubleValue, _endSlider.doubleValue));
+    [self updateTime:time];
+    [_player seekToTime:CMTimeMakeWithSeconds(time,60000) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+}
+- (void)changeSpeed:(NSPopUpButton *)speed {
+    if (_player.rate > 0) _player.rate = speed.selectedItem.tag/100.0f;
+    [self updateTime:_timeline.doubleValue];
+}
+- (void)editTime:(NSTextField *)field {
+    NSSlider *slider = field == _startField ? _startSlider : _endSlider;
+    slider.doubleValue = field.doubleValue;
+    [self updateRange:slider];
+}
+- (void)windowDidResize:(NSNotification *)note {
+    (void)note;
+    CGFloat midpoint = NSMidX(_window.contentView.bounds);
+    _startSlider.frame = NSMakeRect(16,72,floor(midpoint)-30,22);
+    _endSlider.frame = NSMakeRect(floor(midpoint)+14,72,ceil(midpoint)-30,22);
+    _endField.frame = NSMakeRect(NSMinX(_endSlider.frame)+100, 98, 120, 24);
+}
+- (void)updateRange:(NSSlider *)sender {
+    [_player pause];
+    double gap = MIN(1.0/30, _endSlider.maxValue);
+    if (sender == _startSlider) _startSlider.doubleValue = MIN(_startSlider.doubleValue, _endSlider.doubleValue - gap);
+    else _endSlider.doubleValue = MAX(_endSlider.doubleValue, _startSlider.doubleValue + gap);
+    _startField.doubleValue = _startSlider.doubleValue;
+    _endField.doubleValue = _endSlider.doubleValue;
+    _player.currentItem.forwardPlaybackEndTime = CMTimeMakeWithSeconds(_endSlider.doubleValue, 60000);
+    double time = sender == _endSlider ? _endSlider.doubleValue - gap : _startSlider.doubleValue;
+    [self updateTime:time];
+    [_player seekToTime:CMTimeMakeWithSeconds(time, 60000) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+}
 - (void)onPlayPause:(id)sender {
     (void)sender;
-    if (self.player.rate > 0.0f) { [self.player pause]; } else { [self.player play]; }
+    if (_player.rate > 0) { [_player pause]; return; }
+    double time = CMTimeGetSeconds(_player.currentTime);
+    if (time < _startSlider.doubleValue || time >= _endSlider.doubleValue - 1.0/30) {
+        [_player seekToTime:CMTimeMakeWithSeconds(_startSlider.doubleValue,60000) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    }
+    [_player playImmediatelyAtRate:_speed.selectedItem.tag / 100.0f];
 }
 - (void)onExportMP4:(id)sender {
     (void)sender;
     int64_t sMs = (int64_t)llround(self.startSlider.doubleValue * 1000.0);
     int64_t eMs = (int64_t)llround(self.endSlider.doubleValue * 1000.0);
     NSData *p = [self.mediaPath dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_event_push_bytes(MYSS_EVENT_REC_TRIM_EXPORT, sMs, eMs, 0, 100, (const uint8_t *)p.bytes, (uint64_t)p.length);
+    myss_mac_event_push_bytes(MYSS_EVENT_REC_TRIM_EXPORT, sMs, eMs, 0, _speed.selectedItem.tag, (const uint8_t *)p.bytes, (uint64_t)p.length);
 }
 - (void)onExportGIF:(id)sender {
     (void)sender;
     int64_t sMs = (int64_t)llround(self.startSlider.doubleValue * 1000.0);
     int64_t eMs = (int64_t)llround(self.endSlider.doubleValue * 1000.0);
     NSData *p = [self.mediaPath dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_event_push_bytes(MYSS_EVENT_REC_TRIM_EXPORT, sMs, eMs, 1, 100, (const uint8_t *)p.bytes, (uint64_t)p.length);
+    myss_mac_event_push_bytes(MYSS_EVENT_REC_TRIM_EXPORT, sMs, eMs, 1, _speed.selectedItem.tag, (const uint8_t *)p.bytes, (uint64_t)p.length);
 }
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
-    [self.player pause];
+    _window.delegate = nil;
+    [self stopPreview];
+    if (g_trim_ctrl == self) g_trim_ctrl = nil;
     myss_mac_event_push(MYSS_EVENT_REC_TRIM_CLOSED, 0, 0, 0, 0, 0, 0);
 }
 @end
-
-static MyssTrimWindowController *g_trim_ctrl = nil;
 
 int32_t myss_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_len) {
     @autoreleasepool {
         if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
         NSString *path = rec_copy_utf8(media_path, media_path_len);
         if (path == nil) return MYSS_MAC_ERR_INVALID_ARG;
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:@{AVURLAssetPreferPreciseDurationAndTimingKey:@YES}];
+        double duration = CMTimeGetSeconds(asset.duration);
+        if (!isfinite(duration) || duration < 0.001) return MYSS_MAC_ERR_FAILED;
         myss_mac_rec_trim_close();
 
         MyssTrimWindowController *ctrl = [[MyssTrimWindowController alloc] init];
         ctrl.mediaPath = path;
-        NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(240, 200, 640, 440)
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(240, 200, 640, 496)
                                                     styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
-        win.title = @"MySs Trim & Export";
+        win.title = myss_ui(@"剪辑和导出", @"剪輯與輸出", @"Trim and export");
+        win.contentMinSize = NSMakeSize(640,496);
         win.releasedWhenClosed = NO;
         win.delegate = ctrl;
 
         NSView *cv = win.contentView;
-        NSView *playerHost = [[NSView alloc] initWithFrame:NSMakeRect(16, 104, 608, 320)];
+        NSView *playerHost = [[NSView alloc] initWithFrame:NSMakeRect(16, 160, 608, 320)];
         playerHost.wantsLayer = YES;
         playerHost.layer.backgroundColor = [NSColor blackColor].CGColor;
-        playerHost.layer.cornerRadius = 8.0;
-        AVPlayer *player = [AVPlayer playerWithURL:[NSURL fileURLWithPath:path]];
+        playerHost.layer.cornerRadius = 10.0;
+        playerHost.layer.masksToBounds = YES;
+        playerHost.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        AVPlayer *player = [AVPlayer playerWithPlayerItem:[AVPlayerItem playerItemWithAsset:asset]];
         AVPlayerLayer *pLayer = [AVPlayerLayer playerLayerWithPlayer:player];
         pLayer.frame = playerHost.bounds;
+        pLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         pLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         [playerHost.layer addSublayer:pLayer];
         [cv addSubview:playerHost];
 
-        NSSlider *sSlider = [NSSlider sliderWithValue:0.0 minValue:0.0 maxValue:120.0 target:nil action:nil];
+        NSSlider *sSlider = [NSSlider sliderWithValue:0.0 minValue:0.0 maxValue:duration target:ctrl action:@selector(updateRange:)];
         sSlider.frame = NSMakeRect(16, 72, 290, 22);
-        sSlider.accessibilityLabel = @"Trim start seconds";
+        sSlider.accessibilityLabel = myss_ui(@"起点（秒）", @"起點（秒）", @"Start in seconds");
+        sSlider.toolTip = sSlider.accessibilityLabel;
         [cv addSubview:sSlider];
 
-        NSSlider *eSlider = [NSSlider sliderWithValue:120.0 minValue:0.0 maxValue:120.0 target:nil action:nil];
+        NSSlider *eSlider = [NSSlider sliderWithValue:duration minValue:0.0 maxValue:duration target:ctrl action:@selector(updateRange:)];
         eSlider.frame = NSMakeRect(334, 72, 290, 22);
-        eSlider.accessibilityLabel = @"Trim end seconds";
+        eSlider.accessibilityLabel = myss_ui(@"终点（秒）", @"終點（秒）", @"End in seconds");
+        eSlider.toolTip = eSlider.accessibilityLabel;
         [cv addSubview:eSlider];
 
-        NSButton *playBtn = [[NSButton alloc] initWithFrame:NSMakeRect(16, 20, 96, 30)];
-        playBtn.title = @"Play / Pause";
+        ctrl.timeline = [NSSlider sliderWithValue:0 minValue:0 maxValue:duration target:ctrl action:@selector(scrub:)];
+        ctrl.timeline.frame = NSMakeRect(16,130,608,22);
+        ctrl.timeline.autoresizingMask = NSViewWidthSizable;
+        ctrl.timeline.trackFillColor = NSColor.systemBlueColor;
+        ctrl.timeline.accessibilityLabel = myss_ui(@"预览时间", @"預覽時間", @"Preview time");
+        [cv addSubview:ctrl.timeline];
+        for (NSSlider *slider in @[sSlider,eSlider]) {
+            NSTextField *label = [NSTextField labelWithString:slider.accessibilityLabel];
+            label.textColor = NSColor.secondaryLabelColor;
+            label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+            label.frame = NSMakeRect(16,101,100,18);
+            NSTextField *field = [NSTextField textFieldWithString:@""];
+            field.frame = NSMakeRect(NSMinX(slider.frame)+100,98,120,24);
+            field.accessibilityLabel = slider.accessibilityLabel;
+            field.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
+            field.bezelStyle = NSTextFieldRoundedBezel;
+            NSNumberFormatter *format = [NSNumberFormatter new];
+            format.numberStyle = NSNumberFormatterDecimalStyle;
+            format.usesGroupingSeparator = NO;
+            format.minimumFractionDigits = format.maximumFractionDigits = 3;
+            format.minimum = @0;
+            format.maximum = @(ceil(duration*1000)/1000);
+            field.formatter = format;
+            field.target = ctrl;
+            field.action = @selector(editTime:);
+            if (slider == sSlider) ctrl.startField = field;
+            else ctrl.endField = field;
+            [cv addSubview:field];
+            [cv addSubview:label];
+            label.translatesAutoresizingMaskIntoConstraints = NO;
+            [NSLayoutConstraint activateConstraints:@[[label.leadingAnchor constraintEqualToAnchor:field.leadingAnchor constant:-100],
+                [label.centerYAnchor constraintEqualToAnchor:field.centerYAnchor]]];
+        }
+
+        NSButton *playBtn = [[NSButton alloc] initWithFrame:NSMakeRect(16, 20, 50, 30)];
+        ctrl.playButton = playBtn;
+        playBtn.imagePosition = NSImageOnly;
+        playBtn.title = myss_ui(@"播放 / 暂停", @"播放 / 暫停", @"Play / Pause");
+        playBtn.toolTip = playBtn.title;
+        playBtn.keyEquivalent = @" ";
+        playBtn.font = [NSFont systemFontOfSize:12];
         playBtn.bezelStyle = NSBezelStyleRounded;
         playBtn.target = ctrl;
         playBtn.action = @selector(onPlayPause:);
         [cv addSubview:playBtn];
 
         NSButton *mp4Btn = [[NSButton alloc] initWithFrame:NSMakeRect(408, 20, 104, 30)];
-        mp4Btn.title = @"Export MP4";
+        mp4Btn.title = myss_ui(@"导出 MP4", @"輸出 MP4", @"Export MP4");
         mp4Btn.bezelStyle = NSBezelStyleRounded;
+        mp4Btn.autoresizingMask = NSViewMinXMargin;
         mp4Btn.target = ctrl;
         mp4Btn.action = @selector(onExportMP4:);
         [cv addSubview:mp4Btn];
 
         NSButton *gifBtn = [[NSButton alloc] initWithFrame:NSMakeRect(520, 20, 104, 30)];
-        gifBtn.title = @"Export GIF";
+        gifBtn.title = myss_ui(@"导出 GIF", @"輸出 GIF", @"Export GIF");
         gifBtn.bezelStyle = NSBezelStyleRounded;
+        gifBtn.autoresizingMask = NSViewMinXMargin;
         gifBtn.target = ctrl;
         gifBtn.action = @selector(onExportGIF:);
         [cv addSubview:gifBtn];
 
+        ctrl.speed = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(72,20,78,30) pullsDown:NO];
+        for (NSNumber *rate in @[@25,@50,@100,@150,@200,@400]) {
+            [ctrl.speed addItemWithTitle:[NSString stringWithFormat:@"%g×", rate.doubleValue/100]];
+            ctrl.speed.lastItem.tag = rate.integerValue;
+        }
+        [ctrl.speed selectItemWithTag:100];
+        ctrl.speed.target = ctrl;
+        ctrl.speed.action = @selector(changeSpeed:);
+        ctrl.speed.accessibilityLabel = myss_ui(@"播放和导出速度", @"播放與輸出速度", @"Playback and export speed");
+        [cv addSubview:ctrl.speed];
+        ctrl.rangeLabel = [NSTextField labelWithString:@""];
+        ctrl.rangeLabel.frame = NSMakeRect(158,24,243,20);
+        ctrl.rangeLabel.autoresizingMask = NSViewWidthSizable;
+        ctrl.rangeLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+        [cv addSubview:ctrl.rangeLabel];
+        if ([path.lastPathComponent hasPrefix:@"MySs-GIF-"]) gifBtn.keyEquivalent = @"\r";
+        else mp4Btn.keyEquivalent = @"\r";
         ctrl.window = win;
         ctrl.player = player;
         ctrl.startSlider = sSlider;
         ctrl.endSlider = eSlider;
+        [ctrl updateRange:sSlider];
+        __weak MyssTrimWindowController *weak = ctrl;
+        ctrl.playbackObserver = [player addPeriodicTimeObserverForInterval:CMTimeMake(1,15) queue:dispatch_get_main_queue() usingBlock:^(CMTime time) {
+            if (CMTIME_IS_NUMERIC(time)) [weak updateTime:CMTimeGetSeconds(time)];
+        }];
         g_trim_ctrl = ctrl;
         [win center];
         [win makeKeyAndOrderFront:nil];
@@ -1275,7 +1653,7 @@ void myss_mac_rec_trim_close(void) {
         MyssTrimWindowController *ctrl = g_trim_ctrl;
         g_trim_ctrl = nil;
         if (ctrl != nil) {
-            [ctrl.player pause];
+            [ctrl stopPreview];
             ctrl.window.delegate = nil;
             [ctrl.window orderOut:nil];
             [ctrl.window close];

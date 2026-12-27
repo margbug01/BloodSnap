@@ -22,14 +22,7 @@ priv const HOTKEY_RECORD_MP4: u32 = 6u32
 priv const HOTKEY_TRANSLATE: u32 = 7u32
 priv const HOTKEY_SHELF: u32 = 8u32
 
-// macOS Carbon virtual keycodes (HIToolbox/Events.h)
-priv const KVK_ANSI_A: u32 = 0u32
-priv const KVK_ANSI_S: u32 = 1u32
-priv const KVK_ANSI_R: u32 = 15u32
-priv const KVK_ANSI_T: u32 = 17u32
-priv const KVK_ANSI_O: u32 = 31u32
-priv const KVK_ANSI_P: u32 = 35u32
-priv const KVK_ANSI_L: u32 = 37u32
+priv const HOTKEY_TRANSLATE_IMAGE: u32 = 10u32
 
 @derive(Copy, Eq, Show)
 priv enum RecordOutputKind {
@@ -40,15 +33,16 @@ priv enum RecordOutputKind {
 priv struct AppRuntime {
     pub home: str
     pub config: myss_core.AppConfig
-    pub history: myss_core.CaptureHistoryRing
-    pub shelf: myss_core.ShelfStore
     pub settings_tracker: myss_core.SettingsDirtyTracker
     pub longshot_active: bool
     pub longshot_auto_mode: bool
     pub longshot_ctx: Option<myss_core.ScrollContextStitcher>
     pub longshot_pilot: Option<myss_core.ScrollAutoPilot>
     pub longshot_bounds: myss_core.Rect
+    pub longshot_display: u32
+    pub longshot_plan: myss_core.ScrollCapturePlan
     pub longshot_tick_ms: f64
+    pub longshot_lost: bool
     pub recording_active: bool
     pub recording_kind: RecordOutputKind
     pub recording_out_path: str
@@ -56,29 +50,26 @@ priv struct AppRuntime {
     pub sse_accumulated: str
     pub active_stream_id: u64
     pub next_stream_id: u64
-    pub last_translate_source: str
     pub last_ocr_text: str
-    pub collage_paths: Vec<str>
-    pub input_replace_sess: Option<myss_core.InputReplaceSession>
     pub running: bool
     pub next_capture_seq: u64
 }
 
 priv fn runtime_new(home: str) -> AppRuntime {
-    let hist_dir = std.path.join(home, ".cache/myss/history")
     let cfg = myss_core.default_app_config()
     AppRuntime {
         home: home.clone(),
         config: cfg,
-        history: myss_core.history_ring_new(hist_dir, 40u64),
-        shelf: myss_core.shelf_store_new(16u64),
         settings_tracker: myss_core.settings_tracker_new(),
         longshot_active: false,
         longshot_auto_mode: false,
         longshot_ctx: .None,
         longshot_pilot: .None,
-        longshot_bounds: myss_core.rect(120.0, 120.0, 800.0, 600.0),
+        longshot_bounds: myss_core.rect(0.0, 0.0, 0.0, 0.0),
+        longshot_display: 0u32,
+        longshot_plan: myss_core.plan_scroll_capture(myss_core.rect(0.0,0.0,0.0,0.0), myss_core.rect(0.0,0.0,0.0,0.0), 1.0, .Vertical),
         longshot_tick_ms: 0.0,
+        longshot_lost: false,
         recording_active: false,
         recording_kind: .Mp4,
         recording_out_path: "",
@@ -86,10 +77,7 @@ priv fn runtime_new(home: str) -> AppRuntime {
         sse_accumulated: "",
         active_stream_id: 0u64,
         next_stream_id: 1u64,
-        last_translate_source: "",
         last_ocr_text: "",
-        collage_paths: [],
-        input_replace_sess: .None,
         running: true,
         next_capture_seq: 1u64,
     }
@@ -168,24 +156,16 @@ priv fn decode_utf8_payload(bytes: [u8]) -> str {
     (try std.text.from_utf8_slice(bytes)).ok() ?? ""
 }
 
-priv fn append_collage_path(mut rt: AppRuntime, path: str) {
-    if path.is_empty() {
-        return
+priv fn remember_capture(image: [u8]) needs { myss_mac.MacHost, std.sys.Stdio } {
+    try { myss_mac.MacHost.history_add(image)? } catch {
+        err => log_mac_error("history_add", err)
     }
-    if rt.collage_paths.len() >= 8u64 {
-        let trimmed: Vec<str> = []
-        for i in 1..rt.collage_paths.len() {
-            trimmed.push(rt.collage_paths[i].clone())
-        }
-        rt.collage_paths = trimmed
-    }
-    rt.collage_paths.push(path.clone())
 }
 
 priv fn handle_copy_image(
     mut rt: AppRuntime,
     img: myss_core.PixelBuffer,
-) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+) needs { myss_mac.MacHost, std.sys.Stdio } {
     let lang = rt.config.interface_language
     let png = try { myss_mac.MacHost.encode_png(img)? } catch {
         err => {
@@ -196,36 +176,8 @@ priv fn handle_copy_image(
         }
     }
 
-    let front_bundle = if (try myss_mac.MacHost.frontmost_app_info()).ok() is .Some(info_opt) {
-        if info_opt is .Some(info) { info.bundle_id } else { "" }
-    } else {
-        ""
-    }
-    let tmp_dir = std.path.join(rt.home, ".cache/myss/clipboard")
-    try { std.sys.Fs.make_dir_all(tmp_dir)? } catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("myss[clipboard]: mkdir failed for $tmp_dir")
-    }
     let seq = rt.next_capture_seq
-    let decision = myss_core.plan_clipboard_projection(
-        front_bundle,
-        tmp_dir,
-        seq,
-        true,
-    )
-    let saved_path = if !decision.temp_path.is_empty() {
-        decision.temp_path.clone()
-    } else {
-        let hist_dir = std.path.join(rt.home, ".cache/myss/history")
-        try { std.sys.Fs.make_dir_all(hist_dir)? } catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("myss[history]: mkdir failed for $hist_dir")
-        }
-        std.path.join(hist_dir, "shot-${seq}.png")
-    }
-    try { std.sys.Fs.write(saved_path, png)? } catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("myss[history]: write failed for $saved_path")
-    }
-
-    let copied = if (try myss_mac.MacHost.clipboard_write_smart(png, decision.temp_path, decision.mode)).is_ok() {
+    let copied = if (try myss_mac.MacHost.clipboard_write_smart(png, "", .LazyImagePromise)).is_ok() {
         true
     } else {
         try {
@@ -244,32 +196,12 @@ priv fn handle_copy_image(
         return
     }
 
-    let ts = seq.to_i64() * 1000i64
     rt.next_capture_seq += 1u64
-    let entry_opt = myss_core.history_ring_enqueue(
-        mut rt.history,
-        img.width,
-        img.height,
-        img.scale,
-        ts,
-        false,
-    )
-    if entry_opt is .Some(entry) {
-        let _ = myss_core.history_ring_mark_committed(mut rt.history, entry.id)
-    }
-
-    let shelf_item = myss_core.shelf_store_add(
-        mut rt.shelf,
-        "Shot #${seq} (${img.width}x${img.height})",
-        saved_path,
-        img.width,
-        img.height,
-        ts,
-    )
-    let _ = shelf_item
-    append_collage_path(mut rt, saved_path)
-    try { myss_mac.MacHost.quick_access_show(img, "MySs #${seq}")? } catch {
-        err => log_mac_error("quick_access_show", err)
+    remember_capture(png)
+    if myss_core.capture_preferences(rt.config).show_thumbnail {
+        try { myss_mac.MacHost.quick_access_show(img, "MySs #${seq}")? } catch {
+            err => log_mac_error("quick_access_show", err)
+        }
     }
     let msg = "${img.width}x${img.height} PNG"
     write_toast(myss_core.localize("已复制截图", lang), msg)
@@ -322,6 +254,15 @@ priv fn handle_save_image(
         std.sys.IoError { .. } => false
     }
     if ok {
+        remember_capture(encoded)
+        if rt.config.auto_copy_on_capture {
+            try {
+                let png = if is_jpeg { myss_mac.MacHost.encode_png(img)? } else { encoded }
+                myss_mac.MacHost.clipboard_write_png(png)?
+            } catch {
+                err => log_mac_error("copy_saved_image", err)
+            }
+        }
         write_toast(myss_core.localize("已保存", lang), dest)
     } else {
         write_toast("MySs", myss_core.localize("保存失败", lang))
@@ -353,7 +294,8 @@ priv fn handle_ocr_image(
 
     let table_md = myss_core.ocr_format_table_markdown(res.observations)
     let plain_text = myss_core.ocr_format_text(res.observations, .PreserveLines)
-    let display_text = if table_md is .Some(md) { md } else { plain_text }
+    let prefs = myss_core.capture_preferences(rt.config)
+    let display_text = if prefs.markdown_tables { table_md.clone() ?? plain_text } else { plain_text }
     let pii = myss_core.detect_sensitive_pii(display_text)
     let line_count = res.observations.len()
     let barcode_count = res.barcodes.len()
@@ -363,21 +305,15 @@ priv fn handle_ocr_image(
         return
     }
 
-    let copy_text = if !display_text.is_empty() {
-        display_text.clone()
-    } else {
-        res.barcodes[0u64].payload.clone()
+    if display_text.is_empty() {
+        write_toast("MySs OCR", "QR × ${barcode_count}")
+        return
     }
+    let copy_text = display_text.clone()
     rt.last_ocr_text = copy_text.clone()
 
     try { myss_mac.MacHost.clipboard_write_text(copy_text)? } catch {
         err => log_mac_error("clipboard_write_text", err)
-    }
-
-    if barcode_count > 0u64 {
-        let qr_action = myss_core.classify_qr_payload(res.barcodes[0u64].payload)
-        let action_tag = std.text.show(qr_action)
-        write_toast("MySs QR ($action_tag)", res.barcodes[0u64].payload)
     }
 
     if looks_like_latex_formula(copy_text) {
@@ -390,8 +326,13 @@ priv fn handle_ocr_image(
     let policy = myss_core.ocr_auto_open_policy_default()
     let scale = if img.scale > 0.0 { img.scale } else { 2.0 }
     let img_pt = myss_core.size(img.width.to_f64() / scale, img.height.to_f64() / scale)
+    let mode: myss_core.OCRDefaultPresentation = match prefs.ocr_mode {
+        1u8 => .SilentCopy,
+        2u8 => .DualPane,
+        _ => .Auto,
+    }
     let decision = myss_core.ocr_decide_presentation(
-        .Auto,
+        mode,
         myss_core.OCRPresentationInput {
             image_size_pt: img_pt,
             screen_size_pt: myss_core.size(1440.0, 900.0),
@@ -401,13 +342,13 @@ priv fn handle_ocr_image(
         policy,
     )
     let needs_review = decision.opens_dual_pane
-        || myss_core.ocr_needs_dual_pane_review(copy_text, table_md.is_some(), policy)
+        || (decision.reviews_long_result && myss_core.ocr_needs_dual_pane_review(copy_text, table_md.is_some(), policy))
     if needs_review {
         let boxes: Vec<myss_core.Rect> = []
         for i in 0..res.observations.len() {
             boxes.push(res.observations[i].box_norm)
         }
-        let _ = try { myss_mac.MacHost.ocr_window_show(img, boxes, copy_text)? } catch {
+        let _ = try { myss_mac.MacHost.ocr_window_show(img, boxes, copy_text, observation_lines(res.observations))? } catch {
             err => log_mac_error("ocr_window_show", err)
         }
     }
@@ -433,7 +374,25 @@ priv fn handle_ocr_done_meta(
 
     let table_md = myss_core.ocr_format_table_markdown(observations)
     let plain_text = myss_core.ocr_format_text(observations, .PreserveLines)
-    let display_text = if table_md is .Some(md) { md } else { plain_text }
+    if ev.param4 == 2i64 || ev.param4 == 3i64 {
+        myss_mac.MacHost.ocr_clear_cached_image()
+        if plain_text.is_empty() {
+            write_toast("MySs OCR", myss_core.localize("未识别到文字", lang))
+        } else if ev.param4 == 2i64 {
+            let html = myss_core.build_latex_preview_html(plain_text, true)
+            try { myss_mac.MacHost.latex_window_show(plain_text, html)? } catch {
+                err => log_mac_error("latex_window_show", err)
+            }
+        } else {
+            // Let the user review recognized text before sending it to a translation provider.
+            try { myss_mac.MacHost.translate_window_show(plain_text, "")? } catch {
+                err => log_mac_error("translate_window_show", err)
+            }
+        }
+        return
+    }
+    let prefs = myss_core.capture_preferences(rt.config)
+    let display_text = if prefs.markdown_tables { table_md.clone() ?? plain_text } else { plain_text }
     let pii = myss_core.detect_sensitive_pii(display_text)
     let line_count = observations.len()
     let barcode_count = barcodes.len()
@@ -445,21 +404,17 @@ priv fn handle_ocr_done_meta(
         return
     }
 
-    let copy_text = if !display_text.is_empty() {
-        display_text.clone()
-    } else {
-        barcodes[0u64].payload.clone()
+    // Native code panels own barcode actions. Only an explicit click copies their contents.
+    if display_text.is_empty() {
+        myss_mac.MacHost.ocr_clear_cached_image()
+        myss_mac.MacHost.reclaim_memory()
+        return
     }
+    let copy_text = display_text.clone()
     rt.last_ocr_text = copy_text.clone()
 
     try { myss_mac.MacHost.clipboard_write_text(copy_text)? } catch {
         err => log_mac_error("clipboard_write_text", err)
-    }
-
-    if barcode_count > 0u64 {
-        let qr_action = myss_core.classify_qr_payload(barcodes[0u64].payload)
-        let action_tag = std.text.show(qr_action)
-        write_toast("MySs QR ($action_tag)", barcodes[0u64].payload)
     }
 
     if looks_like_latex_formula(copy_text) {
@@ -474,8 +429,13 @@ priv fn handle_ocr_done_meta(
     let scale = if ev.param3 > 0i64 { ev.param3.to_f64() / 100.0 } else { 2.0 }
     let policy = myss_core.ocr_auto_open_policy_default()
     let img_pt = myss_core.size(w.to_f64() / scale, h.to_f64() / scale)
+    let mode: myss_core.OCRDefaultPresentation = match prefs.ocr_mode {
+        1u8 => .SilentCopy,
+        2u8 => .DualPane,
+        _ => .Auto,
+    }
     let decision = myss_core.ocr_decide_presentation(
-        .Auto,
+        mode,
         myss_core.OCRPresentationInput {
             image_size_pt: img_pt,
             screen_size_pt: myss_core.size(1440.0, 900.0),
@@ -485,13 +445,13 @@ priv fn handle_ocr_done_meta(
         policy,
     )
     let needs_review = decision.opens_dual_pane
-        || myss_core.ocr_needs_dual_pane_review(copy_text, table_md.is_some(), policy)
+        || (decision.reviews_long_result && myss_core.ocr_needs_dual_pane_review(copy_text, table_md.is_some(), policy))
     if needs_review {
         let boxes: Vec<myss_core.Rect> = []
         for i in 0..observations.len() {
             boxes.push(observations[i].box_norm)
         }
-        let _ = try { myss_mac.MacHost.ocr_window_show_cached(boxes, copy_text)? } catch {
+        let _ = try { myss_mac.MacHost.ocr_window_show_cached(boxes, copy_text, observation_lines(observations))? } catch {
             err => log_mac_error("ocr_window_show_cached", err)
         }
     } else {
@@ -503,13 +463,13 @@ priv fn handle_ocr_done_meta(
     myss_mac.MacHost.reclaim_memory()
 }
 
-priv fn start_area_capture(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
+priv fn start_area_capture(rt: AppRuntime, action: u32) needs { myss_mac.MacHost, std.sys.Stdio } {
     myss_mac.MacHost.quick_access_close()
     let lang = rt.config.interface_language
     if !ensure_permission(rt, .ScreenRecording) {
         return
     }
-    try { myss_mac.MacHost.capture_and_begin_overlay(0u32, lang_to_tag(lang))? } catch {
+    try { myss_mac.MacHost.capture_and_begin_overlay(0u32, action, lang_to_tag(lang))? } catch {
         err => {
             log_mac_error("capture_and_begin_overlay", err)
             write_toast("MySs", myss_core.localize("无法打开截图覆盖层", lang))
@@ -519,7 +479,7 @@ priv fn start_area_capture(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Std
 
 priv fn run_fullscreen_capture(
     mut rt: AppRuntime,
-) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+) needs { myss_mac.MacHost, std.sys.Stdio } {
     myss_mac.MacHost.quick_access_close()
     let lang = rt.config.interface_language
     if !ensure_permission(rt, .ScreenRecording) {
@@ -565,42 +525,44 @@ priv fn run_pin_clipboard(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
 
 // ---- LongShot Live Pipeline ----
 
-priv fn start_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
+priv fn start_longshot(mut rt: AppRuntime, display_id: u32, axis: myss_core.ScrollAxis) needs { myss_mac.MacHost, std.sys.Stdio } {
     let lang = rt.config.interface_language
     if !ensure_permission(rt, .ScreenRecording) {
         return
     }
     let bounds = rt.longshot_bounds
+    let plan = myss_mac.MacHost.longshot_plan(display_id, bounds, axis)
+    rt.longshot_display = display_id
+    rt.longshot_plan = plan
+    // The stream filter needs the panel's window ID before the first sample.
+    try { myss_mac.MacHost.longshot_preview_show(myss_core.point(bounds.x + bounds.w / 2.0, bounds.y + bounds.h / 2.0))? } catch {
+        err => {
+            log_mac_error("longshot_preview_show", err)
+            return
+        }
+    }
     let started = try {
-        myss_mac.MacHost.longshot_stream_start(0u32, bounds, 30u32)?
+        myss_mac.MacHost.longshot_stream_start(display_id, plan, 30u32)?
         true
     } catch {
         err => {
             log_mac_error("longshot_stream_start", err)
-            write_toast("MySs LongShot", myss_core.localize("截屏失败", lang))
+            write_toast("MySs", myss_core.localize("截屏失败", lang))
             false
         }
     }
     if !started {
+        myss_mac.MacHost.longshot_preview_close()
         return
     }
-    rt.longshot_ctx = .Some(myss_core.scroll_context_stitcher_new(myss_core.SCROLL_DEFAULT_MAX_HEIGHT_PX))
-    rt.longshot_pilot = .Some(myss_core.scroll_autopilot_new(
-        bounds.h.to_i32(),
-        12.0,
-        3i32,
-        .Vertical,
-        .Forward,
-        false,
-    ))
+    let ctx = myss_core.scroll_context_stitcher_new(myss_core.SCROLL_DEFAULT_MAX_HEIGHT_PX)
+    ctx.inner.allow_page_breaks = false
+    rt.longshot_ctx = .Some(ctx)
+    rt.longshot_lost = false
+    rt.longshot_pilot = .None
     rt.longshot_active = true
     rt.longshot_auto_mode = false
     rt.longshot_tick_ms = 0.0
-    let _ = try {
-        myss_mac.MacHost.longshot_preview_show(myss_core.point(std.f64.NAN, std.f64.NAN))?
-    } catch {
-        err => log_mac_error("longshot_preview_show", err)
-    }
 }
 
 priv fn stop_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost } {
@@ -610,7 +572,25 @@ priv fn stop_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost } {
     rt.longshot_pilot = .None
     myss_mac.MacHost.longshot_stream_stop()
     myss_mac.MacHost.longshot_preview_close()
+    myss_mac.MacHost.longshot_store_close()
     myss_mac.MacHost.reclaim_memory()
+}
+
+priv fn finish_longshot(mut rt: AppRuntime, save: bool) needs { myss_mac.MacHost } {
+    myss_mac.MacHost.longshot_stream_stop()
+    myss_mac.MacHost.longshot_preview_close()
+    let encoded = false
+    if std.mem.take(mut rt.longshot_ctx) is .Some(ctx) {
+        if ctx.inner.canvas is .Some(canvas) {
+            encoded = myss_mac.MacHost.longshot_render(canvas, rt.longshot_plan, false, "")
+        }
+    }
+    rt.longshot_active = false
+    rt.longshot_auto_mode = false
+    rt.longshot_pilot = .None
+    myss_mac.MacHost.longshot_store_close()
+    myss_mac.MacHost.reclaim_memory()
+    if encoded { myss_mac.MacHost.longshot_committed(save) }
 }
 
 priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
@@ -618,8 +598,21 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
         return
     }
     rt.longshot_tick_ms += 16.0
-    let frame_opt = (try myss_mac.MacHost.longshot_stream_poll_frame()).ok() ?? .None
+    let frame_opt = try { myss_mac.MacHost.longshot_stream_poll_frame()? } catch {
+        err => {
+            log_mac_error("longshot_stream_poll_frame", err)
+            stop_longshot(mut rt)
+            write_toast("MySs", myss_core.localize("截屏失败", rt.config.interface_language))
+            return
+        }
+    }
+    let height = 0u32
     if frame_opt is .Some(frame) {
+        if frame.image.height != rt.longshot_plan.total_length_px {
+            stop_longshot(mut rt)
+            write_toast("MySs", myss_core.localize("截屏失败", rt.config.interface_language))
+            return
+        }
         let idle_ms = myss_mac.MacHost.seconds_since_user_input() * 1000.0
         let input_active = myss_core.scroll_input_is_active(
             idle_ms,
@@ -627,58 +620,102 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
             rt.longshot_auto_mode,
         )
         if std.mem.take(mut rt.longshot_ctx) is .Some(ctx) {
-            let outcome = myss_core.scroll_context_push_frame(mut ctx, frame.image, input_active)
-            let preview_img = myss_core.scroll_context_export(ctx)
-            let status = "${preview_img.width}x${preview_img.height} (${ctx.stats.frames_seen}f)"
-            try { myss_mac.MacHost.longshot_preview_update(preview_img, status)? } catch {
-                err => log_mac_error("longshot_preview_update", err)
-            }
-            if std.mem.take(mut rt.longshot_pilot) is .Some(pilot) {
-                match outcome {
-                    .Extended { dy } => myss_core.scroll_autopilot_note(
-                        mut pilot,
-                        .Moved,
-                        rt.longshot_tick_ms,
-                        dy,
-                        frame.image.height.to_i32(),
-                    )
-                    .Desynced => myss_core.scroll_autopilot_note(
-                        mut pilot,
-                        .Lost,
-                        rt.longshot_tick_ms,
-                        0i32,
-                        frame.image.height.to_i32(),
-                    )
-                    _ => ()
-                }
-                if rt.longshot_auto_mode {
-                    let cmd = myss_core.scroll_autopilot_next(
-                        mut pilot,
-                        rt.longshot_tick_ms,
-                        preview_img.height.to_i32(),
-                    )
-                    match cmd {
-                        .Scroll(units) => {
-                            let (dy, dx) = myss_core.scroll_autopilot_wheel_deltas(pilot, units)
-                            let center = myss_core.point(
-                                rt.longshot_bounds.x + rt.longshot_bounds.w * 0.5,
-                                rt.longshot_bounds.y + rt.longshot_bounds.h * 0.5,
-                            )
-                            let _ = try { myss_mac.MacHost.post_synthetic_scroll(center, dy, dx, 1u32)? } catch {
-                                err => log_mac_error("post_synthetic_scroll", err)
-                            }
+            let plan = rt.longshot_plan
+            let axis_length = if plan.axis is .Horizontal { plan.capture_rect.w } else { plan.capture_rect.h }
+            frame.image.scale = plan.total_length_px.to_f64() / axis_length
+            let outcome = myss_core.scroll_live_push_frame(mut ctx.inner, frame.image, input_active)
+            let lost = outcome is .Desynced || outcome is .Ambiguous || outcome is .LimitReached
+            if std.mem.take(mut ctx.inner.canvas) is .Some(canvas) {
+                if outcome is .Extended { dy } {
+                    if !myss_mac.MacHost.longshot_append(mut canvas, dy, plan.axis) {
+                        // Only the newly appended strip failed. Keep the last complete canvas exportable.
+                        myss_mac.MacHost.longshot_stream_stop()
+                        rt.longshot_auto_mode = false
+                        rt.longshot_pilot = .None
+                        let status = match rt.config.interface_language {
+                            .ZhHans => "写入失败 · 请腾出空间后保存已有部分",
+                            .ZhHant => "寫入失敗 · 請騰出空間後儲存已有部分",
+                            .En => "Write failed · free space and save",
                         }
-                        .Finish(_) => {
-                            rt.longshot_auto_mode = false
-                            write_toast("MySs LongShot", "Auto scroll complete")
+                        if !myss_core.scroll_cancel_extension(mut canvas) || !myss_mac.MacHost.longshot_render(canvas, plan, true, status) {
+                            stop_longshot(mut rt)
+                            return
                         }
-                        .Wait => ()
+                        ctx.inner.canvas = .Some(canvas)
+                        rt.longshot_ctx = .Some(ctx)
+                        return
                     }
                 }
+                height = myss_core.scroll_canvas_total_height(canvas)
+                if outcome is .Initial || outcome is .Extended { dy: _ } || lost != rt.longshot_lost || (outcome is .LimitReached && rt.longshot_auto_mode) {
+                    let (w, h) = myss_core.scroll_selection_size(canvas, rt.longshot_plan)
+                    let status = if outcome is .LimitReached {
+                        match rt.config.interface_language {
+                            .ZhHans => "长截图已达上限，请复制或保存",
+                            .ZhHant => "長截圖已達上限，請複製或儲存",
+                            .En => "Limit reached · copy or save",
+                        }
+                    } else if lost {
+                        match rt.config.interface_language {
+                            .ZhHans => "等待重叠 · 可手动滚回上一段",
+                            .ZhHant => "等待重疊 · 可手動捲回上一段",
+                            .En => "No overlap · scroll back to resume",
+                        }
+                    } else { "${w} × ${h} px" }
+                    if !myss_mac.MacHost.longshot_render(canvas, plan, true, status) {
+                        stop_longshot(mut rt)
+                        return
+                    }
+                }
+                ctx.inner.canvas = .Some(canvas)
+            }
+            if rt.longshot_auto_mode && std.mem.take(mut rt.longshot_pilot) is .Some(pilot) {
+                rt.longshot_auto_mode = myss_core.scroll_live_feedback(
+                    mut pilot, outcome, rt.longshot_lost, rt.longshot_tick_ms, frame.image.height.to_i32(),
+                )
                 rt.longshot_pilot = .Some(pilot)
             }
+            rt.longshot_lost = lost
             rt.longshot_ctx = .Some(ctx)
         }
+    }
+    // Still screens emit no complete frames. Drive probes from the timer.
+    if !rt.longshot_auto_mode { return }
+    if height == 0u32 && rt.longshot_ctx is .Some(ctx) {
+        if ctx.inner.canvas is .Some(canvas) { height = myss_core.scroll_canvas_total_height(canvas) }
+    }
+    if height == 0u32 { return }
+    if std.mem.take(mut rt.longshot_pilot) is .Some(pilot) {
+        let cmd = myss_core.scroll_autopilot_next(mut pilot, rt.longshot_tick_ms, height.to_i32())
+        match cmd {
+            .Scroll(units) => {
+                let (dx, dy) = myss_core.scroll_autopilot_wheel_deltas(pilot, units)
+                let probes = myss_core.scroll_live_probes(rt.longshot_bounds, rt.longshot_plan.axis)
+                let pt = probes[pilot.probe_index.to_u64() % probes.len()]
+                try { myss_mac.MacHost.post_synthetic_scroll(pt, dy, dx, 1u32)? } catch {
+                    err => {
+                        rt.longshot_auto_mode = false
+                        log_mac_error("post_synthetic_scroll", err)
+                    }
+                }
+            }
+            .Finish(reason) => {
+                rt.longshot_auto_mode = false
+                write_toast("MySs", if reason is .Lost {
+                    match rt.config.interface_language {
+                        .ZhHans => "未找到重叠，请手动滚回上一段", .ZhHant => "未找到重疊，請手動捲回上一段", .En => "No overlap. Scroll back manually.",
+                    }
+                } else if reason is .NotScrolling {
+                    match rt.config.interface_language {
+                        .ZhHans => "未检测到滚动，请手动滚动", .ZhHant => "未偵測到捲動，請手動捲動", .En => "No movement detected. Scroll manually.",
+                    }
+                } else { match rt.config.interface_language {
+                    .ZhHans => "自动滚动已完成", .ZhHant => "自動捲動已完成", .En => "Auto scroll complete",
+                } })
+            }
+            .Wait => ()
+        }
+        rt.longshot_pilot = .Some(pilot)
     }
 }
 
@@ -687,26 +724,33 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
 priv fn start_recording(
     mut rt: AppRuntime,
     kind: RecordOutputKind,
+    display_id: u32,
+    bounds: myss_core.Rect,
 ) needs { myss_mac.MacHost, std.sys.Stdio } {
     if !ensure_permission(rt, .ScreenRecording) {
         return
     }
+    let capture_mic = kind is .Mp4 && myss_mac.MacHost.rec_mic_enabled()
+    if capture_mic && !ensure_permission(rt, .Microphone) { return }
     let rec_dir = (try myss_mac.MacHost.rec_recovered_dir()).ok()
         ?? std.path.join(rt.home, ".cache/myss/recordings")
-    let ext = if kind is .Gif { "gif" } else { "mp4" }
-    let out_path = std.path.join(rec_dir, "MySs-Rec-${rt.next_capture_seq}.${ext}")
+    // GIF sessions use a silent, seekable source until the user chooses a trim range.
+    let prefix = if kind is .Gif { "MySs-GIF" } else { "MySs-Rec" }
+    let out_path = std.path.join(rec_dir, "${prefix}-${rt.next_capture_seq}.mp4")
     rt.next_capture_seq += 1u64
-    let bounds = myss_core.rect(120.0, 120.0, 800.0, 500.0)
-    let _ = try { myss_mac.MacHost.rec_hud_show(bounds, 0u32)? } catch {
-        err => log_mac_error("rec_hud_show", err)
+    try { myss_mac.MacHost.rec_hud_show(bounds, 0u32)? } catch {
+        err => {
+            log_mac_error("rec_hud_show", err)
+            return
+        }
     }
     let opts = myss_mac.RecLiveOptions {
-        display_id: 0u32,
+        display_id,
         bounds,
         is_gif: kind is .Gif,
         fps: if kind is .Gif { 15u32 } else { 30u32 },
         capture_sys_audio: kind is .Mp4,
-        capture_mic: false,
+        capture_mic,
         out_path: out_path.clone(),
     }
     let started = try {
@@ -716,7 +760,9 @@ priv fn start_recording(
         err => {
             log_mac_error("rec_start_live", err)
             myss_mac.MacHost.rec_hud_close()
-            write_toast("MySs Record", "Start recording failed")
+            write_toast("MySs", match rt.config.interface_language {
+                .ZhHans => "无法开始录屏", .ZhHant => "無法開始錄影", .En => "Could not start recording",
+            })
             false
         }
     }
@@ -745,6 +791,15 @@ priv fn resolve_active_profile(cfg: myss_core.AppConfig) -> Option<myss_core.Tra
     .None
 }
 
+priv fn observation_lines(items: [myss_core.OcrLineObservation]) -> str {
+    let lines = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { lines.push_str("\n") }
+        lines.push_str(items[i].text.replace("\n", " ").replace("\r", " "))
+    }
+    std.bytes.Bytes.into_str_lossy(move lines)
+}
+
 priv fn resolve_llm_url(p: myss_core.TranslationProfile) -> str {
     match p.kind {
         .OpenAIChat => myss_core.resolve_openai_chat_url(p.endpoint)
@@ -754,18 +809,38 @@ priv fn resolve_llm_url(p: myss_core.TranslationProfile) -> str {
     }
 }
 
+priv fn translation_language(index: i64, fallback: str) -> str {
+    match index {
+        1i64 => "zh-Hans",
+        2i64 => "zh-Hant",
+        3i64 => "en",
+        4i64 => "ja",
+        5i64 => "ko",
+        6i64 => "fr",
+        7i64 => "de",
+        8i64 => "es",
+        _ => fallback.clone(),
+    }
+}
+
 priv fn start_translation(
     mut rt: AppRuntime,
     source: str,
+    from_lang: i64,
+    to_lang: i64,
 ) needs { myss_mac.MacHost, std.sys.Stdio } {
-    rt.last_translate_source = source.clone()
+    if to_lang >= 0 && !myss_mac.MacHost.translate_profile_pending() { return }
     rt.sse_accumulated = ""
     if rt.active_stream_id != 0u64 {
         myss_mac.MacHost.http_stream_cancel(rt.active_stream_id)
         rt.active_stream_id = 0u64
     }
-    let detected = (try myss_mac.MacHost.nl_detect_language(source)).ok() ?? "und"
-    let target_lang = if detected.starts_with("zh") { "English" } else { "Simplified Chinese" }
+    if myss_mac.MacHost.translate_native(source, false, resolve_active_profile(rt.config).is_some()) {
+        return
+    }
+    let detected = translation_language(from_lang, (try myss_mac.MacHost.nl_detect_language(source)).ok() ?? "und")
+    let target = if to_lang < 0 { myss_core.capture_preferences(rt.config).translation_target.to_i64() } else { to_lang }
+    let target_lang = translation_language(target, if detected.starts_with("zh") { "en" } else { "zh-Hans" })
 
     let .Some(profile) = resolve_active_profile(rt.config) else {
         let dict_fb = (try myss_mac.MacHost.dict_lookup(source)).ok() ?? .None
@@ -786,7 +861,11 @@ priv fn start_translation(
     if api_key.is_empty() && !is_local {
         try {
             myss_mac.MacHost.translate_window_update(
-                "Missing API key in Keychain account '${profile.keychain_account}'.",
+                match rt.config.interface_language {
+                    .ZhHans => "当前翻译服务缺少 API 密钥。请在「模型与服务」中配置服务，或切换到 Apple 翻译。",
+                    .ZhHant => "目前的翻譯服務缺少 API 金鑰。請在「模型與服務」中設定服務，或切換到 Apple 翻譯。",
+                    .En => "The selected service needs an API key. Configure it in Services or switch to Apple Translation.",
+                },
                 "Auth required",
             )?
         } catch {
@@ -795,7 +874,7 @@ priv fn start_translation(
         return
     }
 
-    let sys_prompt = "Translate the user text accurately into ${target_lang}. Return only the translation."
+    let sys_prompt = "Translate the user text accurately from ${detected} into ${target_lang}. Return only the translation."
     let body_json = myss_core.build_llm_request_json(
         profile.kind,
         profile.model,
@@ -824,6 +903,7 @@ priv fn start_translation(
         err => {
             log_mac_error("http_stream_post_start", err)
             rt.active_stream_id = 0u64
+            let _ = try myss_mac.MacHost.translate_window_update("", "Error")
         }
     }
 }
@@ -833,15 +913,15 @@ priv fn open_translate_for_selection(mut rt: AppRuntime) needs { myss_mac.MacHos
     let source = if ax_granted {
         if (try myss_mac.MacHost.ax_read_selection_ex()).ok() is .Some(ax) {
             if ax.is_secure {
-                write_toast("MySs", "Protected field skipped")
+                write_toast("MySs", match rt.config.interface_language { .En => "Protected field skipped", .ZhHant => "已略過受保護欄位", .ZhHans => "已跳过受保护的输入框" })
                 return
             }
             ax.text ?? ""
         } else {
-            ((try myss_mac.MacHost.clipboard_read_text()).ok() ?? .None) ?? ""
+            ""
         }
     } else {
-        ((try myss_mac.MacHost.clipboard_read_text()).ok() ?? .None) ?? ""
+        ""
     }
     if source.is_empty() && !ax_granted {
         open_permission_guide(rt, .Accessibility)
@@ -854,7 +934,7 @@ priv fn open_translate_for_selection(mut rt: AppRuntime) needs { myss_mac.MacHos
         }
     }
     if !source.is_empty() {
-        start_translation(mut rt, source)
+        start_translation(mut rt, source, 0i64, -1i64)
     }
 }
 
@@ -872,70 +952,39 @@ priv fn collage_mode_from_segment(seg: i64) -> myss_core.CollageLayoutMode {
     }
 }
 
-priv fn load_collage_inputs(
-    paths: [str],
-) -> Vec<myss_core.PixelBuffer> needs { myss_mac.MacHost, std.sys.Fs } {
-    let inputs: Vec<myss_core.PixelBuffer> = []
-    let limit = if paths.len() > 8u64 { 8u64 } else { paths.len() }
-    for i in 0..limit {
-        let raw = try { std.sys.Fs.read(paths[i])? } catch {
-            std.sys.IoError { .. } => continue
-        }
-        if raw.is_empty() {
-            continue
-        }
-        if (try myss_mac.MacHost.decode_image(raw)).ok() is .Some(decoded) {
-            inputs.push(decoded)
-        }
+// Only dimensions cross the event queue. Preview and export use this same plan.
+priv fn collage_layout(mode: i64, bytes: [u8], gap: i64, columns: i64) -> myss_core.CollagePlacement {
+    let sizes: Vec<(u32, u32)> = []
+    for i in 0..(bytes.len() / 4u64) {
+        let p = i * 4u64
+        let w = bytes[p].to_u32() + bytes[p + 1u64].to_u32() * 256u32
+        let h = bytes[p + 2u64].to_u32() + bytes[p + 3u64].to_u32() * 256u32
+        sizes.push((w, h))
     }
-    inputs
+    let opts = myss_core.collage_options_default()
+    opts.layout = collage_mode_from_segment(mode)
+    if gap >= 0 && gap <= 120 {
+        opts.gap_px = gap.to_u32()
+        opts.pad_px = if gap == 0 { 0u32 } else { gap.to_u32()+8u32 }
+    }
+    if columns >= 2 && columns <= 4 { opts.grid_columns = columns.to_u32() }
+    myss_core.collage_compute_layout(sizes, opts)
 }
 
-priv fn open_collage_studio(
-    rt: AppRuntime,
-) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
-    {
-        let inputs = load_collage_inputs(rt.collage_paths)
-        if inputs.is_empty() {
-            inputs.push(myss_core.pixel_buffer_blank(160u32, 120u32, myss_core.rgba(48u8, 82u8, 148u8, 255u8), 2.0))
-            inputs.push(myss_core.pixel_buffer_blank(160u32, 120u32, myss_core.rgba(40u8, 136u8, 128u8, 255u8), 2.0))
-        }
-        let opts = myss_core.collage_options_default()
-        if myss_core.stitch_collage(inputs, opts) is .Some(preview) {
-            let _ = try { myss_mac.MacHost.collage_window_show(preview)? } catch {
-                err => log_mac_error("collage_window_show", err)
-            }
-        }
-    }
-    myss_mac.MacHost.reclaim_memory()
-}
-
-priv fn open_shelf(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
-    let _ = try { myss_mac.MacHost.shelf_show()? } catch {
-        err => {
-            log_mac_error("shelf_show", err)
-            return
-        }
-    }
-    for i in 0..rt.shelf.items.len() {
-        let it = rt.shelf.items[i]
-        try { myss_mac.MacHost.shelf_add_item(it.id, it.title, it.file_path)? } catch {
-            err => log_mac_error("shelf_add_item", err)
-        }
+priv fn open_collage_studio() needs { myss_mac.MacHost, std.sys.Stdio } {
+    try { myss_mac.MacHost.collage_window_show()? } catch {
+        err => log_mac_error("collage_window_show", err)
     }
 }
 
-priv fn open_history_window(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
-    let entries = myss_core.history_ring_entries(rt.history)
-    let summary = "MySs Capture History (${entries.len()} entries)\n"
-    for i in 0..entries.len() {
-        let e = entries[i]
-        summary.push("  #${e.id}: ${e.pixel_width}x${e.pixel_height} @${e.scale_factor}x\n")
+priv fn open_shelf() needs { myss_mac.MacHost, std.sys.Stdio } {
+    try { myss_mac.MacHost.shelf_show()? } catch {
+        err => log_mac_error("shelf_show", err)
     }
-    if entries.is_empty() {
-        summary.push("  (No captures recorded in this session yet)\n")
-    }
-    let _ = try { myss_mac.MacHost.history_window_show(summary)? } catch {
+}
+
+priv fn open_history_window() needs { myss_mac.MacHost, std.sys.Stdio } {
+    try { myss_mac.MacHost.history_window_show()? } catch {
         err => log_mac_error("history_window_show", err)
     }
 }
@@ -984,28 +1033,41 @@ priv fn handle_settings_saved(
     local_edit.interface_language = lang
     local_edit.jpeg_quality = qual
 
-    myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_AUTO_COPY)
-    myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_CAPTURE_FORMAT)
-    myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_LANG)
-    myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_QUALITY)
+    if auto_copy != rt.config.auto_copy_on_capture { myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_AUTO_COPY) }
+    if fmt != rt.config.default_capture_format { myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_CAPTURE_FORMAT) }
+    if lang != rt.config.interface_language { myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_LANG) }
+    if qual != rt.config.jpeg_quality { myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_QUALITY) }
 
     let disk_latest = load_or_default_config(rt.home)
-    rt.config = myss_core.settings_merge_dirty(disk_latest, local_edit, mut rt.settings_tracker)
-    try { myss_mac.MacHost.login_item_set(login_item)? } catch {
-        err => log_mac_error("login_item_set", err)
-    }
-    let conflicts = (try myss_mac.MacHost.system_hotkey_conflicts(KVK_ANSI_A, myss_mac.MOD_OPTION)).ok() ?? []
-    let saved = save_config_file(rt.home, rt.config)
-    if saved {
-        let note = if conflicts.is_empty() {
-            "Settings saved"
-        } else {
-            "Settings saved (${conflicts.len()} hotkey warning)"
+    let merged = myss_core.settings_merge_dirty(disk_latest, local_edit, mut rt.settings_tracker)
+    // Bits 0–1 are the original copy/login flags. Bit 9 marks a complete preferences form.
+    if (ev.param1 & 512i64) != 0i64 {
+        let prefs = myss_core.CapturePreferences {
+            show_thumbnail: (ev.param1 & 4i64) != 0i64,
+            markdown_tables: (ev.param1 & 8i64) != 0i64,
+            ocr_mode: ((ev.param1 >> 4i64) & 3i64).to_u8(),
+            translation_target: ((ev.param1 >> 6i64) & 7i64).to_u8(),
         }
-        write_toast("MySs", note)
-    } else {
-        write_toast("MySs", "Failed to save settings")
+        if prefs != myss_core.capture_preferences(rt.config) { merged.capture_preferences = .Some(prefs) }
     }
+    if !save_config_file(rt.home, merged) {
+        write_toast("MySs", match lang { .En => "Failed to save settings", .ZhHant => "設定儲存失敗", .ZhHans => "设置保存失败" })
+        return
+    }
+    rt.config = merged
+    myss_mac.MacHost.settings_apply(myss_core.encode_app_config(rt.config))
+    myss_mac.MacHost.history_configure(rt.config.history_limit)
+    if login_item != myss_mac.MacHost.login_item_get() {
+        try { myss_mac.MacHost.login_item_set(login_item)? } catch {
+            err => {
+                log_mac_error("login_item_set", err)
+                write_toast("MySs", match lang { .En => "Could not change login item", .ZhHant => "無法變更登入項目", .ZhHans => "无法更改登录启动项" })
+                return
+            }
+        }
+    }
+    myss_mac.MacHost.settings_window_close()
+    write_toast("MySs", match lang { .En => "Settings saved", .ZhHant => "設定已儲存", .ZhHans => "设置已保存" })
 }
 
 /// Dispatches a single native host event into MySs core/mac handlers.
@@ -1018,10 +1080,26 @@ pub fn dispatch_event(
         rt.running = false
         return
     }
+    // A completed region carries the originating display ID and global Quartz bounds.
+    if (k == myss_mac.EVENT_MENU_LONG_SHOT || k == myss_mac.EVENT_MENU_RECORD_MP4 || k == myss_mac.EVENT_MENU_RECORD_GIF) && !ev.payload.is_empty() {
+        let display: Option<u64> = try std.num.parse_u64(decode_utf8_payload(ev.payload))
+        let .Some(id) = display else { return }
+        if id == 0u64 || id > 4294967295u64 || ev.param3 < 32i64 || ev.param4 < 32i64 { return }
+        let bounds = myss_core.rect(ev.param1.to_f64(), ev.param2.to_f64(), ev.param3.to_f64(), ev.param4.to_f64())
+        if k == myss_mac.EVENT_MENU_LONG_SHOT {
+            if rt.longshot_active { return }
+            rt.longshot_bounds = bounds
+            start_longshot(mut rt, id.to_u32(), .Vertical)
+        } else if !rt.recording_active {
+            let kind: RecordOutputKind = if k == myss_mac.EVENT_MENU_RECORD_GIF { .Gif } else { .Mp4 }
+            start_recording(mut rt, kind, id.to_u32(), bounds)
+        }
+        return
+    }
     if k == myss_mac.EVENT_MENU_CAPTURE_AREA
         || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_AREA_CAPTURE.to_i64())
     {
-        start_area_capture(rt)
+        start_area_capture(rt, myss_mac.EVENT_MENU_CAPTURE_AREA)
         return
     }
     if k == myss_mac.EVENT_MENU_CAPTURE_FULL
@@ -1033,7 +1111,7 @@ pub fn dispatch_event(
     if k == myss_mac.EVENT_MENU_LONG_SHOT
         || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_LONG_SHOT.to_i64())
     {
-        start_longshot(mut rt)
+        start_area_capture(rt, myss_mac.EVENT_MENU_LONG_SHOT)
         return
     }
     if k == myss_mac.EVENT_MENU_PIN_CLIPBOARD
@@ -1046,17 +1124,17 @@ pub fn dispatch_event(
         || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_OCR_CAPTURE.to_i64())
     {
         myss_mac.MacHost.vision_worker_prewarm()
-        start_area_capture(rt)
+        start_area_capture(rt, myss_mac.EVENT_MENU_CAPTURE_OCR)
         return
     }
     if k == myss_mac.EVENT_MENU_RECORD_MP4
         || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_RECORD_MP4.to_i64())
     {
-        start_recording(mut rt, .Mp4)
+        start_area_capture(rt, myss_mac.EVENT_MENU_RECORD_MP4)
         return
     }
     if k == myss_mac.EVENT_MENU_RECORD_GIF {
-        start_recording(mut rt, .Gif)
+        start_area_capture(rt, myss_mac.EVENT_MENU_RECORD_GIF)
         return
     }
     if k == myss_mac.EVENT_MENU_TRANSLATE
@@ -1066,17 +1144,17 @@ pub fn dispatch_event(
         return
     }
     if k == myss_mac.EVENT_MENU_COLLAGE {
-        open_collage_studio(rt)
+        open_collage_studio()
         return
     }
     if k == myss_mac.EVENT_MENU_SHELF
         || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_SHELF.to_i64())
     {
-        open_shelf(rt)
+        open_shelf()
         return
     }
     if k == myss_mac.EVENT_MENU_HISTORY {
-        open_history_window(rt)
+        open_history_window()
         return
     }
     if k == myss_mac.EVENT_MENU_SETTINGS {
@@ -1103,7 +1181,7 @@ pub fn dispatch_event(
         if relaunched {
             rt.running = false
         } else {
-            write_toast("MySs", "请从 /Applications/MySs.app 重新打开应用")
+            write_toast("MySs", match rt.config.interface_language { .En => "Reopen MySs from Applications", .ZhHant => "請從應用程式重新開啟 MySs", .ZhHans => "请从应用程序重新打开 MySs" })
         }
         return
     }
@@ -1112,10 +1190,8 @@ pub fn dispatch_event(
         myss_mac.MacHost.reclaim_memory()
         return
     }
-    if k == myss_mac.EVENT_MENU_CHECK_UPDATE {
-        let newer = myss_core.update_check_is_newer(APP_VERSION, APP_VERSION)
-        let msg = if newer { "Update available" } else { "MySs v${APP_VERSION} is up to date" }
-        write_toast("MySs", msg)
+    if k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_TRANSLATE_IMAGE.to_i64() {
+        start_area_capture(rt, myss_mac.EVENT_MENU_TRANSLATE)
         return
     }
 
@@ -1128,25 +1204,7 @@ pub fn dispatch_event(
         let lang = rt.config.interface_language
         let w = if ev.param1 > 0i64 { ev.param1.to_u32() } else { 0u32 }
         let h = if ev.param2 > 0i64 { ev.param2.to_u32() } else { 0u32 }
-        let scale = if ev.param3 > 0i64 { ev.param3.to_f64() / 100.0 } else { 1.0 }
-        let clip_path = decode_utf8_payload(ev.payload)
-        let seq = rt.next_capture_seq
-        let ts = seq.to_i64() * 1000i64
         rt.next_capture_seq += 1u64
-        if myss_core.history_ring_enqueue(mut rt.history, w, h, scale, ts, false) is .Some(entry) {
-            let _ = myss_core.history_ring_mark_committed(mut rt.history, entry.id)
-        }
-        if !clip_path.is_empty() {
-            let _ = myss_core.shelf_store_add(
-                mut rt.shelf,
-                "Shot #${seq} (${w}x${h})",
-                clip_path,
-                w,
-                h,
-                ts,
-            )
-            append_collage_path(mut rt, clip_path)
-        }
         write_toast(myss_core.localize("已复制截图", lang), "${w}x${h} PNG")
         myss_mac.MacHost.reclaim_memory()
         return
@@ -1196,10 +1254,23 @@ pub fn dispatch_event(
     }
 
     // LongShot preview controls
+    if k == myss_mac.EVENT_LONGSHOT_AXIS && rt.longshot_active {
+        let display = rt.longshot_display
+        stop_longshot(mut rt)
+        start_longshot(mut rt, display, if ev.param1 == 1i64 { .Horizontal } else { .Vertical })
+        return
+    }
     if k == myss_mac.EVENT_LONGSHOT_AUTO {
         if !ensure_permission(rt, .Accessibility) {
             return
         }
+        let plan = rt.longshot_plan
+        let length = if plan.axis is .Horizontal { plan.capture_rect.w } else { plan.capture_rect.h }
+        let probes = myss_core.scroll_live_probes(rt.longshot_bounds, rt.longshot_plan.axis)
+        rt.longshot_pilot = .Some(myss_core.scroll_autopilot_new(
+            plan.total_length_px.to_i32(), plan.total_length_px.to_f64() / length, probes.len().to_i32(),
+            if plan.axis is .Horizontal { .Horizontal } else { .Vertical }, .Forward, false,
+        ))
         rt.longshot_auto_mode = true
         return
     }
@@ -1208,30 +1279,30 @@ pub fn dispatch_event(
         return
     }
     if k == myss_mac.EVENT_LONGSHOT_UNDO {
+        rt.longshot_auto_mode = false
         if std.mem.take(mut rt.longshot_ctx) is .Some(ctx) {
-            let _ = myss_core.scroll_stitcher_undo(mut ctx.inner)
-            let img = myss_core.scroll_context_export(ctx)
-            try { myss_mac.MacHost.longshot_preview_update(img, "Undo -> ${img.height}px")? } catch {
-                err => log_mac_error("longshot_preview_update", err)
+            if std.mem.take(mut ctx.inner.canvas) is .Some(canvas) {
+                if !myss_mac.MacHost.longshot_restore(mut canvas) {
+                    stop_longshot(mut rt)
+                    return
+                }
+                ctx.inner.canvas = .Some(canvas)
             }
+            let _ = myss_core.scroll_stitcher_undo(mut ctx.inner)
+            if ctx.inner.canvas is .Some(canvas) {
+                let (w,h) = myss_core.scroll_selection_size(canvas, rt.longshot_plan)
+                if !myss_mac.MacHost.longshot_render(canvas, rt.longshot_plan, true, "${w} × ${h} px") {
+                    stop_longshot(mut rt)
+                    return
+                }
+            }
+            rt.longshot_lost = false
             rt.longshot_ctx = .Some(ctx)
         }
         return
     }
-    if k == myss_mac.EVENT_LONGSHOT_COPY {
-        if rt.longshot_ctx is .Some(ctx) {
-            let stitched = myss_core.scroll_context_export(ctx)
-            handle_copy_image(mut rt, stitched)
-        }
-        stop_longshot(mut rt)
-        return
-    }
-    if k == myss_mac.EVENT_LONGSHOT_SAVE {
-        if rt.longshot_ctx is .Some(ctx) {
-            let stitched = myss_core.scroll_context_export(ctx)
-            handle_save_image(rt, stitched)
-        }
-        stop_longshot(mut rt)
+    if k == myss_mac.EVENT_LONGSHOT_COPY || k == myss_mac.EVENT_LONGSHOT_SAVE {
+        finish_longshot(mut rt, k == myss_mac.EVENT_LONGSHOT_SAVE)
         return
     }
     if k == myss_mac.EVENT_LONGSHOT_STOP {
@@ -1241,12 +1312,11 @@ pub fn dispatch_event(
 
     // Recording HUD & Trim window events
     if k == myss_mac.EVENT_REC_PAUSE_TOGGLE {
-        let paused = (try myss_mac.MacHost.rec_pause_toggle()).ok() ?? false
-        write_toast("MySs Record", if paused { "Paused" } else { "Resumed" })
+        let _ = try myss_mac.MacHost.rec_pause_toggle()
         return
     }
     if k == myss_mac.EVENT_REC_STOP {
-        myss_mac.MacHost.rec_hud_close()
+        if !rt.recording_active { return }
         rt.recording_active = false
         let summary_opt: Option<myss_mac.RecStopSummary> = try {
             let s = myss_mac.MacHost.rec_stop_live()?
@@ -1254,12 +1324,18 @@ pub fn dispatch_event(
         } catch {
             err => {
                 log_mac_error("rec_stop_live", err)
+                write_toast("MySs", myss_core.localize("保存失败", rt.config.interface_language))
                 .None
             }
         }
+        myss_mac.MacHost.rec_hud_close()
+        myss_mac.MacHost.reclaim_memory()
         if summary_opt is .Some(summary) {
             let _ = try { myss_mac.MacHost.rec_trim_show(summary.final_path)? } catch {
-                err => log_mac_error("rec_trim_show", err)
+                err => {
+                    log_mac_error("rec_trim_show", err)
+                    write_toast("MySs", summary.final_path)
+                }
             }
         }
         return
@@ -1267,9 +1343,7 @@ pub fn dispatch_event(
     if k == myss_mac.EVENT_REC_CANCEL {
         myss_mac.MacHost.rec_hud_close()
         rt.recording_active = false
-        try { let _ = myss_mac.MacHost.rec_stop_live()? } catch {
-            err => log_mac_error("rec_stop_live", err)
-        }
+        myss_mac.MacHost.rec_cancel_live()
         myss_mac.MacHost.reclaim_memory()
         return
     }
@@ -1301,13 +1375,14 @@ pub fn dispatch_event(
                 false
             }
         }
+        myss_mac.MacHost.reclaim_memory()
         if ok {
-            write_toast("MySs Export", dst_path)
+            write_toast(myss_core.localize("已保存", rt.config.interface_language), dst_path)
             try { myss_mac.MacHost.reveal_file(dst_path)? } catch {
                 err => log_mac_error("reveal_file", err)
             }
         } else {
-            write_toast("MySs Export", "Clip export failed")
+            write_toast("MySs", myss_core.localize("导出失败", rt.config.interface_language))
         }
         return
     }
@@ -1318,10 +1393,10 @@ pub fn dispatch_event(
     }
 
     // Streaming SSE & Translation window events
-    if k == myss_mac.EVENT_TRANSLATE_SUBMIT {
+    if k == myss_mac.EVENT_TRANSLATE_SUBMIT || k == myss_mac.EVENT_OCR_TRANSLATE {
         let src = decode_utf8_payload(ev.payload)
         if !src.is_empty() {
-            start_translation(mut rt, src)
+            start_translation(mut rt, src, ev.param1, ev.param2)
         }
         return
     }
@@ -1336,17 +1411,27 @@ pub fn dispatch_event(
         return
     }
     if k == myss_mac.EVENT_TRANSLATE_CLOSED {
+        rt.sse_accumulated = ""
+        rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
         if rt.active_stream_id != 0u64 {
             myss_mac.MacHost.http_stream_cancel(rt.active_stream_id)
             rt.active_stream_id = 0u64
         }
         myss_mac.MacHost.tts_stop()
-        myss_mac.MacHost.translate_window_close()
+        if ev.param1 == 0i64 { myss_mac.MacHost.translate_window_close() }
         myss_mac.MacHost.reclaim_memory()
         return
     }
     if k == myss_mac.EVENT_SSE_CHUNK {
         if ev.param1.to_u64() != rt.active_stream_id {
+            return
+        }
+        if rt.sse_accumulated.len() + ev.payload.len() > 2097152u64 {
+            myss_mac.MacHost.http_stream_cancel(rt.active_stream_id)
+            rt.active_stream_id = 0u64
+            rt.sse_accumulated = ""
+            rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
+            let _ = try myss_mac.MacHost.translate_window_update("", "Error: 413")
             return
         }
         let raw_chunk = decode_utf8_payload(ev.payload)
@@ -1370,23 +1455,10 @@ pub fn dispatch_event(
         }
         rt.active_stream_id = 0u64
         let final_text = myss_core.strip_thinking_tags(rt.sse_accumulated)
+        rt.sse_accumulated = final_text.clone()
+        rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
         try { myss_mac.MacHost.translate_window_update(final_text, "Done")? } catch {
             err => log_mac_error("translate_window_update", err)
-        }
-        if std.mem.take(mut rt.input_replace_sess) is .Some(sess) {
-            let front_pid = if ((try myss_mac.MacHost.frontmost_app_info()).ok() ?? .None) is .Some(info) {
-                info.pid
-            } else {
-                0i32
-            }
-            if myss_core.input_replace_ready_to_paste(mut sess, final_text, front_pid, 1000i64) {
-                let pasted = (try myss_mac.MacHost.input_replace_paste_to_pid(sess.target_pid, sess.replacement_text)).is_ok()
-                if myss_core.input_replace_finish(mut sess, pasted) is .Some(restored) {
-                    try { myss_mac.MacHost.clipboard_write_text(restored)? } catch {
-                        err => log_mac_error("clipboard_write_text", err)
-                    }
-                }
-            }
         }
         return
     }
@@ -1396,7 +1468,9 @@ pub fn dispatch_event(
         }
         rt.active_stream_id = 0u64
         let err_msg = decode_utf8_payload(ev.payload)
-        try { myss_mac.MacHost.translate_window_update(rt.sse_accumulated, "Error: $err_msg")? } catch {
+        rt.sse_accumulated = ""
+        rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
+        try { myss_mac.MacHost.translate_window_update("", "Error: $err_msg")? } catch {
             err => log_mac_error("translate_window_update", err)
         }
         return
@@ -1415,7 +1489,7 @@ pub fn dispatch_event(
             try { myss_mac.MacHost.translate_window_show(sel_text, "")? } catch {
                 err => log_mac_error("translate_window_show", err)
             }
-            start_translation(mut rt, sel_text)
+            start_translation(mut rt, sel_text, 0i64, -1i64)
         } else if ev.param1 == 2i64 {
             let def_opt = (try myss_mac.MacHost.dict_lookup(sel_text)).ok() ?? .None
             try { myss_mac.MacHost.translate_window_show(sel_text, def_opt ?? "Not found")? } catch {
@@ -1427,14 +1501,7 @@ pub fn dispatch_event(
                 err => log_mac_error("tts_speak", err)
             }
         } else if ev.param1 == 4i64 && ax.is_editable {
-            let saved_cb = (try myss_mac.MacHost.clipboard_read_text()).ok() ?? .None
-            rt.input_replace_sess = .Some(myss_core.input_replace_begin(
-                ax.front_pid,
-                sel_text,
-                saved_cb,
-                0i64,
-            ))
-            start_translation(mut rt, sel_text)
+            let _ = myss_mac.MacHost.translate_native(sel_text, true, false)
         }
         return
     }
@@ -1445,71 +1512,23 @@ pub fn dispatch_event(
         try { myss_mac.MacHost.clipboard_write_text(txt)? } catch {
             err => log_mac_error("clipboard_write_text", err)
         }
-        write_toast("MySs OCR", "Copied")
-        return
-    }
-    if k == myss_mac.EVENT_OCR_TRANSLATE {
-        let txt = decode_utf8_payload(ev.payload)
-        try { myss_mac.MacHost.translate_window_show(txt, "")? } catch {
-            err => log_mac_error("translate_window_show", err)
-        }
-        if !txt.is_empty() {
-            start_translation(mut rt, txt)
-        }
+        write_toast("MySs OCR", match rt.config.interface_language { .En => "Copied", .ZhHant => "已複製", .ZhHans => "已复制" })
         return
     }
     if k == myss_mac.EVENT_OCR_CLOSED {
+        rt.last_ocr_text = ""
         myss_mac.MacHost.ocr_window_close()
         myss_mac.MacHost.reclaim_memory()
         return
     }
 
     // Collage, Shelf, History, Settings window events
-    if k == myss_mac.EVENT_COLLAGE_EXPORT {
-        {
-            let inputs = load_collage_inputs(rt.collage_paths)
-            let opts = myss_core.collage_options_default()
-            opts.layout = collage_mode_from_segment(ev.param1)
-            if myss_core.stitch_collage(inputs, opts) is .Some(out) {
-                handle_save_image(rt, out)
-            }
-        }
-        myss_mac.MacHost.reclaim_memory()
+    if k == myss_mac.EVENT_COLLAGE_LAYOUT {
+        let plan = collage_layout(ev.param1, ev.payload, ev.param3, ev.param4)
+        myss_mac.MacHost.collage_layout(ev.param2, plan.canvas_w, plan.canvas_h, plan.cells)
         return
     }
-    if k == myss_mac.EVENT_COLLAGE_CLOSED {
-        myss_mac.MacHost.collage_window_close()
-        myss_mac.MacHost.reclaim_memory()
-        return
-    }
-    if k == myss_mac.EVENT_SHELF_ITEM_COPY {
-        let target_id = ev.param1.to_u64()
-        for i in 0..rt.shelf.items.len() {
-            let it = rt.shelf.items[i]
-            if it.id == target_id {
-                let raw = (try std.sys.Fs.read(it.file_path)).ok() ?? []
-                if !raw.is_empty() {
-                    try { myss_mac.MacHost.clipboard_write_png(raw)? } catch {
-                        err => log_mac_error("clipboard_write_png", err)
-                    }
-                    write_toast("MySs Shelf", "Copied ${it.title}")
-                }
-                break
-            }
-        }
-        return
-    }
-    if k == myss_mac.EVENT_SHELF_ITEM_DELETE {
-        let _ = myss_core.shelf_store_remove(mut rt.shelf, ev.param1.to_u64())
-        return
-    }
-    if k == myss_mac.EVENT_SHELF_CLOSED {
-        myss_mac.MacHost.shelf_close()
-        myss_mac.MacHost.reclaim_memory()
-        return
-    }
-    if k == myss_mac.EVENT_HISTORY_CLOSED {
-        myss_mac.MacHost.history_window_close()
+    if k == myss_mac.EVENT_COLLAGE_CLOSED || k == myss_mac.EVENT_SHELF_CLOSED || k == myss_mac.EVENT_HISTORY_CLOSED {
         myss_mac.MacHost.reclaim_memory()
         return
     }
@@ -1524,10 +1543,29 @@ pub fn dispatch_event(
     }
 }
 
-priv fn register_hotkey_logged(id: u32, keycode: u32, mods: u32) needs { myss_mac.MacHost, std.sys.Stdio } {
-    try { myss_mac.MacHost.register_hotkey(id, keycode, mods)? } catch {
-        err => log_mac_error("register_hotkey", err)
+// A worker owns one selection, including direction changes. Only the menu process owns hotkeys.
+priv fn run_longshot_worker() -> u8 needs { myss_mac.MacSys, myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if myss_mac.MacSys.longshot_worker_init() != 0i32 { return 1u8 }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let rt = runtime_new(home)
+    rt.config = load_or_default_config(home)
+    let .Some(first) = (try myss_mac.MacHost.poll_event()).ok() ?? .None else { return 1u8 }
+    if first.kind != myss_mac.EVENT_MENU_LONG_SHOT { return 1u8 }
+    dispatch_event(mut rt, move first)
+    while rt.longshot_active && rt.running {
+        let _ = try myss_mac.MacHost.pump_events(16u32)
+        loop () {
+            let .Some(ev) = (try myss_mac.MacHost.poll_event()).ok() ?? .None else { break }
+            let cancelled = ev.kind == myss_mac.EVENT_LONGSHOT_STOP
+            dispatch_event(mut rt, move ev)
+            if cancelled { return 0u8 }
+            if !rt.longshot_active || !rt.running { break }
+            continue()
+        }
+        if rt.longshot_active { tick_longshot(mut rt) }
     }
+    if rt.longshot_active { stop_longshot(mut rt) }
+    myss_mac.MacSys.longshot_worker_result().to_u8()
 }
 
 priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -1548,14 +1586,8 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
         return 1u8
     }
 
-    register_hotkey_logged(HOTKEY_AREA_CAPTURE, KVK_ANSI_A, myss_mac.MOD_OPTION)
-    register_hotkey_logged(HOTKEY_FULL_CAPTURE, KVK_ANSI_A, myss_mac.MOD_OPTION + myss_mac.MOD_SHIFT)
-    register_hotkey_logged(HOTKEY_LONG_SHOT, KVK_ANSI_L, myss_mac.MOD_OPTION)
-    register_hotkey_logged(HOTKEY_PIN_CLIPBOARD, KVK_ANSI_P, myss_mac.MOD_OPTION)
-    register_hotkey_logged(HOTKEY_OCR_CAPTURE, KVK_ANSI_O, myss_mac.MOD_OPTION)
-    register_hotkey_logged(HOTKEY_RECORD_MP4, KVK_ANSI_R, myss_mac.MOD_OPTION)
-    register_hotkey_logged(HOTKEY_TRANSLATE, KVK_ANSI_T, myss_mac.MOD_OPTION)
-    register_hotkey_logged(HOTKEY_SHELF, KVK_ANSI_S, myss_mac.MOD_OPTION)
+    myss_mac.MacHost.settings_apply(myss_core.encode_app_config(rt.config))
+    myss_mac.MacHost.history_configure(rt.config.history_limit)
 
     // Show the guided permission window automatically on startup when Screen Recording is missing.
     if !(myss_mac.MacHost.permission_status(.ScreenRecording) is .Granted) {
@@ -1593,6 +1625,11 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
     myss_mac.MacHost.unregister_all_hotkeys()
     myss_mac.MacHost.overlay_close()
     myss_mac.MacHost.pin_close_all()
+    if rt.recording_active {
+        try { let _ = myss_mac.MacHost.rec_stop_live()? } catch {
+            err => log_mac_error("rec_stop_live", err)
+        }
+    }
     myss_mac.MacHost.rec_hud_close()
     myss_mac.MacHost.rec_trim_close()
     myss_mac.MacHost.ocr_window_close()
@@ -1603,6 +1640,7 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
     myss_mac.MacHost.settings_window_close()
     myss_mac.MacHost.permission_guide_close()
     myss_mac.MacHost.history_window_close()
+    myss_mac.MacHost.history_shutdown()
     myss_mac.MacHost.quick_access_close()
     myss_mac.MacHost.vision_worker_shutdown()
     0u8
@@ -2076,6 +2114,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
             if cmd == "--self-test" {
                 return run_self_test()
+            }
+            if cmd == "--longshot-worker" {
+                return run_longshot_worker()
             }
             if cmd == "--vision-worker" {
                 if args.len() >= 2u64 && args[1u64] == "--serve" {

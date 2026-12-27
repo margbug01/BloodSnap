@@ -4,6 +4,9 @@
  * for MySs (ARC only).
  */
 #include "bridge.h"
+#import "capture_session.h"
+@implementation MyssFrozenDisplay
+@end
 
 #import <Accelerate/Accelerate.h>
 #import <AppKit/AppKit.h>
@@ -25,14 +28,6 @@
 #if !__has_feature(objc_arc)
 #error "mac_capture.m must be compiled with -fobjc-arc"
 #endif
-
-/* Exported internal helper for direct zero-copy CGImageRef display capture. */
-int32_t myss_mac_capture_display_cgimage(
-    uint32_t display_id,
-    void **out_cgimage,
-    double *out_scale,
-    int32_t *out_cs
-);
 
 #define MYSS_CAP_MMAP_THRESHOLD ((size_t)262144u) /* 256 KiB */
 
@@ -531,7 +526,7 @@ static NSScreen *myss_find_screen_for_display(CGDirectDisplayID display_id) {
             return s;
         }
     }
-    return [NSScreen mainScreen] ?: screens.firstObject;
+    return nil;
 }
 
 int32_t myss_mac_capture_display_cgimage(
@@ -555,7 +550,16 @@ int32_t myss_mac_capture_display_cgimage(
     @autoreleasepool {
         if (@available(macOS 14.0, *)) {
             myss_sc_cache_ensure_observer();
-            CGDirectDisplayID target_id = (display_id == 0u) ? CGMainDisplayID() : (CGDirectDisplayID)display_id;
+            CGDirectDisplayID target_id = display_id ?: CGMainDisplayID();
+            if (!display_id) {
+                NSPoint cursor = NSEvent.mouseLocation;
+                for (NSScreen *s in NSScreen.screens) {
+                    if (NSPointInRect(cursor, s.frame)) {
+                        target_id = [s.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+                        break;
+                    }
+                }
+            }
             dispatch_time_t wait5s = dispatch_time(DISPATCH_TIME_NOW, (int64_t)5 * (int64_t)NSEC_PER_SEC);
 
             for (int attempt = 0; attempt < 2; attempt++) {
@@ -620,17 +624,6 @@ int32_t myss_mac_capture_display_cgimage(
                     }
                     pthread_mutex_unlock(&g_sc_cache_mu);
 
-                    if (chosen == nil) {
-                        chosen = shareable.displays.firstObject;
-                        if (chosen != nil) {
-                            pthread_mutex_lock(&g_sc_cache_mu);
-                            id f = g_sc_filter_cache[@(chosen.displayID)];
-                            pthread_mutex_unlock(&g_sc_cache_mu);
-                            filter = [f isKindOfClass:[SCContentFilter class]]
-                                ? (SCContentFilter *)f
-                                : [[SCContentFilter alloc] initWithDisplay:chosen excludingWindows:@[]];
-                        }
-                    }
                     if (chosen == nil || filter == nil) {
                         return MYSS_MAC_ERR_FAILED;
                     }
@@ -768,7 +761,7 @@ int32_t myss_mac_capture_display_rgba(
 
 /* ---- Window AutoSnap List ---- */
 
-static NSMutableData *myss_collect_window_rects_data(void) {
+static NSArray<NSValue *> *myss_collect_window_rects(NSMutableDictionary<NSValue *, NSNumber *> *owners) {
     CFArrayRef list = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID
@@ -779,7 +772,8 @@ static NSMutableData *myss_collect_window_rects_data(void) {
     NSArray *windows = (__bridge_transfer NSArray *)list;
     pid_t self_pid = getpid();
 
-    NSMutableData *packed = [NSMutableData dataWithCapacity:(windows.count * 4u * sizeof(double))];
+    NSMutableArray *rects = [NSMutableArray arrayWithCapacity:windows.count];
+    NSSet *ignored = [NSSet setWithArray:@[@"com.apple.dock", @"com.apple.WindowManager", @"com.apple.wallpaper.agent", @"com.apple.notificationcenterui"]];
     for (id entry in windows) {
         if (![entry isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *dict = (NSDictionary *)entry;
@@ -788,7 +782,7 @@ static NSMutableData *myss_collect_window_rects_data(void) {
         if (pidNum != nil && (pid_t)pidNum.intValue == self_pid) continue;
 
         NSNumber *layerNum = dict[(__bridge NSString *)kCGWindowLayer];
-        if (layerNum != nil && layerNum.intValue != 0) continue;
+        if (layerNum.intValue != 0 && (!owners || layerNum.intValue < 0 || layerNum.intValue >= 500)) continue;
 
         NSNumber *alphaNum = dict[(__bridge NSString *)kCGWindowAlpha];
         if (alphaNum != nil && alphaNum.doubleValue < 0.01) continue;
@@ -801,19 +795,24 @@ static NSMutableData *myss_collect_window_rects_data(void) {
         }
         if (r.size.width < 8.0 || r.size.height < 8.0) continue;
 
-        double quad[4] = {
-            (double)r.origin.x,
-            (double)r.origin.y,
-            (double)r.size.width,
-            (double)r.size.height,
-        };
-        [packed appendBytes:quad length:sizeof(quad)];
+        if (owners) {
+            if (r.size.width < 20 || r.size.height < 20 || (alphaNum && alphaNum.doubleValue <= 0.05)) continue;
+            if ([dict[(__bridge NSString *)kCGWindowOwnerName] isEqual:@"Window Server"] && r.size.height > 48) continue;
+            if (r.size.width > 400 && r.size.height > 400) {
+                NSString *bundle = [NSRunningApplication runningApplicationWithProcessIdentifier:pidNum.intValue].bundleIdentifier;
+                if (bundle && [ignored containsObject:bundle]) continue;
+            }
+        }
+        NSValue *key = [NSValue valueWithRect:r];
+        if (owners && pidNum && !owners[key]) owners[key] = pidNum;
+        [rects addObject:key];
     }
-    return packed;
+    return rects;
 }
 
 int32_t myss_mac_capture_and_begin_overlay(
     uint32_t display_id,
+    uint32_t action,
     const uint8_t *lang_tag,
     uint64_t lang_len
 ) {
@@ -825,38 +824,36 @@ int32_t myss_mac_capture_and_begin_overlay(
             return MYSS_MAC_ERR_NO_APP;
         }
 
-        /* Collect auto-snap window rects concurrently while SCScreenshotManager captures. */
-        __block NSMutableData *snaps = nil;
-        dispatch_group_t grp = dispatch_group_create();
-        dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            @autoreleasepool {
-                snaps = myss_collect_window_rects_data();
-            }
-        });
-
-        void *raw_cg = NULL;
-        double scale = 2.0;
-        int32_t cs_tag = MYSS_CS_SRGB;
-        int32_t cap_rc = myss_mac_capture_display_cgimage(display_id, &raw_cg, &scale, &cs_tag);
-        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
-
-        if (cap_rc != MYSS_MAC_OK || raw_cg == NULL) {
-            return (cap_rc != MYSS_MAC_OK) ? cap_rc : MYSS_MAC_ERR_FAILED;
+        myss_mac_overlay_close();
+        NSMutableArray<MyssFrozenDisplay *> *frames = [NSMutableArray array];
+        dispatch_group_t group = dispatch_group_create();
+        for (NSScreen *screen in NSScreen.screens) {
+            uint32_t number = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+            if (!number || (display_id && number != display_id)) continue;
+            MyssFrozenDisplay *frame = [MyssFrozenDisplay new];
+            frame.displayID = number;
+            [frames addObject:frame];
+            dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                @autoreleasepool {
+                    void *image = NULL;
+                    double scale = 1;
+                    int32_t space = MYSS_CS_UNKNOWN;
+                    frame.status = myss_mac_capture_display_cgimage(number, &image, &scale, &space);
+                    frame.image = CFBridgingRelease(image);
+                    frame.scale = scale;
+                    frame.colorSpace = space;
+                }
+            });
         }
-
-        const double *snap_ptr = (snaps != nil && snaps.length > 0) ? (const double *)snaps.bytes : NULL;
-        uint64_t snap_f64_len = (snaps != nil) ? (uint64_t)(snaps.length / sizeof(double)) : 0u;
-        int32_t ov_rc = myss_mac_overlay_begin_cgimage(
-            raw_cg,
-            scale,
-            cs_tag,
-            snap_ptr,
-            snap_f64_len,
-            lang_tag,
-            lang_len
-        );
-        CGImageRelease((CGImageRef)raw_cg);
-        return ov_rc;
+        NSMutableDictionary *owners = [NSMutableDictionary dictionary];
+        NSArray *windows = myss_collect_window_rects(owners);
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        for (MyssFrozenDisplay *frame in frames) {
+            if (frame.status != MYSS_MAC_OK) return frame.status;
+        }
+        int32_t status = myss_begin_frozen_displays(frames, windows, owners, lang_tag, lang_len);
+        if (status == MYSS_MAC_OK) myss_set_capture_action(action);
+        return status;
     }
 }
 
@@ -868,7 +865,12 @@ int32_t myss_mac_list_window_rects(uint64_t *out_token, uint64_t *out_len) {
     *out_len = 0u;
 
     @autoreleasepool {
-        NSMutableData *packed = myss_collect_window_rects_data();
+        NSMutableData *packed = [NSMutableData data];
+        for (NSValue *value in myss_collect_window_rects(nil)) {
+            CGRect r = value.rectValue;
+            double quad[] = {r.origin.x, r.origin.y, r.size.width, r.size.height};
+            [packed appendBytes:quad length:sizeof(quad)];
+        }
         if (packed == nil || packed.length == 0) {
             return MYSS_MAC_OK;
         }
@@ -1188,7 +1190,7 @@ int32_t myss_mac_clipboard_read_text(uint64_t *out_token, uint64_t *out_len) {
 
 /* ---- CoreGraphics + Accelerate/vImage Annotation Renderer ---- */
 
-static void myss_apply_mosaic_roi(
+static bool myss_apply_mosaic_roi(
     uint8_t *buf,
     uint32_t w,
     uint32_t h,
@@ -1202,7 +1204,7 @@ static void myss_apply_mosaic_roi(
     if (y0 < 0) y0 = 0;
     if (x1 > (int)w) x1 = (int)w;
     if (y1 > (int)h) y1 = (int)h;
-    if (x1 <= x0 || y1 <= y0) return;
+    if (x1 <= x0 || y1 <= y0) return true;
     if (block_size < 2) block_size = 2;
     if (block_size > 128) block_size = 128;
 
@@ -1217,7 +1219,7 @@ static void myss_apply_mosaic_roi(
     bool heap_sums = false;
     if (bx_count > 256u) {
         sums = (uint32_t *)malloc(bx_count * 4u * sizeof(uint32_t));
-        if (sums == NULL) return;
+        if (sums == NULL) return false;
         heap_sums = true;
     }
 
@@ -1277,9 +1279,10 @@ static void myss_apply_mosaic_roi(
     if (heap_sums) {
         free(sums);
     }
+    return true;
 }
 
-static void myss_apply_vimage_blur_roi(
+static bool myss_apply_vimage_blur_roi(
     uint8_t *buf,
     uint32_t w,
     uint32_t h,
@@ -1293,7 +1296,7 @@ static void myss_apply_vimage_blur_roi(
     if (y0 < 0) y0 = 0;
     if (x1 > (int)w) x1 = (int)w;
     if (y1 > (int)h) y1 = (int)h;
-    if (x1 <= x0 || y1 <= y0) return;
+    if (x1 <= x0 || y1 <= y0) return true;
 
     if (radius < 1) radius = 1;
     if (radius > 48) radius = 48;
@@ -1303,38 +1306,80 @@ static void myss_apply_vimage_blur_roi(
     size_t rw = (size_t)(x1 - x0);
     size_t rh = (size_t)(y1 - y0);
     size_t rbpr = rw * 4u;
-    size_t rbytes = rbpr * rh;
     size_t bpr = (size_t)w * 4u;
-
-    myss_cap_buf_t buf_a = myss_cap_buf_alloc(rbytes, false);
-    myss_cap_buf_t buf_b = myss_cap_buf_alloc(rbytes, false);
-    if (buf_a.ptr == NULL || buf_b.ptr == NULL) {
-        myss_cap_buf_free(&buf_a);
-        myss_cap_buf_free(&buf_b);
-        return;
-    }
-    uint8_t *tmp_a = buf_a.ptr;
-    uint8_t *tmp_b = buf_b.ptr;
-
-    for (size_t row = 0; row < rh; row++) {
-        memcpy(tmp_a + row * rbpr, buf + ((size_t)y0 + row) * bpr + (size_t)x0 * 4u, rbpr);
-    }
-
-    vImage_Buffer src_v = { .data = tmp_a, .height = (vImagePixelCount)rh, .width = (vImagePixelCount)rw, .rowBytes = rbpr };
-    vImage_Buffer dst_v = { .data = tmp_b, .height = (vImagePixelCount)rh, .width = (vImagePixelCount)rw, .rowBytes = rbpr };
-
-    /* Two tent convolution passes approximate a smooth Gaussian blur with vImage SIMD. */
-    vImage_Error err1 = vImageTentConvolve_ARGB8888(&src_v, &dst_v, NULL, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
-    if (err1 == kvImageNoError) {
-        vImage_Error err2 = vImageTentConvolve_ARGB8888(&dst_v, &src_v, NULL, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
-        const uint8_t *result_buf = (err2 == kvImageNoError) ? tmp_a : tmp_b;
-        for (size_t row = 0; row < rh; row++) {
-            memcpy(buf + ((size_t)y0 + row) * bpr + (size_t)x0 * 4u, result_buf + row * rbpr, rbpr);
+    const size_t strip = 256;
+    myss_cap_buf_t scratch = myss_cap_buf_alloc(rbpr * MIN(rh, 2 * strip), false);
+    if (scratch.ptr == NULL) return false;
+    vImage_Buffer src_v = { .data = buf + (size_t)y0 * bpr + (size_t)x0 * 4u, .height = rh, .width = rw, .rowBytes = bpr };
+    vImage_Buffer dst_v = { .data = scratch.ptr, .height = rh, .width = rw, .rowBytes = rbpr };
+    // Supplying our own workspace avoids vImage retaining a large purgeable
+    // allocation for every convolution. Query each distinct edge condition.
+    vImage_Error capacity=0;
+    for (size_t y=0; y<rh; y+=strip) {
+        dst_v.height = rh<=2*strip ? rh : MIN(strip,rh-y);
+        vImage_Error need=vImageTentConvolve_ARGB8888(&src_v,&dst_v,NULL,0,y,kernel,kernel,NULL,kvImageEdgeExtend|kvImageGetTempBufferSize);
+        if (need<0) { myss_cap_buf_free(&scratch); return false; }
+        capacity=MAX(capacity,need);
+        if (rh<=2*strip) {
+            need=vImageTentConvolve_ARGB8888(&dst_v,&src_v,NULL,0,0,kernel,kernel,NULL,kvImageEdgeExtend|kvImageGetTempBufferSize);
+            if (need<0) { myss_cap_buf_free(&scratch); return false; }
+            capacity=MAX(capacity,need);
+            break;
         }
     }
+    myss_cap_buf_t temp=myss_cap_buf_alloc(MAX(1,capacity),false);
+    if (!temp.ptr) { myss_cap_buf_free(&scratch); return false; }
+    vImage_Error err = kvImageNoError;
+    if (rh <= 2 * strip) {
+        err = vImageTentConvolve_ARGB8888(&src_v, &dst_v, temp.ptr, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
+        if (err == kvImageNoError)
+            err = vImageTentConvolve_ARGB8888(&dst_v, &src_v, temp.ptr, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
+    } else {
+        // Keep the previous strip until the next convolution has read its shared edge (radius <= 48).
+        uint8_t *base = src_v.data;
+        for (int pass = 0; pass < 2 && err == kvImageNoError; pass++) {
+            uint8_t *pending = NULL;
+            for (size_t y = 0; y < rh; y += strip) {
+                dst_v.height = MIN(strip, rh - y);
+                dst_v.data = (uint8_t *)scratch.ptr + (y / strip % 2) * strip * rbpr;
+                err = vImageTentConvolve_ARGB8888(&src_v, &dst_v, temp.ptr, 0, y, kernel, kernel, NULL, kvImageEdgeExtend);
+                if (err != kvImageNoError) break;
+                if (pending) {
+                    for (size_t row = 0; row < strip; row++)
+                        memcpy(base + (y - strip + row) * bpr, pending + row * rbpr, rbpr);
+                }
+                pending = dst_v.data;
+                if (y + dst_v.height == rh) {
+                    for (size_t row = 0; row < dst_v.height; row++)
+                        memcpy(base + (y + row) * bpr, pending + row * rbpr, rbpr);
+                }
+            }
+        }
+    }
+    myss_cap_buf_free(&temp);
+    myss_cap_buf_free(&scratch);
+    return err == kvImageNoError;
+}
 
-    myss_cap_buf_free(&buf_a);
-    myss_cap_buf_free(&buf_b);
+bool myss_apply_rgba_effect(CGContextRef ctx, int kind, CGRect rect, double scale, double strength) {
+    CGContextFlush(ctx);
+    uint8_t *pixels = CGBitmapContextGetData(ctx);
+    uint32_t w = (uint32_t)CGBitmapContextGetWidth(ctx);
+    uint32_t h = (uint32_t)CGBitmapContextGetHeight(ctx);
+    if (!pixels || CGBitmapContextGetBytesPerRow(ctx) != (size_t)w * 4u) return false;
+    int x0 = (int)floor(CGRectGetMinX(rect) * scale);
+    int y0 = (int)floor(CGRectGetMinY(rect) * scale);
+    int x1 = (int)ceil(CGRectGetMaxX(rect) * scale);
+    int y1 = (int)ceil(CGRectGetMaxY(rect) * scale);
+    if (kind == MYSS_CMD_MOSAIC) {
+        int block = (int)llround((strength >= 2.0 ? strength : 10.0) * scale);
+        return myss_apply_mosaic_roi(pixels, w, h, x0, y0, x1, y1, block);
+    }
+    if (kind == MYSS_CMD_BLUR) {
+        int radius = (int)llround((strength >= 1.0 ? strength : 8.0) * scale);
+        return myss_apply_vimage_blur_roi(pixels, w, h, x0, y0, x1, y1, radius);
+    }
+    return false;
 }
 
 static void myss_draw_ct_text(
@@ -1450,24 +1495,13 @@ int32_t myss_mac_render_annotations_rgba(
             double rh = fabs(y2 - y1);
             CGRect rect = CGRectMake((CGFloat)rx, (CGFloat)ry, (CGFloat)rw, (CGFloat)rh);
 
-            if (kind == MYSS_CMD_MOSAIC) {
-                CGContextFlush(ctx);
-                int px0 = (int)floor(rx * s);
-                int py0 = (int)floor(ry * s);
-                int px1 = (int)ceil((rx + rw) * s);
-                int py1 = (int)ceil((ry + rh) * s);
-                int block = (ex1 >= 2.0) ? (int)llround(ex1 * s) : (int)llround(10.0 * s);
-                myss_apply_mosaic_roi(work, w, h, px0, py0, px1, py1, block);
-                continue;
-            }
-            if (kind == MYSS_CMD_BLUR) {
-                CGContextFlush(ctx);
-                int px0 = (int)floor(rx * s);
-                int py0 = (int)floor(ry * s);
-                int px1 = (int)ceil((rx + rw) * s);
-                int py1 = (int)ceil((ry + rh) * s);
-                int radius = (ex1 >= 1.0) ? (int)llround(ex1 * s) : (int)llround(8.0 * s);
-                myss_apply_vimage_blur_roi(work, w, h, px0, py0, px1, py1, radius);
+            if (kind == MYSS_CMD_MOSAIC || kind == MYSS_CMD_BLUR) {
+                if (!myss_apply_rgba_effect(ctx, kind, rect, s, ex1)) {
+                    CGContextRelease(ctx);
+                    CGColorSpaceRelease(cs);
+                    myss_cap_buf_free(&work_buf);
+                    return MYSS_MAC_ERR_FAILED;
+                }
                 continue;
             }
 

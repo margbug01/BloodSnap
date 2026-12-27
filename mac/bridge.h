@@ -1,6 +1,7 @@
 #ifndef MYSS_MAC_BRIDGE_H
 #define MYSS_MAC_BRIDGE_H
 
+#include <CoreGraphics/CGGeometry.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -128,6 +129,11 @@ int32_t myss_mac_show_toast(
     uint64_t body_len,
     uint32_t duration_ms
 );
+void myss_mac_longshot_launch(uint32_t display, CGRect bounds);
+int32_t myss_mac_longshot_worker_init(void);
+int32_t myss_mac_longshot_worker_result(void);
+void myss_mac_longshot_shutdown(void);
+void *myss_mac_longshot_take_thumbnail(void);
 int32_t myss_mac_save_panel(
     const uint8_t *default_name,
     uint64_t default_name_len,
@@ -146,6 +152,7 @@ int32_t myss_mac_capture_display_cgimage(
 );
 int32_t myss_mac_capture_and_begin_overlay(
     uint32_t display_id,
+    uint32_t action,
     const uint8_t *lang_tag,
     uint64_t lang_len
 );
@@ -275,7 +282,9 @@ int32_t myss_mac_vision_ocr_persistent_rgba(
 int32_t myss_mac_vision_ocr_async_cgimage(
     void *cgimage_ptr,
     double scale,
-    int32_t accurate
+    int32_t accurate,
+    int32_t result_mode,
+    CGRect screen_rect
 );
 void myss_mac_vision_ocr_clear_cached_cgimage(void);
 int32_t myss_mac_http_post_json(

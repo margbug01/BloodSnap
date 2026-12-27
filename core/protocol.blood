@@ -831,7 +831,26 @@ priv fn pr_format_single_region(items: Vec<OcrLineObservation>, mode: OcrLayoutM
             if a < b { .Less } else if a > b { .Greater } else { .Equal }
         }
         let med_h = pr_max_f64(0.008, hs[hs.len() / 2])
+        // x and y are normalized independently. For code, estimate horizontal
+        // character advance from actual ASCII runs, even in very wide crops.
         let char_unit = med_h * 0.52
+        let advances = Vec.new<f64>()
+        let code = false
+        for r in merged {
+            if r.text.contains("{") || r.text.contains("=>") || r.text.contains(" = ") || r.text.starts_with("$ ") || r.text.starts_with("def ") {
+                code = true
+            }
+            if r.text.len() < 4 || r.text.contains("    ") { continue }
+            let ascii = true
+            for b in std.bytes.of_str(r.text) { if b >= 128u8 { ascii = false } }
+            if ascii && r.max_x > r.min_x { advances.push((r.max_x-r.min_x)/r.text.len().to_f64()) }
+        }
+        if code && advances.len() >= 2 {
+            advances.sort_by { (a: f64, b: f64) -> Ordering =>
+                if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            }
+            char_unit = pr_max_f64(0.0001, advances[advances.len()/2])
+        }
         let indented_cnt: u64 = 0
         for r in merged {
             if (r.min_x - base_left) > char_unit * 1.6 {
@@ -2542,6 +2561,23 @@ pub struct TranslationProfile {
     pub keychain_account: str
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub struct CapturePreferences {
+    pub show_thumbnail: bool
+    pub ocr_mode: u8
+    pub markdown_tables: bool
+    pub translation_target: u8
+}
+
+pub fn capture_preferences(cfg: AppConfig) -> CapturePreferences {
+    cfg.capture_preferences ?? CapturePreferences {
+        show_thumbnail: true,
+        ocr_mode: 0,
+        markdown_tables: true,
+        translation_target: 0,
+    }
+}
+
 @derive(Eq, Show, std.Json)
 pub struct AppConfig {
     pub version: u32
@@ -2551,6 +2587,7 @@ pub struct AppConfig {
     pub jpeg_quality: u8
     pub history_limit: u32
     pub auto_copy_on_capture: bool
+    pub capture_preferences: Option<CapturePreferences>
     pub shortcuts: Vec<ShortcutBinding>
     pub active_translation_profile_id: str
     pub translation_profiles: Vec<TranslationProfile>
@@ -2593,6 +2630,7 @@ pub fn default_app_config() -> AppConfig {
         jpeg_quality: 90,
         history_limit: 15,
         auto_copy_on_capture: true,
+        capture_preferences: .None,
         shortcuts,
         active_translation_profile_id: "openai-default",
         translation_profiles: profiles,

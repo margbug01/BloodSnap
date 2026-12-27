@@ -109,6 +109,35 @@ test "selection bubble input replacement shelf and vision timeouts" {
     assert(vision_request_timeout_ms(.Some(rec), "27E10", true) == VISION_WORKER_COLD_TIMEOUT_MS)
 }
 
+test "OCR normalizes indentation by column width and preserves pipe characters" {
+    let code: Vec<OcrLineObservation> = [
+        OcrLineObservation { box_norm: rect(0.08,0.6,0.10,0.08), text: "a = b | c;", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.04,0.8,0.06,0.08), text: "if x {", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.04,0.4,0.01,0.08), text: "}", char_edges: [] },
+    ]
+    assert ocr_format_text(code,.PreserveLines) == "if x {\n    a = b | c;\n}"
+    let terminal: Vec<OcrLineObservation> = [
+        OcrLineObservation { box_norm: rect(0.04,0.8,0.28,0.05), text: "♥Explored", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.55,0.8,0.30,0.05), text: "1 file", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.04,0.6,0.28,0.05), text: "♥Checked", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.55,0.6,0.30,0.05), text: "on 1 task", char_edges: [] },
+    ]
+    assert ocr_format_table_markdown(terminal) is .None
+}
+
+test "OCR keeps ragged console output and unaligned fragments out of tables" {
+    let rows: Vec<OcrLineObservation> = [
+        OcrLineObservation { box_norm: rect(0.04,0.8,0.21,0.05), text: "Checked", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.28,0.8,0.14,0.05), text: "1 task", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.04,0.6,0.35,0.05), text: "Explored", char_edges: [] },
+        OcrLineObservation { box_norm: rect(0.41,0.6,0.19,0.05), text: "README.md", char_edges: [] },
+    ]
+    assert ocr_format_table_markdown(rows) is .None
+    rows.push(OcrLineObservation { box_norm: rect(0.04,0.4,0.78,0.05), text: "Finished", char_edges: [] })
+    assert ocr_format_table_markdown(rows) is .None
+    assert !ocr_format_text(rows,.PreserveLines).contains(" | ")
+}
+
 test "cloud translate signing hex ocr table markdown and latex html" {
     let hex = bytes_to_hex_lower([0x0au8, 0xffu8, 0x00u8, 0x7bu8])
     assert(hex == "0aff007b")

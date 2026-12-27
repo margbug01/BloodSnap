@@ -13,6 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <Vision/Vision.h>
+#import "overlay_redaction.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -62,7 +63,7 @@ static NSString *myss_sanitize_tsv_field(NSString *s) {
 #define MYSS_OCR_MAX_EDGE 2048u
 #define MYSS_VNET_MMAP_THRESHOLD ((size_t)262144u)
 
-static CGImageRef myss_vnet_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
+static CGImageRef myss_vnet_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h, bool fullResolution) {
     if (rgba == NULL || w == 0u || h == 0u) return NULL;
     size_t bpr = (size_t)w * 4u;
     size_t total = bpr * (size_t)h;
@@ -83,7 +84,7 @@ static CGImageRef myss_vnet_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, u
         return NULL;
     }
 
-    if (w <= MYSS_OCR_MAX_EDGE && h <= MYSS_OCR_MAX_EDGE) {
+    if (fullResolution || (w <= MYSS_OCR_MAX_EDGE && h <= MYSS_OCR_MAX_EDGE)) {
         CGColorSpaceRelease(cs);
         return rawImg;
     }
@@ -128,7 +129,7 @@ int32_t myss_mac_vision_ocr_rgba(
     }
 
     @autoreleasepool {
-        CGImageRef cgImg = myss_vnet_cgimage_from_rgba(rgba, w, h);
+        CGImageRef cgImg = myss_vnet_cgimage_from_rgba(rgba, w, h, false);
         if (cgImg == NULL) {
             return MYSS_MAC_ERR_FAILED;
         }
@@ -197,6 +198,7 @@ int32_t myss_mac_vision_ocr_rgba(
                 return NSOrderedSame;
             }];
 
+        __block NSUInteger wordBudget = 2048;
         for (VNRecognizedTextObservation *obs in sortedText) {
             VNRecognizedText *top = [obs topCandidates:1].firstObject;
             if (top == nil || top.string.length == 0) continue;
@@ -206,6 +208,14 @@ int32_t myss_mac_vision_ocr_rgba(
                 (double)bb.origin.x, (double)bb.origin.y,
                 (double)bb.size.width, (double)bb.size.height,
                 clean];
+            if (accurate == 2 && wordBudget && [clean isEqual:top.string]) {
+                [clean enumerateSubstringsInRange:NSMakeRange(0,clean.length) options:NSStringEnumerationByWords | NSStringEnumerationSubstringNotRequired usingBlock:^(__unused NSString *text, NSRange range, __unused NSRange enclosing, BOOL *stop) {
+                    if (!--wordBudget) *stop = YES;
+                    VNRectangleObservation *word = [top boundingBoxForRange:range error:nil];
+                    if (!word || CGRectIsEmpty(word.boundingBox)) return;
+                    [out appendFormat:@"WORD\t%lu\t%lu\t%.6f\t%.6f\n",(unsigned long)range.location,(unsigned long)NSMaxRange(range),CGRectGetMinX(word.boundingBox),CGRectGetMaxX(word.boundingBox)];
+                }];
+            }
         }
 
         NSArray<VNBarcodeObservation *> *barResults = barcodeReq.results ?: @[];
@@ -214,7 +224,9 @@ int32_t myss_mac_vision_ocr_rgba(
             if (payload == nil || payload.length == 0) continue;
             NSString *sym = myss_sanitize_tsv_field(bobs.symbology ?: @"unknown");
             NSString *cleanPayload = myss_sanitize_tsv_field(payload);
-            [out appendFormat:@"BARCODE\t%@\t%@\n", sym, cleanPayload];
+            CGRect box = bobs.boundingBox;
+            [out appendFormat:@"BARCODE\t%@\t%@\t%.6f\t%.6f\t%.6f\t%.6f\n", sym, cleanPayload,
+                box.origin.x, box.origin.y, box.size.width, box.size.height];
         }
 
         if (out.length == 0) {
@@ -232,7 +244,8 @@ int32_t myss_mac_vision_ocr_rgba(
 
 #define MYSS_VW_SERVE_REQ_MAGIC  0x5356534Du /* 'MSVS' */
 #define MYSS_VW_SERVE_RESP_MAGIC 0x5456534Du /* 'MSVT' */
-#define MYSS_VW_IDLE_TIMEOUT_MS  90000       /* 90s idle auto-exit */
+#define MYSS_VW_IDLE_TIMEOUT_MS  4000
+#define MYSS_VW_REDACT_MAGIC     0x5256534Du /* 'MSVR', scale in hundredths instead of accuracy */
 #define MYSS_VW_MAX_REQ_BYTES    67108864u   /* 64 MiB */
 #define MYSS_VW_MAX_RESP_BYTES   8388608u    /* 8 MiB */
 
@@ -325,9 +338,10 @@ int32_t myss_mac_vision_worker_serve(void) {
     for (;;) {
         uint32_t hdr[5] = {0};
         if (!myss_vnet_fd_read_exact(STDIN_FILENO, hdr, sizeof(hdr), MYSS_VW_IDLE_TIMEOUT_MS)) {
-            return 0; /* Clean exit on parent EOF or 90s idle */
+            return 0; /* Release Vision models after a short idle period. */
         }
-        if (hdr[0] != MYSS_VW_SERVE_REQ_MAGIC) {
+        bool redact = hdr[0] == MYSS_VW_REDACT_MAGIC;
+        if (!redact && hdr[0] != MYSS_VW_SERVE_REQ_MAGIC) {
             return 2;
         }
         uint32_t w = hdr[1];
@@ -335,7 +349,7 @@ int32_t myss_mac_vision_worker_serve(void) {
         uint32_t accurate = hdr[3];
         uint32_t plen = hdr[4];
 
-        if (w == 0u && h == 0u && plen == 0u) {
+        if (!redact && w == 0u && h == 0u && plen == 0u) {
             /* Warmup ping: load Vision + CoreML + ANE runtime on a tiny 32x32 frame */
             uint8_t dummy[32u * 32u * 4u];
             memset(dummy, 0xF5, sizeof(dummy));
@@ -369,6 +383,24 @@ int32_t myss_mac_vision_worker_serve(void) {
             return 0;
         }
 
+        if (redact) {
+            @autoreleasepool {
+                CGImageRef image = myss_vnet_cgimage_from_rgba(rgba,w,h,true);
+                NSArray *boxes = image ? myss_sensitive_regions(image,MAX(1.,accurate/100.)) : nil;
+                CGImageRelease(image);
+                NSMutableData *payload = [NSMutableData data];
+                for (NSValue *value in boxes) {
+                    CGRect rect = value.rectValue;
+                    [payload appendBytes:&rect length:sizeof(rect)];
+                }
+                uint32_t response[] = {MYSS_VW_SERVE_RESP_MAGIC, boxes ? 0u : 1u, (uint32_t)payload.length};
+                bool sent = myss_vnet_fd_write_exact(STDOUT_FILENO,response,sizeof(response),5000) &&
+                    myss_vnet_fd_write_exact(STDOUT_FILENO,payload.bytes,payload.length,5000);
+                if (!sent) { myss_vnet_free_buf(rgba,plen,is_mmap); return 0; }
+            }
+            myss_vnet_free_buf(rgba,plen,is_mmap);
+            continue;
+        }
         uint64_t tok = 0u, tlen = 0u;
         int32_t rc = myss_mac_vision_ocr_rgba(rgba, (uint64_t)plen, w, h, (int32_t)accurate, &tok, &tlen);
         myss_vnet_free_buf(rgba, (size_t)plen, is_mmap);
@@ -441,7 +473,10 @@ static bool myss_vw_resolve_exe(char *buf, size_t cap) {
     return false;
 }
 
+static dispatch_group_t g_vw_exit;
+
 static void myss_vw_close_locked(void) {
+    g_vw_exit = nil;
     if (g_vw_in_fd >= 0) {
         close(g_vw_in_fd);
         g_vw_in_fd = -1;
@@ -526,15 +561,71 @@ static bool myss_vw_spawn_locked(void) {
         return false;
     }
 
+    static uint64_t generation;
+    const uint64_t launched=++generation;
     g_vw_pid = pid;
     g_vw_in_fd = in_pipe[1];
     g_vw_out_fd = out_pipe[0];
     g_vw_warm = false;
+    // Wait outside the request mutex. WNOWAIT keeps reaping serialized with
+    // explicit shutdown, so a stale worker cannot close a replacement's pipes.
+    g_vw_exit=dispatch_group_create();
+    dispatch_group_async(g_vw_exit,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+        siginfo_t info={0};
+        int rc;
+        do { rc=waitid(P_PID,pid,&info,WEXITED|WNOWAIT); } while (rc<0 && errno==EINTR);
+        pthread_mutex_lock(&g_vw_mu);
+        if (g_vw_pid==pid && launched==generation && !rc) myss_vw_close_locked();
+        pthread_mutex_unlock(&g_vw_mu);
+    });
     if (!g_vw_atexit_reg) {
         g_vw_atexit_reg = true;
         atexit(myss_mac_vision_worker_shutdown);
     }
     return true;
+}
+
+static NSArray<NSValue *> *myss_request_sensitive_regions(CGImageRef crop, CGFloat scale) {
+    size_t w=CGImageGetWidth(crop), h=CGImageGetHeight(crop);
+    if (!w || !h) return nil;
+    // Preserve full resolution for images outside the worker's existing IPC limits.
+    if (w>16384 || h>16384 || w*h*4>MYSS_VW_MAX_REQ_BYTES) return myss_sensitive_regions(crop,scale);
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+    CGContextRef c=CGBitmapContextCreate(NULL,w,h,8,w*4,cs,(CGBitmapInfo)kCGImageAlphaNoneSkipLast|kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!c) return nil;
+    CGContextDrawImage(c,CGRectMake(0,0,w,h),crop);
+    uint32_t header[]={MYSS_VW_REDACT_MAGIC,(uint32_t)w,(uint32_t)h,(uint32_t)lround(scale*100),(uint32_t)(w*h*4)};
+    uint32_t reply[3]={0};
+    pthread_mutex_lock(&g_vw_mu);
+    bool ok=myss_vw_spawn_locked() && myss_vnet_fd_write_exact(g_vw_in_fd,header,sizeof(header),5000) &&
+        myss_vnet_fd_write_exact(g_vw_in_fd,CGBitmapContextGetData(c),w*h*4,10000);
+    CGContextRelease(c);
+    ok=ok && myss_vnet_fd_read_exact(g_vw_out_fd,reply,sizeof(reply),30000) && reply[0]==MYSS_VW_SERVE_RESP_MAGIC &&
+        !reply[1] && reply[2]<=MYSS_VW_MAX_RESP_BYTES && reply[2]%sizeof(CGRect)==0;
+    NSMutableData *data=ok ? [NSMutableData dataWithLength:reply[2]] : nil;
+    if (ok && reply[2]) ok=myss_vnet_fd_read_exact(g_vw_out_fd,data.mutableBytes,reply[2],5000);
+    if (!ok) myss_vw_close_locked();
+    pthread_mutex_unlock(&g_vw_mu);
+    if (!ok) return nil;
+    const CGRect *rects=data.bytes;
+    NSMutableArray *result=[NSMutableArray array];
+    for (NSUInteger i=0;i<data.length/sizeof(CGRect);i++) {
+        if (CGRectIsEmpty(rects[i]) || !CGRectContainsRect(CGRectMake(0,0,1,1),rects[i])) return nil;
+        [result addObject:[NSValue valueWithRect:rects[i]]];
+    }
+    return result;
+}
+
+void myss_detect_sensitive(CGImageRef crop, CGFloat scale, void (^completion)(NSArray<NSValue *> *)) {
+    CGImageRetain(crop);
+    dispatch_async(myss_ocr_serial_queue(), ^{
+        @autoreleasepool {
+            NSArray *boxes=myss_request_sensitive_regions(crop,MAX(1,scale));
+            CGImageRelease(crop);
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(boxes); });
+        }
+    });
 }
 
 void myss_mac_vision_worker_prewarm(void) {
@@ -590,7 +681,7 @@ int32_t myss_mac_vision_ocr_persistent_rgba(
             MYSS_VW_SERVE_REQ_MAGIC,
             w,
             h,
-            (accurate != 0) ? 1u : 0u,
+            accurate == 2 ? 2u : (accurate != 0) ? 1u : 0u,
             (uint32_t)expected,
         };
         int read_timeout = g_vw_warm ? 10000 : 30000;
@@ -656,11 +747,46 @@ void myss_mac_vision_ocr_clear_cached_cgimage(void) {
     pthread_mutex_unlock(&g_ocr_cache_mu);
 }
 
-int32_t myss_mac_vision_ocr_async_cgimage(
-    void *cgimage_ptr,
-    double scale,
-    int32_t accurate
-) {
+#import "capture_lines.h"
+@implementation MyssTextLine
+@end
+
+static NSArray<MyssTextLine *> *myss_take_lines(uint64_t token, uint64_t length) {
+    if (!token) return @[];
+    NSMutableData *data = [NSMutableData dataWithLength:length];
+    uint64_t copied = myss_mac_buf_copy(token, data.mutableBytes, length);
+    myss_mac_buf_free(token);
+    if (copied != length) return nil;
+    NSString *tsv = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSMutableArray *lines = [NSMutableArray array];
+    for (NSString *row in [tsv componentsSeparatedByString:@"\n"]) {
+        NSArray<NSString *> *fields = [row componentsSeparatedByString:@"\t"];
+        if (fields.count == 5 && [fields.firstObject isEqual:@"WORD"]) {
+            MyssTextLine *line = lines.lastObject;
+            NSUInteger start = fields[1].integerValue, end = fields[2].integerValue;
+            double left = fields[3].doubleValue, right = fields[4].doubleValue;
+            if (start < end && end <= line.text.length && left >= CGRectGetMinX(line.box) && right <= CGRectGetMaxX(line.box) && right > left) {
+                if (!line.wordEdges) line.wordEdges = [NSMutableDictionary dictionary];
+                line.wordEdges[@(start)] = @(left);
+                line.wordEdges[@(end)] = @(right);
+            }
+            continue;
+        }
+        if (fields.count != 6 || ![fields.firstObject isEqual:@"LINE"] || !fields.lastObject.length) continue;
+        CGRect box = CGRectMake(fields[1].doubleValue, fields[2].doubleValue, fields[3].doubleValue, fields[4].doubleValue);
+        box = CGRectIntersection(box, CGRectMake(0,0,1,1));
+        if (CGRectIsEmpty(box)) continue;
+        MyssTextLine *line = [MyssTextLine new];
+        line.text = fields.lastObject;
+        line.box = box;
+        [lines addObject:line];
+    }
+    return lines;
+}
+
+#import "qr_actions.h"
+static int32_t myss_run_ocr(void *cgimage_ptr, double scale, int32_t accurate, int32_t result_mode, CGRect screenRect,
+                            void (^completion)(NSArray<MyssTextLine *> *)) {
     if (cgimage_ptr == NULL) return MYSS_MAC_ERR_INVALID_ARG;
     CGImageRef img = CGImageRetain((CGImageRef)cgimage_ptr);
     size_t origW = CGImageGetWidth(img);
@@ -673,13 +799,12 @@ int32_t myss_mac_vision_ocr_async_cgimage(
 
     dispatch_async(myss_ocr_serial_queue(), ^{
         @autoreleasepool {
-            /* Cache retained original CGImage for optional dual-pane review without Blood RGBA bounce */
-            pthread_mutex_lock(&g_ocr_cache_mu);
-            if (g_last_ocr_cgimage != NULL) {
-                CGImageRelease(g_last_ocr_cgimage);
+            if (!completion) {
+                pthread_mutex_lock(&g_ocr_cache_mu);
+                if (g_last_ocr_cgimage) CGImageRelease(g_last_ocr_cgimage);
+                g_last_ocr_cgimage = CGImageRetain(img);
+                pthread_mutex_unlock(&g_ocr_cache_mu);
             }
-            g_last_ocr_cgimage = CGImageRetain(img);
-            pthread_mutex_unlock(&g_ocr_cache_mu);
 
             size_t sendW = origW;
             size_t sendH = origH;
@@ -715,8 +840,21 @@ int32_t myss_mac_vision_ocr_async_cgimage(
             }
 
             CGImageRelease(img);
+            if (completion) {
+                NSArray *lines = rc == MYSS_MAC_OK ? myss_take_lines(tok,tlen) : nil;
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(lines); });
+                return;
+            }
+            if (result_mode == 1 && rc == MYSS_MAC_OK) {
+                NSMutableData *data = [NSMutableData dataWithLength:tlen];
+                if (myss_mac_buf_copy(tok,data.mutableBytes,tlen) == tlen) {
+                    NSString *tsv = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                    NSArray *codes = myss_qr_parse(tsv);
+                    dispatch_async(dispatch_get_main_queue(), ^{ myss_qr_present(codes,screenRect); });
+                }
+            }
             int64_t scale_x100 = (int64_t)llround(savedScale * 100.0);
-            int64_t ok_flag = (rc == MYSS_MAC_OK) ? 1 : 0;
+            int64_t ok_flag = (rc == MYSS_MAC_OK) ? result_mode : 0;
             (void)myss_mac_event_push(
                 MYSS_EVENT_OVERLAY_OCR_DONE,
                 (int64_t)origW,
@@ -729,6 +867,21 @@ int32_t myss_mac_vision_ocr_async_cgimage(
         }
     });
     return MYSS_MAC_OK;
+}
+
+int32_t myss_mac_vision_ocr_async_cgimage(void *image, double scale, int32_t accurate, int32_t mode, CGRect screenRect) {
+    return myss_run_ocr(image, scale, accurate, mode, screenRect, nil);
+}
+
+// Request word geometry only for pin selection. Other OCR clients retain the LINE/BARCODE protocol.
+void myss_read_pin_lines(CGImageRef image, void (^completion)(NSArray<MyssTextLine *> *)) {
+    if (myss_run_ocr(image, 1, 2, 0, CGRectZero, completion) != MYSS_MAC_OK)
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+}
+
+void myss_read_lines(CGImageRef image, void (^completion)(NSArray<MyssTextLine *> *)) {
+    if (myss_run_ocr(image, 1, 1, 0, CGRectZero, completion) != MYSS_MAC_OK)
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
 }
 
 /* ---- Audited Ephemeral NSURLSession HTTPS Client ---- */

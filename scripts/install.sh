@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage:
 #   bash scripts/install.sh [--rebuild] [--dest /Applications/MySs.app]
 # Optional env:
-#   MYSS_SIGN_IDENTITY="Apple Development: ..." to preserve stable macOS TCC permissions across rebuilds.
+#   Set MYSS_SIGN_IDENTITY with --rebuild to deliberately change the signing identity.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REBUILD=0
@@ -34,7 +34,7 @@ done
 
 SRC="$ROOT/dist/MySs.app"
 if [ "$REBUILD" -eq 1 ] || [ ! -d "$SRC" ]; then
-    bash "$ROOT/scripts/bundle.sh"
+    MYSS_INSTALLED_APP="$DEST" bash "$ROOT/scripts/bundle.sh"
 fi
 
 if [ ! -d "$SRC" ]; then
@@ -47,8 +47,23 @@ DEST_PARENT="$(dirname "$DEST")"
 mkdir -p "$DEST_PARENT"
 STAGE="$DEST_PARENT/.MySs.app.staging.$$"
 rm -rf "$STAGE"
+trap 'rm -rf "$STAGE"' EXIT
 ditto "$SRC" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
+
+if [ -e "$DEST" ]; then
+    if [ "$REBUILD" -eq 1 ] && [ -n "${MYSS_SIGN_IDENTITY:-}" ]; then
+        echo "WARNING: Explicit signing override may reset macOS privacy permissions." >&2
+    else
+        source "$ROOT/scripts/bundle.sh"
+        CURRENT_ID=$(leaf_sha1 "$DEST")
+        NEW_ID=$(leaf_sha1 "$STAGE")
+        if [ "$CURRENT_ID" != "$NEW_ID" ]; then
+            echo "ERROR: Signing certificate differs from $DEST. Run with --rebuild to reuse the installed identity." >&2
+            exit 1
+        fi
+    fi
+fi
 
 rm -rf "$DEST"
 mv "$STAGE" "$DEST"
@@ -56,4 +71,3 @@ codesign --verify --deep --strict "$DEST"
 
 echo "==> Installed $DEST"
 echo "    Bundle ID: local.myss.app (isolated from MSnip)"
-echo "    Tip: set MYSS_SIGN_IDENTITY to a local codesigning certificate to keep macOS TCC grants across rebuilds."

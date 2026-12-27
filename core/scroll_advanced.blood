@@ -576,7 +576,6 @@ pub struct ScrollContextStitcher {
     pub inner: ScrollStitcher
     pub prev_frame: Option<PixelBuffer>
     pub prev_digest: Option<ScrollFrameDigest>
-    pub prev_landmarks: Option<ScrollLandmarks>
     pub side_panels: Option<SidePanelBounds>
     pub stats: ScrollContextStats
 }
@@ -586,7 +585,6 @@ pub fn scroll_context_stitcher_new(max_height_px: u32) -> ScrollContextStitcher 
         inner: scroll_stitcher_new(max_height_px),
         prev_frame: .None,
         prev_digest: .None,
-        prev_landmarks: .None,
         side_panels: .None,
         stats: ScrollContextStats {
             frames_seen: 0u32,
@@ -607,7 +605,6 @@ pub fn scroll_context_push_frame(
 ) -> StitchOutcome {
     ctx.stats.frames_seen += 1u32
     let curr_digest = build_frame_digest(frame, false)
-    let curr_marks = build_scroll_landmarks(frame)
 
     if !input_active {
         if ctx.prev_frame is .Some(prev) {
@@ -637,8 +634,70 @@ pub fn scroll_context_push_frame(
 
     ctx.prev_frame = .Some(frame.clone())
     ctx.prev_digest = .Some(curr_digest)
-    ctx.prev_landmarks = .Some(curr_marks)
     outcome
+}
+
+/// Live capture has a single continuous canvas. Sample its strips directly so that
+/// preview storage stays bounded even when the export is tens of thousands of rows.
+priv fn preview_rows(mut dst: PixelBuffer, src: PixelBuffer, y: i32, start: u32, rows: u32, step: u32, horizontal: bool) {
+    let limit = y + rows.to_i32()
+    if limit <= 0 { return }
+    let first = if y <= 0 { 0u32 } else { (y.to_u32() + step - 1u32) / step }
+    let end = (limit.to_u32() + step - 1u32) / step
+    let stride = dst.bytes_per_row.to_u64()
+    let length = if horizontal { dst.width } else { dst.height }
+    let breadth = if horizontal { dst.height } else { dst.width }
+    for dy in first..end {
+        let sy = start + ((dy * step).to_i32() - y).to_u32()
+        if dy >= length || sy >= src.height { break }
+        let input = sy.to_u64() * src.bytes_per_row.to_u64()
+        for x in 0u32..breadth {
+            let output = if horizontal { x.to_u64() * stride + dy.to_u64() * 4u64 } else { dy.to_u64() * stride + x.to_u64() * 4u64 }
+            let pixel = input + x.to_u64() * 4u64 * step.to_u64()
+            for channel in 0u64..4u64 {
+                dst.data[output + channel] = src.data[pixel + channel]
+            }
+        }
+    }
+}
+
+pub fn scroll_live_preview(c: ScrollPageCanvas) -> PixelBuffer {
+    scroll_render_selection(c, 0u32, 0u32, false, true)
+}
+
+pub fn scroll_selection_size(c: ScrollPageCanvas, plan: ScrollCapturePlan) -> (u32, u32) {
+    let h = scroll_canvas_total_height(c) - plan.selection_start_px - (plan.total_length_px - plan.selection_end_px)
+    if plan.axis is .Horizontal { (h, c.width) } else { (c.width, h) }
+}
+
+pub fn scroll_selection_image(c: ScrollPageCanvas, plan: ScrollCapturePlan, preview: bool) -> PixelBuffer {
+    scroll_render_selection(c, plan.selection_start_px, plan.total_length_px - plan.selection_end_px, plan.axis is .Horizontal, preview)
+}
+
+priv fn scroll_render_selection(c: ScrollPageCanvas, before: u32, after: u32, horizontal: bool, preview: bool) -> PixelBuffer {
+    let h = scroll_canvas_total_height(c) - before - after
+    let sx = (c.width + 511u32) / 512u32
+    let sy = (h + 599u32) / 600u32
+    let step = if !preview { 1u32 } else if sx > sy { sx } else if sy > 0 { sy } else { 1u32 }
+    let breadth = (c.width + step - 1u32) / step
+    let length = (h + step - 1u32) / step
+    let w = if horizontal { length } else { breadth }
+    let height = if horizontal { breadth } else { length }
+    let out = PixelBuffer {
+        width: w, height, bytes_per_row: w * 4u32, scale: if preview { 1.0 } else { c.scale }, color_space: c.color_space,
+        data: Vec.filled<u8>(w.to_u64() * height.to_u64() * 4u64, 0u8),
+    }
+    let middle = c.frame_height / 2u32
+    let offset = before.to_i32()
+    preview_rows(mut out, c.low_frame, -offset, 0u32, middle, step, horizontal)
+    for strip in c.up_strips {
+        preview_rows(mut out, strip.pixels, strip.y_start - c.low_top - offset, 0u32, strip.height, step, horizontal)
+    }
+    for strip in c.down_strips {
+        preview_rows(mut out, strip.pixels, strip.y_start - c.low_top - offset, 0u32, strip.height, step, horizontal)
+    }
+    preview_rows(mut out, c.high_frame, c.high_top - c.low_top + middle.to_i32() - offset, middle, c.frame_height - middle, step, horizontal)
+    out
 }
 
 pub fn scroll_context_export(ctx: ScrollContextStitcher) -> PixelBuffer {

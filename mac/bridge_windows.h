@@ -1,6 +1,7 @@
 #ifndef MYSS_MAC_BRIDGE_WINDOWS_H
 #define MYSS_MAC_BRIDGE_WINDOWS_H
 
+#include <CoreGraphics/CoreGraphics.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -28,7 +29,7 @@ extern "C" {
 #define MYSS_EVENT_SETTINGS_SAVED       85u
 #define MYSS_EVENT_SETTINGS_CLOSED      86u
 
-#define MYSS_EVENT_COLLAGE_EXPORT       90u
+#define MYSS_EVENT_COLLAGE_LAYOUT       90u
 #define MYSS_EVENT_COLLAGE_CLOSED       91u
 
 #define MYSS_EVENT_SHELF_ITEM_COPY      95u
@@ -60,13 +61,17 @@ int32_t myss_mac_ocr_window_show(
     const double *boxes_f64,
     uint64_t boxes_f64_len,
     const uint8_t *text_utf8,
-    uint64_t text_len
+    uint64_t text_len,
+    const uint8_t *observation_utf8,
+    uint64_t observation_len
 );
 int32_t myss_mac_ocr_window_show_cached(
     const double *boxes_f64,
     uint64_t boxes_f64_len,
     const uint8_t *text_utf8,
-    uint64_t text_len
+    uint64_t text_len,
+    const uint8_t *observation_utf8,
+    uint64_t observation_len
 );
 void myss_mac_ocr_window_close(void);
 
@@ -79,6 +84,9 @@ int32_t myss_mac_latex_window_show(
 void myss_mac_latex_window_close(void);
 
 /* ---- Floating Multi-Engine Translation Window, Streaming SSE, TTS & NL ---- */
+int32_t myss_mac_translate_profile_pending(void);
+int32_t myss_mac_translate_native(const uint8_t *source, uint64_t length, int32_t replace, int32_t configured);
+void myss_language_image(CGImageRef image, double scale, int mode, CGRect anchor);
 int32_t myss_mac_translate_window_show(
     const uint8_t *source_utf8,
     uint64_t source_len,
@@ -133,28 +141,30 @@ int32_t myss_mac_input_replace_paste_to_pid(int32_t pid, const uint8_t *utf8, ui
 int32_t myss_mac_frontmost_app_info(int32_t *out_pid, uint64_t *out_token, uint64_t *out_len);
 
 /* ---- Collage Studio, Notch-Aware Shelf, 4-Tab Settings, History & QuickAccess ---- */
-int32_t myss_mac_collage_window_show(
-    const uint8_t *preview_rgba,
-    uint64_t preview_len,
-    uint32_t w,
-    uint32_t h
-);
+int32_t myss_mac_collage_window_show(void);
+void myss_mac_collage_layout(int64_t revision, uint32_t w, uint32_t h, const int32_t *cells, uint64_t count);
+void myss_mac_history_configure(uint32_t limit);
+int32_t myss_mac_history_add(const uint8_t *image, uint64_t length);
+void myss_mac_history_shutdown(void);
+#ifdef __OBJC__
+@class NSMenu;
+void myss_mac_history_menu(NSMenu *menu);
+#endif
 void myss_mac_collage_window_close(void);
 
 int32_t myss_mac_shelf_show(void);
-int32_t myss_mac_shelf_add_item(
-    uint64_t item_id,
-    const uint8_t *title_utf8,
-    uint64_t title_len,
-    const uint8_t *path_utf8,
-    uint64_t path_len
-);
+int32_t myss_mac_shelf_add_text(const uint8_t *text, uint64_t length);
 void myss_mac_shelf_close(void);
 
 int32_t myss_mac_settings_window_show(const uint8_t *config_json, uint64_t config_len);
 void myss_mac_settings_window_close(void);
+void myss_mac_settings_apply(const uint8_t *config_json, uint64_t config_len);
+bool myss_mac_save_as_jpeg(void);
+double myss_mac_jpeg_quality(void);
+bool myss_mac_show_thumbnail(void);
+bool myss_mac_copy_after_save(void);
 
-int32_t myss_mac_history_window_show(const uint8_t *summary_utf8, uint64_t summary_len);
+int32_t myss_mac_history_window_show(void);
 void myss_mac_history_window_close(void);
 
 int32_t myss_mac_quick_access_show(

@@ -24,6 +24,7 @@ extern "C" {
 #define MYSS_EVENT_LONGSHOT_STOP       43u
 #define MYSS_EVENT_LONGSHOT_COPY       44u
 #define MYSS_EVENT_LONGSHOT_SAVE       45u
+#define MYSS_EVENT_LONGSHOT_AXIS       46u
 
 #define MYSS_EVENT_REC_STOP            50u
 #define MYSS_EVENT_REC_PAUSE_TOGGLE    51u
@@ -32,13 +33,16 @@ extern "C" {
 #define MYSS_EVENT_REC_TRIM_CLOSED     54u
 
 /* ---- LongShot SCStream Sampler, 60Hz Synthetic Scroll & Live Preview (mac_longshot.m) ---- */
+double myss_mac_longshot_window(uint32_t display, double x, double y, double w, double h,
+                                double *wx, double *wy, double *ww, double *wh);
 int32_t myss_mac_longshot_stream_start(
     uint32_t display_id,
     double x,
     double y,
     double w,
     double h,
-    uint32_t fps
+    uint32_t fps,
+    int32_t horizontal
 );
 int32_t myss_mac_longshot_stream_poll_frame(
     uint32_t *out_w,
@@ -48,6 +52,16 @@ int32_t myss_mac_longshot_stream_poll_frame(
     uint64_t *out_len
 );
 void myss_mac_longshot_stream_stop(void);
+void myss_mac_longshot_committed(int32_t save);
+void myss_mac_longshot_store_close(void);
+int32_t myss_mac_longshot_pressure(void);
+int32_t myss_mac_longshot_append(const uint8_t *strip, uint64_t bytes, const uint8_t *frame,
+                                 uint64_t frame_bytes, uint64_t keep, uint32_t width, int32_t top, int32_t horizontal);
+int32_t myss_mac_longshot_pop(uint8_t *frame, uint64_t bytes);
+int32_t myss_mac_longshot_render(const uint8_t *low, uint64_t low_bytes, const uint8_t *high,
+                                 uint64_t high_bytes, uint32_t width, uint32_t height, int32_t top,
+                                 int32_t bottom, uint32_t before, uint32_t after, int32_t horizontal,
+                                 double scale, int32_t action, const uint8_t *status, uint64_t status_len);
 
 /* 60Hz synthetic scroll event with scrollCount tagging + input activity clock */
 int32_t myss_mac_post_synthetic_scroll(
@@ -71,7 +85,10 @@ int32_t myss_mac_longshot_preview_update(
 );
 void myss_mac_longshot_preview_close(void);
 
-/* ---- Screen Recording: SCStream + AVAssetWriter MP4/AAC + LZ4/SparseGIF + Trim (mac_recording.m) ---- */
+/* ---- Screen recording and trim. GIF mode records a silent MP4 source for export. ---- */
+void myss_mac_rec_recover(void);
+int32_t myss_mac_rec_mic_enabled(void);
+void myss_mac_rec_cancel_live(void);
 int32_t myss_mac_rec_start_live(
     uint32_t display_id,
     double x,

@@ -5,7 +5,9 @@ namespace myss_core
 
 pub const SCROLL_PAGE_BREAK_SEP_PX: u32 = 2
 pub const SCROLL_MAX_UNDO_STEPS: u64 = 16
-pub const SCROLL_DEFAULT_MAX_HEIGHT_PX: u32 = 24000
+priv const SCROLL_UNDO_BYTES: u64 = 32 * 1024 * 1024
+// Stay below JPEG's maximum dimension and keep even a 16384-wide RGBA canvas below 4 GiB.
+pub const SCROLL_DEFAULT_MAX_HEIGHT_PX: u32 = 65000
 
 @derive(Copy, Eq, Show)
 pub enum ScrollAxis {
@@ -35,6 +37,7 @@ pub enum StitchOutcome {
     Ambiguous,
     Desynced,
     PageBreakStarted,
+    LimitReached,
 }
 
 @derive(Eq)
@@ -117,6 +120,7 @@ priv struct PageBreakCandidate {
 /// coordinates, sticky bars, undo, edge confirmation, and page-break recovery.
 pub struct ScrollStitcher {
     pub max_height_px: u32
+    pub allow_page_breaks: bool
     pub canvas: Option<ScrollPageCanvas>
     pub current_top: i32
     pub locked: bool
@@ -137,6 +141,16 @@ priv fn ss_orient_rect(r: Rect, axis: ScrollAxis) -> Rect {
         .Vertical => r,
         .Horizontal => Rect { x: r.y, y: r.x, w: r.h, h: r.w },
     }
+}
+
+pub fn scroll_live_probes(bounds: Rect, axis: ScrollAxis) -> Vec<Point> {
+    let probes = scroll_autopilot_probe_points(ss_orient_rect(bounds, axis), .None)
+    if axis is .Horizontal {
+        for i in 0u64..probes.len() {
+            probes[i] = point(probes[i].y, probes[i].x)
+        }
+    }
+    probes
 }
 
 priv fn ss_min_f64(a: f64, b: f64) -> f64 {
@@ -235,21 +249,75 @@ pub fn plan_scroll_capture(
     }
 }
 
-/// Extracts rows `[y_start, y_start + height)` from `src`, optionally repairing floating
-/// right-edge scrollbar thumb pixels using `alt` when the same page row exists at `y + alt_shift`.
-priv fn ss_slice_rows(
+/// Each strip runs from one viewport midpoint to the next. Switch frames
+/// halfway through the usable overlap, away from fixed bars and their shadows.
+priv fn ss_middle_strip(
+    upper: PixelBuffer, lower: PixelBuffer, upper_top: i32, advance: u32,
+    body_top: u32, body_end: u32
+) -> CanvasStrip {
+    let seam = upper.height / 2
+    let join = body_top + advance + (body_end - body_top - advance) / 2
+    let first = ss_min_u32(advance, ss_max_u32(join, seam) - seam)
+    let bpr = upper.width * 4
+    let out = Vec.with_capacity<u8>(bpr.to_u64() * advance.to_u64())
+    ss_append_rows(mut out, upper, seam, first, lower, -advance.to_i32(), body_top, body_end)
+    ss_append_rows(mut out, lower, seam + first - advance, advance - first, upper, advance.to_i32(), body_top, body_end)
+    // The same stationary tile may obscure the alternate row too. Only replace
+    // pixels with content actually visible in the other viewport.
+    if advance >= 4 && body_end > body_top + 64 {
+        // Only the two source intervals and their alternate rows can affect this strip.
+        let radius = ss_max_u32(32, ((advance + 31) / 16) * 16)
+        let scan_top = ss_max_u32(body_top, seam - ss_min_u32(seam, radius))
+        let scan_end = ss_min_u32(body_end, seam + radius)
+        let overlays = detect_floating_overlays(upper, lower, advance.to_i32(), scan_top, scan_end)
+        let occupied: Map<u64, bool> = Map.new()
+        for tile in overlays {
+            let cell = tile.y.to_u64() * upper.width.to_u64() + tile.x.to_u64()
+            occupied.insert(cell, true)
+        }
+        for tile in overlays {
+            let x0 = tile.x.to_u32()
+            for sy in tile.y.to_u32()..(tile.y + tile.h).to_u32() {
+                let from_upper = sy >= seam && sy < seam + first
+                let row = if from_upper { sy } else { sy + advance }
+                if row < seam + (if from_upper { 0 } else { first }) || row >= seam + advance { continue }
+                if row < body_top + advance || row >= body_end { continue }
+                let ay = if from_upper { row - advance } else { row }
+                if ay < scan_top || ay >= scan_end { continue }
+                let tile_y = ay - (ay - scan_top) % tile.h.to_u32()
+                let cell = tile_y.to_u64() * upper.width.to_u64() + x0.to_u64()
+                if occupied.lookup(cell) is .Some(_) { continue }
+                let dst = ((row - seam) * bpr + x0 * 4).to_u64()
+                let src = (ay * (if from_upper { lower.bytes_per_row } else { upper.bytes_per_row }) + x0 * 4).to_u64()
+                for i in 0u64..(tile.w.to_u64() * 4) {
+                    out[dst + i] = if from_upper { lower.data[src + i] } else { upper.data[src + i] }
+                }
+            }
+        }
+    }
+    let pixels = PixelBuffer {
+        width: upper.width,
+        height: advance,
+        bytes_per_row: bpr,
+        color_space: upper.color_space,
+        scale: upper.scale,
+        data: out,
+    }
+    CanvasStrip { y_start: upper_top + seam.to_i32(), height: advance, pixels }
+}
+
+priv fn ss_append_rows(
+    mut out: Vec<u8>,
     src: PixelBuffer,
     y_start: u32,
     height: u32,
-    alt_opt: Option<PixelBuffer>,
+    alt: PixelBuffer,
     alt_shift: i32,
     alt_body_top: u32,
     alt_body_end: u32
-) -> PixelBuffer {
+) {
     let w = src.width
     let bpr = w * 4
-    let total = bpr.to_u64() * height.to_u64()
-    let out = Vec.with_capacity<u8>(total)
     let src_data: [u8] = src.data
     let src_bpr = src.bytes_per_row.to_u64()
     let row_bytes = bpr.to_u64()
@@ -259,40 +327,19 @@ priv fn ss_slice_rows(
     for r in 0u32..height {
         let sy = y_start + r
         let s_off = sy.to_u64() * src_bpr
-        let repair_alt_y: i32 = -1
-        if alt_opt is .Some(alt) {
-            let ay = sy.to_i32() + alt_shift
-            if alt.width == w && zone > 0 && ay >= alt_body_top.to_i32() && ay < alt_body_end.to_i32() && ay < alt.height.to_i32() {
-                if ss_scroller_covered(src, sy, alt, ay.to_u32(), x0) {
-                    repair_alt_y = ay
-                }
+        let ay = sy.to_i32() + alt_shift
+        let repair = zone > 0 && ay >= alt_body_top.to_i32() && ay < alt_body_end.to_i32() && ss_scroller_covered(src, sy, alt, ay.to_u32(), x0)
+        let clean_bytes = if repair { x0.to_u64() * 4 } else { row_bytes }
+        for bx in 0u64..clean_bytes {
+            out.push(if s_off + bx < src_data.len() { src_data[s_off + bx] } else { 0u8 })
+        }
+        if repair {
+            let a_off = ay.to_u64() * alt.bytes_per_row.to_u64()
+            let alt_data: [u8] = alt.data
+            for bx in clean_bytes..row_bytes {
+                out.push(if a_off + bx < alt_data.len() { alt_data[a_off + bx] } else { 0u8 })
             }
         }
-        if repair_alt_y >= 0 {
-            if alt_opt is .Some(alt) {
-                let a_off = repair_alt_y.to_u64() * alt.bytes_per_row.to_u64()
-                let alt_data: [u8] = alt.data
-                let clean_bytes = x0.to_u64() * 4
-                for bx in 0u64..clean_bytes {
-                    out.push(if s_off + bx < src_data.len() { src_data[s_off + bx] } else { 0u8 })
-                }
-                for bx in clean_bytes..row_bytes {
-                    out.push(if a_off + bx < alt_data.len() { alt_data[a_off + bx] } else { 0u8 })
-                }
-            }
-        } else {
-            for bx in 0u64..row_bytes {
-                out.push(if s_off + bx < src_data.len() { src_data[s_off + bx] } else { 0u8 })
-            }
-        }
-    }
-    PixelBuffer {
-        width: w,
-        height,
-        bytes_per_row: bpr,
-        color_space: src.color_space,
-        scale: src.scale,
-        data: out,
     }
 }
 
@@ -324,6 +371,10 @@ priv fn ss_scroller_covered(
     let pb_r = db[pb_off].to_i32()
     let pb_g = db[pb_off + 1].to_i32()
     let pb_b = db[pb_off + 2].to_i32()
+    // A different row just outside the scrollbar may belong to a fixed bar.
+    if ss_abs_i32(pa_r - pb_r) + ss_abs_i32(pa_g - pb_g) + ss_abs_i32(pa_b - pb_b) > 12 {
+        return false
+    }
     let differs = false
     let edges_a: i32 = 0
     let edges_b: i32 = 0
@@ -483,7 +534,7 @@ priv fn ss_page_break_extend(
         pb.sticky_bottom = sticky_bottom
     }
     let body_end = if pb.frame_height > pb.sticky_bottom { pb.frame_height - pb.sticky_bottom } else { 0 }
-    if body_end <= pb.sticky_top {
+    if body_end <= pb.sticky_top || pb.sticky_top > pb.frame_height / 2 || body_end < pb.frame_height / 2 {
         return false
     }
     let body_h = body_end - pb.sticky_top
@@ -492,11 +543,7 @@ priv fn ss_page_break_extend(
         if add == 0 || add > body_h {
             return false
         }
-        let local_y = body_end - add
-        let strip_y = pb.high_top + body_end.to_i32()
-        let alt = pb.high_frame.clone()
-        let strip_buf = ss_slice_rows(frame, local_y, add, .Some(alt), new_top - pb.high_top, pb.sticky_top, body_end)
-        pb.down_strips.push(CanvasStrip { y_start: strip_y, height: add, pixels: strip_buf })
+        pb.down_strips.push(ss_middle_strip(pb.high_frame, frame, pb.high_top, add, pb.sticky_top, body_end))
         pb.high_top = new_top
         pb.high_frame = frame
         pb.confirmed_moves += 1
@@ -506,11 +553,7 @@ priv fn ss_page_break_extend(
         if add == 0 || add > body_h {
             return false
         }
-        let local_y = pb.sticky_top
-        let strip_y = pb.low_top + pb.sticky_top.to_i32() - add.to_i32()
-        let alt = pb.low_frame.clone()
-        let strip_buf = ss_slice_rows(frame, local_y, add, .Some(alt), new_top - pb.low_top, pb.sticky_top, body_end)
-        pb.up_strips.push(CanvasStrip { y_start: strip_y, height: add, pixels: strip_buf })
+        pb.up_strips.push(ss_middle_strip(frame, pb.low_frame, new_top, add, pb.sticky_top, body_end))
         pb.low_top = new_top
         pb.low_frame = frame
         pb.confirmed_moves += 1
@@ -572,7 +615,7 @@ pub fn scroll_canvas_extend(
         c.sticky_bottom
     }
     let body_end = if c.frame_height > next_sticky_bottom { c.frame_height - next_sticky_bottom } else { 0 }
-    if body_end <= next_sticky_top {
+    if body_end <= next_sticky_top || next_sticky_top > c.frame_height / 2 || body_end < c.frame_height / 2 {
         return false
     }
     let body_h = body_end - next_sticky_top
@@ -582,10 +625,15 @@ pub fn scroll_canvas_extend(
         return false
     }
 
+    let previous = if above {
+        std.mem.replace(mut c.low_frame, frame.clone())
+    } else {
+        std.mem.replace(mut c.high_frame, frame.clone())
+    }
     let rec = CanvasUndoRecord {
         was_above: above,
         prev_edge_top: if above { c.low_top } else { c.high_top },
-        prev_edge_frame: if above { c.low_frame.clone() } else { c.high_frame.clone() },
+        prev_edge_frame: previous,
         prev_sticky_top: c.sticky_top,
         prev_sticky_bottom: c.sticky_bottom,
         prev_strip_count: if above { c.up_strips.len() } else { c.down_strips.len() },
@@ -598,36 +646,56 @@ pub fn scroll_canvas_extend(
     c.sticky_bottom = next_sticky_bottom
 
     if above {
-        let local_y = c.sticky_top
-        let strip_y = c.low_top + c.sticky_top.to_i32() - add.to_i32()
-        let alt = c.low_frame.clone()
-        let strip_buf = ss_slice_rows(frame, local_y, add, .Some(alt), new_top - c.low_top, c.sticky_top, body_end)
-        c.up_strips.push(CanvasStrip { y_start: strip_y, height: add, pixels: strip_buf })
+        c.up_strips.push(ss_middle_strip(frame, rec.prev_edge_frame, new_top, add, c.sticky_top, body_end))
         c.low_top = new_top
-        c.low_frame = frame.clone()
         c.low_reached = false
     } else {
-        let local_y = body_end - add
-        let strip_y = c.high_top + body_end.to_i32()
-        let alt = c.high_frame.clone()
-        let strip_buf = ss_slice_rows(frame, local_y, add, .Some(alt), new_top - c.high_top, c.sticky_top, body_end)
-        c.down_strips.push(CanvasStrip { y_start: strip_y, height: add, pixels: strip_buf })
+        c.down_strips.push(ss_middle_strip(rec.prev_edge_frame, frame, c.high_top, add, c.sticky_top, body_end))
         c.high_top = new_top
-        c.high_frame = frame.clone()
         c.high_reached = false
     }
 
     c.started = true
-    c.undo_stack.push(rec)
-    if c.undo_stack.len() > SCROLL_MAX_UNDO_STEPS {
-        // Drop oldest undo record while preserving order.
-        let trimmed = Vec.with_capacity<CanvasUndoRecord>(SCROLL_MAX_UNDO_STEPS)
-        let drop_n = c.undo_stack.len() - SCROLL_MAX_UNDO_STEPS
-        for i in drop_n..c.undo_stack.len() {
-            trimmed.push(c.undo_stack[i].clone())
-        }
-        c.undo_stack = trimmed
+    // Always keep the newest record, even when one frame exceeds the budget.
+    let bytes = rec.prev_edge_frame.data.len()
+    for i in 0u64..c.undo_stack.len() {
+        bytes += c.undo_stack[i].prev_edge_frame.bytes_per_row.to_u64() * c.frame_height.to_u64()
     }
+    while !c.undo_stack.is_empty() && (c.undo_stack.len() >= SCROLL_MAX_UNDO_STEPS || bytes > SCROLL_UNDO_BYTES) {
+        bytes -= c.undo_stack[0].prev_edge_frame.bytes_per_row.to_u64() * c.frame_height.to_u64()
+        let _ = c.undo_stack.try_remove(0u64)
+    }
+    c.undo_stack.push(rec)
+    true
+}
+
+/// Live capture persists each new strip and its undo frame before the next sample.
+pub fn scroll_take_extension(mut c: ScrollPageCanvas, pressure: bool) -> (Vec<u8>, Vec<u8>, u64) {
+    if pressure {
+        while c.undo_stack.len() > 1u64 { let _ = c.undo_stack.try_remove(0u64) }
+    }
+    let count = c.undo_stack.len()
+    let last = count - 1u64
+    let above = c.undo_stack[last].was_above
+    let index = c.undo_stack[last].prev_strip_count
+    let pixels = if above {
+        std.mem.take(mut c.up_strips[index].pixels.data)
+    } else {
+        std.mem.take(mut c.down_strips[index].pixels.data)
+    }
+    (pixels, std.mem.take(mut c.undo_stack[last].prev_edge_frame.data), count)
+}
+
+pub fn scroll_restore_undo_pixels(mut c: ScrollPageCanvas, move data: Vec<u8>) {
+    let last = c.undo_stack.len() - 1u64
+    c.undo_stack[last].prev_edge_frame.data = data
+}
+
+/// Cancel only the unsaved live strip. Its edge is restored by the host before
+/// the worker releases the remaining undo files to make space for export.
+pub fn scroll_cancel_extension(mut c: ScrollPageCanvas) -> bool {
+    if !undo_last_strip(mut c) { return false }
+    c.undo_stack.truncate(0u64)
     true
 }
 
@@ -669,15 +737,18 @@ priv fn ss_compose_segment_body(
     frame_height: u32,
     sticky_top: u32,
     sticky_bottom: u32,
-    base_frame: PixelBuffer,
+    low_frame: PixelBuffer,
+    high_frame: PixelBuffer,
+    high_top: i32,
     up_strips: Vec<CanvasStrip>,
     down_strips: Vec<CanvasStrip>
 ) {
     let body_end = if frame_height > sticky_bottom { frame_height - sticky_bottom } else { 0 }
-    let body_h = if body_end > sticky_top { body_end - sticky_top } else { 0 }
-    // Base frame body at page y = sticky_top .. body_end.
-    let base_dst_y = origin_y + (sticky_top.to_i32() - (low_top + sticky_top.to_i32()))
-    ss_blit_rows(mut out, bpr, base_dst_y, base_frame, sticky_top, body_h, total_h)
+    let seam = frame_height / 2
+    let head = seam - sticky_top
+    let tail_y = origin_y + head.to_i32() + high_top - low_top
+    ss_blit_rows(mut out, bpr, origin_y, low_frame, sticky_top, head, total_h)
+    ss_blit_rows(mut out, bpr, tail_y, high_frame, seam, body_end - seam, total_h)
     // Upward strips.
     for st in up_strips {
         let dy = origin_y + (st.y_start - (low_top + sticky_top.to_i32()))
@@ -738,7 +809,7 @@ pub fn compose_canvas(c: ScrollPageCanvas) -> PixelBuffer {
             ss_compose_segment_body(
                 mut out, bpr, total_h, cursor,
                 pb.low_top, pb.frame_height, pb.sticky_top, pb.sticky_bottom,
-                pb.base_frame, pb.up_strips, pb.down_strips
+                pb.low_frame, pb.high_frame, pb.high_top, pb.up_strips, pb.down_strips
             )
             cursor += pb_body.to_i32()
             ss_fill_separator(mut out, w, bpr, cursor, pb.separator_px, total_h)
@@ -755,7 +826,7 @@ pub fn compose_canvas(c: ScrollPageCanvas) -> PixelBuffer {
     ss_compose_segment_body(
         mut out, bpr, total_h, cursor,
         c.low_top, c.frame_height, c.sticky_top, c.sticky_bottom,
-        c.base_frame, c.up_strips, c.down_strips
+        c.low_frame, c.high_frame, c.high_top, c.up_strips, c.down_strips
     )
     if main_body_h > 0 {
         cursor += main_body_h
@@ -771,7 +842,7 @@ pub fn compose_canvas(c: ScrollPageCanvas) -> PixelBuffer {
             ss_compose_segment_body(
                 mut out, bpr, total_h, cursor,
                 pb.low_top, pb.frame_height, pb.sticky_top, pb.sticky_bottom,
-                pb.base_frame, pb.up_strips, pb.down_strips
+                pb.low_frame, pb.high_frame, pb.high_top, pb.up_strips, pb.down_strips
             )
             cursor += pb_body.to_i32()
         }
@@ -800,6 +871,7 @@ pub fn scroll_stitcher_new(max_height_px: u32) -> ScrollStitcher {
     let cap = if max_height_px < 128 { 128 } else { max_height_px }
     ScrollStitcher {
         max_height_px: cap,
+        allow_page_breaks: true,
         canvas: .None,
         current_top: 0,
         locked: false,
@@ -831,6 +903,32 @@ priv fn ss_try_match_reference(
         direction: 0,
     }
     find_row_displacement(anchor_digest, curr_digest, anchor_buf, curr_buf, search)
+}
+
+/// A paused automatic capture can back up until the last valid overlap returns.
+pub fn scroll_live_feedback(mut pilot: ScrollAutoPilot, outcome: StitchOutcome, was_lost: bool, now: f64, viewport: i32) -> bool {
+    if outcome is .LimitReached { return false }
+    let dy = match outcome {
+        .Extended { dy } => dy,
+        .ScrolledBack { dy } => dy,
+        _ => 0i32,
+    }
+    if outcome is .Desynced || outcome is .Ambiguous {
+        scroll_autopilot_note(mut pilot, .Lost, now, 0i32, viewport)
+    } else if was_lost {
+        scroll_autopilot_note(mut pilot, .Realigned, now, dy, viewport)
+    } else if dy != 0i32 {
+        scroll_autopilot_note(mut pilot, .Moved, now, dy, viewport)
+    }
+    !scroll_autopilot_should_yield(pilot)
+}
+
+/// Live capture reuses the stitcher's last matched frame instead of keeping another full-resolution copy.
+pub fn scroll_live_push_frame(mut s: ScrollStitcher, frame: PixelBuffer, active: bool) -> StitchOutcome {
+    if !active && s.locked && s.last_frame is .Some(prev) {
+        if detect_animated_inset_panel(prev, frame, 0u32, frame.height) is .Some(_) { return .NoMove }
+    }
+    push_frame(mut s, frame)
 }
 
 /// Feeds one sequential frame into `ScrollStitcher` and returns the stitch outcome.
@@ -903,7 +1001,9 @@ pub fn push_frame(mut s: ScrollStitcher, frame: PixelBuffer) -> StitchOutcome {
         let res = ss_try_match_reference(ld, lf, digest, frame, c.sticky_top, c.sticky_bottom)
         match res.status {
             .NoMove => {
-                if s.locked {
+                if s.locked || !s.allow_page_breaks {
+                    // A continuous capture keeps the last good frame across a miss.
+                    s.locked = true
                     saw_nomove = true
                 }
             }
@@ -925,10 +1025,10 @@ pub fn push_frame(mut s: ScrollStitcher, frame: PixelBuffer) -> StitchOutcome {
 
     // If last_frame didn't lock (e.g., jumped across origin or recovered from brief miss),
     // try matching against base (0), low edge, and high edge.
-    if matched_top.is_none() && !saw_ambiguous {
-        if s.base_digest is .Some(bd) {
+    if matched_top.is_none() {
+        if s.current_top != 0 && s.base_digest is .Some(bd) {
             let r0 = ss_try_match_reference(bd, c.base_frame, digest, frame, c.sticky_top, c.sticky_bottom)
-            if r0.status is .Found {
+            if !saw_ambiguous && r0.status is .Found {
                 matched_top = .Some(r0.dy)
                 matched_res = .Some(r0)
             } else if r0.status is .NoMove {
@@ -936,19 +1036,19 @@ pub fn push_frame(mut s: ScrollStitcher, frame: PixelBuffer) -> StitchOutcome {
                 matched_res = .Some(r0)
             }
         }
-        if matched_top.is_none() && c.low_top != 0 {
+        if matched_top.is_none() && c.low_top != 0 && c.low_top != s.current_top {
             if s.low_digest is .Some(ld) {
                 let rl = ss_try_match_reference(ld, c.low_frame, digest, frame, c.sticky_top, c.sticky_bottom)
-                if rl.status is .Found {
+                if (!saw_ambiguous && rl.status is .Found) || rl.status is .NoMove {
                     matched_top = .Some(c.low_top + rl.dy)
                     matched_res = .Some(rl)
                 }
             }
         }
-        if matched_top.is_none() && c.high_top != 0 {
+        if matched_top.is_none() && c.high_top != 0 && c.high_top != s.current_top {
             if s.high_digest is .Some(hd) {
                 let rh = ss_try_match_reference(hd, c.high_frame, digest, frame, c.sticky_top, c.sticky_bottom)
-                if rh.status is .Found {
+                if (!saw_ambiguous && rh.status is .Found) || rh.status is .NoMove {
                     matched_top = .Some(c.high_top + rh.dy)
                     matched_res = .Some(rh)
                 }
@@ -970,7 +1070,7 @@ pub fn push_frame(mut s: ScrollStitcher, frame: PixelBuffer) -> StitchOutcome {
                 let add_px = ss_abs_i32(signed_ext).to_u32()
                 if scroll_canvas_total_height(c) + add_px > s.max_height_px {
                     s.canvas = .Some(c)
-                    return .NoMove
+                    return .LimitReached
                 }
                 let st_top = res.margins.sticky_top
                 let st_bot = res.margins.sticky_bottom
@@ -1010,12 +1110,17 @@ pub fn push_frame(mut s: ScrollStitcher, frame: PixelBuffer) -> StitchOutcome {
     }
 
     if saw_ambiguous {
+        s.locked = false
         s.canvas = .Some(c)
         return .Ambiguous
     }
 
     // 3. Lost overlap with main canvas -> advance or start a PageBreakCandidate!
     s.locked = false
+    if !s.allow_page_breaks {
+        s.canvas = .Some(c)
+        return .Desynced
+    }
     let prev_cand = std.mem.replace(mut s.candidate_break, .None)
     if prev_cand is .Some(cand) {
         let res = ss_try_match_reference(

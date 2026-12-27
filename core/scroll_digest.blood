@@ -708,6 +708,27 @@ priv fn sd_verify_stroke_motion(
     matched_strokes >= 3 && moved_strokes >= 2
 }
 
+// A video or floating panel can dominate the average error. Count only textured
+// rows where a majority of active bands agree and several actually moved.
+priv fn sd_motion_votes(a: ScrollFrameDigest, b: ScrollFrameDigest, top: i32, bottom: i32, dy: i32, active: u16) -> i32 {
+    if dy == 0 { return 0 }
+    let lo = sd_max_i32(top, top - dy)
+    let hi = sd_min_i32(bottom, bottom - dy)
+    let count = std.u16.popcount(active)
+    let votes = 0i32
+    for y in lo..hi {
+        let ref = a.rows[(y + dy).to_u64()]
+        let curr = b.rows[y.to_u64()]
+        let aligned = active & ~row_changed_bands(ref, curr, 3)
+        if std.u16.popcount(aligned) * 2 <= count { continue }
+        let moving = aligned & row_changed_bands(a.rows[y.to_u64()], curr, 12)
+        if std.u16.popcount(moving) >= 4 && row_has_texture(curr, moving) && row_has_texture(ref, moving) {
+            votes += 1
+        }
+    }
+    if votes >= 8 && votes * 5 >= hi - lo { votes } else { 0 }
+}
+
 /// Searches vertical displacement `dy` between `anchor` and `curr` (`curr.top = anchor.top + dy`).
 /// Rejects periodic patterns via best-vs-runner-up valley ratio (`runner >= best * 1.5 + 1.0`),
 /// verifies stroke-bearing overlap motion, and computes top/bottom unfollowed margins.
@@ -934,6 +955,24 @@ pub fn find_row_displacement(
         }
     }
 
+    if active_cnt >= 6 && best.is_finite() {
+        let votes = 0i32
+        let next_votes = 0i32
+        for candidate in refined_shifts {
+            let n = sd_motion_votes(anchor, curr, top.to_i32(), bottom.to_i32(), candidate, active)
+            if n > votes {
+                next_votes = votes
+                votes = n
+                selected = candidate
+            } else if n > next_votes { next_votes = n }
+        }
+        if votes > 2 * next_votes {
+            return RowSearchResult {
+                status: .Found, dy: selected, best_score: best, runner_score: runner,
+                active_mask: active, margins, unfollowed_top: 0, unfollowed_bottom: 0,
+            }
+        }
+    }
     RowSearchResult {
         status: .Missing,
         dy: 0,

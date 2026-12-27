@@ -846,25 +846,42 @@ pub fn ocr_format_table_markdown(items: Vec<OcrLineObservation>) -> Option<str> 
     if rows.len() < 2u64 {
         return .None
     }
-    let multi_col_rows: u64 = 0u64
-    let max_cols: u64 = 0u64
-    for r in 0..rows.len() {
-        let count = rows[r].len()
-        if count >= 2u64 { multi_col_rows += 1u64 }
-        if count > max_cols { max_cols = count }
-    }
-    if multi_col_rows < 2u64 || max_cols < 2u64 {
-        return .None
+    // Terminal output frequently splits a few long lines. Require a repeated grid
+    // with a shared empty gutter and consistent left, center or right alignment.
+    let max_cols = rows[0].len()
+    if max_cols < 2 || max_cols > 32 { return .None }
+    let prior_edge = 0.0
+    for c in 0..max_cols {
+        let first = rows[0][c].box_norm
+        let left = 1.0
+        let right = 0.0
+        let align_left = true
+        let align_right = true
+        let align_center = true
+        for r in 0..rows.len() {
+            if rows[r].len() != max_cols { return .None }
+            let content = rows[r][c].text
+            if content.starts_with("♥") || content.starts_with("●") || content.starts_with("$ ") || content.starts_with("❯") || content == "|" || content.contains(" => ") || content.contains(" = ") {
+                return .None
+            }
+            let box = rows[r][c].box_norm
+            if box.w <= 0.0 || box.h <= 0.0 { return .None }
+            if box.x < left { left = box.x }
+            if box.x + box.w > right { right = box.x + box.w }
+            let delta = box.x - first.x
+            if delta.abs() > 0.025 { align_left = false }
+            if (delta + box.w - first.w).abs() > 0.025 { align_right = false }
+            if (delta + (box.w - first.w) * 0.5).abs() > 0.025 { align_center = false }
+        }
+        if !align_left && !align_right && !align_center { return .None }
+        if c > 0 && left - prior_edge < 0.025 { return .None }
+        prior_edge = right
     }
     let out = std.bytes.Bytes.new()
     for r in 0..rows.len() {
         out.push_str("|")
         for c in 0..max_cols {
-            let cell = if c < rows[r].len() {
-                ocr_sanitize_line(rows[r][c].text).replace("|", "\\|")
-            } else {
-                ""
-            }
+            let cell = ocr_sanitize_line(rows[r][c].text).replace("|", "\\|")
             out.push_str(" $cell |")
         }
         out.push_str("\n")

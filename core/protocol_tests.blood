@@ -241,6 +241,10 @@ test "AppConfig JSON round-trip and Localization formatting with pluralization" 
 
     let decoded = decode_app_config(encoded)?
     assert decoded == cfg
+    let legacy = encoded.replace("\"capture_preferences\":null,", "")
+    assert !legacy.contains("capture_preferences")
+    assert decode_app_config(legacy)? == cfg
+    assert encoded.contains("\"interface_language\":\"ZhHans\"")
 
     assert localize("capture.area", .ZhHans) == "区域截图"
     assert localize("capture.area", .ZhHant) == "區域截圖"

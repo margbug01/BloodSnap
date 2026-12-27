@@ -1,6 +1,21 @@
 #!/bin/bash
 set -euo pipefail
 
+# Shared with install.sh. codesign numbers the leaf certificate first.
+leaf_sha1() (
+    cert_dir=$(mktemp -d "${TMPDIR:-/tmp}/myss-cert.XXXXXX") || exit 1
+    trap 'rm -rf "$cert_dir"' EXIT
+    if ! codesign -d --extract-certificates="$cert_dir/cert" "$1" || [ ! -s "$cert_dir/cert0" ]; then
+        echo "ERROR: Cannot read the signing certificate from $1. To replace it explicitly, set MYSS_SIGN_IDENTITY and run install.sh --rebuild." >&2
+        exit 1
+    fi
+    shasum -a 1 "$cert_dir/cert0" | awk '{print toupper($1)}'
+)
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
 
@@ -14,6 +29,21 @@ BIN_PATH="$APP_DIR/Contents/MacOS/$APP_NAME"
 PLIST_PATH="$APP_DIR/Contents/Info.plist"
 ENTITLEMENTS="$ROOT/Resources/MySs.entitlements"
 SIZE_LIMIT_KB=3686
+
+SIGN_ID="${MYSS_SIGN_IDENTITY:-}"
+INSTALLED_APP="${MYSS_INSTALLED_APP:-/Applications/MySs.app}"
+if [ -z "$SIGN_ID" ]; then
+    if [ -e "$INSTALLED_APP" ]; then
+        SIGN_ID=$(leaf_sha1 "$INSTALLED_APP")
+        if ! security find-identity -p codesigning | awk -v id="$SIGN_ID" '$2 == id { found=1 } END { exit !found }'; then
+            echo "ERROR: Signing identity for $INSTALLED_APP is unavailable. Restore its certificate and private key or set MYSS_SIGN_IDENTITY." >&2
+            exit 1
+        fi
+    else
+        SIGN_ID="-"
+        echo "==> No installed MySs found. Using ad hoc signing for the first build."
+    fi
+fi
 
 if [ "$ARCH" = "x86_64" ]; then
     TARGET="macos-x64"
@@ -32,6 +62,12 @@ MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}" \
 
 strip -x "$BIN_PATH" || true
 chmod +x "$BIN_PATH"
+
+# Keep the Swift-only Apple Translation runtime out of the menu bar process.
+HELPER="$APP_DIR/Contents/Helpers/MySsTranslate"
+mkdir -p "$(dirname "$HELPER")"
+MACOSX_DEPLOYMENT_TARGET=14.4 swiftc -parse-as-library -Osize "$ROOT/mac/Translate.swift" -o "$HELPER"
+codesign --force --options runtime --sign "$SIGN_ID" "$HELPER"
 
 echo "==> Generating AppIcon.icns (pure C/CoreGraphics)"
 bash "$ROOT/scripts/generate-icon.sh" "$APP_DIR/Contents/Resources/AppIcon.icns"
@@ -98,7 +134,6 @@ fi
 echo "    OK: 0 unaudited Blood TLS/crypto symbols"
 
 echo "==> Signing $APP_DIR (Hardened Runtime)"
-SIGN_ID="${MYSS_SIGN_IDENTITY:--}"
 codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 

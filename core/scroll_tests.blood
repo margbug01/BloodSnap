@@ -261,6 +261,197 @@ test "periodic repeating pattern is rejected as Ambiguous" {
     assert out.height == 120
 }
 
+test "scroll small steps across repeating text rows and blank spaces preserves thin fixed bars" {
+    let doc = st_make_periodic(240, 520, 0)
+    for line in 0u32..26u32 {
+        let x = 20 + (line * 37) % 130
+        for y in 0u32..8u32 {
+            for dx in 0u32..32u32 {
+                assert set_pixel(mut doc, x + dx, line * 20 + y, rgba(42, 63, 80, 255))
+            }
+        }
+    }
+    let s = scroll_stitcher_new(4000)
+    assert s.push_frame(st_viewport_from_doc(doc, 100, 240, 7, 6)) == .Initial
+    for i in 1u32..21u32 {
+        assert s.push_frame(st_viewport_from_doc(doc, 100 + i * 3, 240, 7, 6)) == .Extended { dy: 3 }
+    }
+    let expected = st_viewport_from_doc(doc, 100, 300, 7, 6)
+    assert s.export_image() == expected
+}
+
+test "scroll large shifts in both directions preserve thin fixed bars" {
+    let doc = st_make_virtual_doc(160, 480)
+    let s = scroll_stitcher_new(4000)
+    assert s.push_frame(st_viewport_from_doc(doc, 120, 160, 6, 5)) == .Initial
+    assert s.push_frame(st_viewport_from_doc(doc, 220, 160, 6, 5)) == .Extended { dy: 100 }
+    assert s.push_frame(st_viewport_from_doc(doc, 120, 160, 6, 5)) == .ScrolledBack { dy: -100 }
+    assert s.push_frame(st_viewport_from_doc(doc, 20, 160, 6, 5)) == .Extended { dy: -100 }
+    assert s.export_image() == st_viewport_from_doc(doc, 20, 360, 6, 5)
+}
+
+test "scroll without page breaks recovers after skipped content without inserting a separator" {
+    let doc = st_make_virtual_doc(160, 600)
+    let s = scroll_stitcher_new(4000)
+    s.allow_page_breaks = false
+    assert s.push_frame(st_viewport_from_doc(doc, 0, 120, 0, 0)) == .Initial
+    for i in 0u32..3u32 {
+        assert s.push_frame(st_viewport_from_doc(doc, 300 + i * 25, 120, 0, 0)) == .Desynced
+    }
+    assert s.push_frame(st_viewport_from_doc(doc, 45, 120, 0, 0)) == .Extended { dy: 45 }
+    assert s.export_image() == st_viewport_from_doc(doc, 0, 165, 0, 0)
+}
+
+test "scroll live horizontal rollback relocks and resumes at a smaller step" {
+    let p = scroll_autopilot_new(400i32, 2.0, 1i32, .Horizontal, .Forward, false)
+    let probes = scroll_live_probes(rect(10.0, 20.0, 80.0, 400.0), .Horizontal)
+    assert probes.len() == 3 && probes[1].y < probes[0].y && probes[2].y > probes[0].y
+    let .Scroll(first) = scroll_autopilot_next(mut p, 0.0, 400i32) else { assert false; return }
+    assert scroll_autopilot_wheel_deltas(p, first) == (-10i32, 0i32)
+    assert scroll_live_feedback(mut p, .Ambiguous, false, 10.0, 400i32)
+    assert scroll_live_feedback(mut p, .Desynced, true, 200.0, 400i32)
+    assert scroll_autopilot_next(mut p, 820.0, 400i32) == .Wait
+    assert scroll_autopilot_next(mut p, 840.0, 400i32) == .Scroll(-7i32)
+    let quota = p.quota
+    assert scroll_live_feedback(mut p, .NoMove, true, 855.0, 400i32)
+    assert p.quota < quota && scroll_autopilot_next(mut p, 860.0, 400i32) == .Scroll(10i32)
+    assert !scroll_live_feedback(mut p, .LimitReached, false, 880.0, 400i32)
+}
+
+test "scroll live relocks on the exact opposite edge after a missed jump" {
+    let doc = st_make_virtual_doc(160, 1000)
+    let s = scroll_stitcher_new(4000)
+    s.allow_page_breaks = false
+    for y in 0u32..5u32 {
+        let _ = scroll_live_push_frame(mut s, st_viewport_from_doc(doc, y * 60, 120, 0, 0), true)
+    }
+    assert scroll_live_push_frame(mut s, st_viewport_from_doc(doc, 0, 120, 0, 0), true) == .ScrolledBack { dy: -240 }
+    assert scroll_live_push_frame(mut s, st_viewport_from_doc(doc, 700, 120, 0, 0), true) == .Desynced
+    assert scroll_live_push_frame(mut s, st_viewport_from_doc(doc, 240, 120, 0, 0), true) == .ScrolledBack { dy: 240 }
+    assert scroll_live_push_frame(mut s, st_viewport_from_doc(doc, 290, 120, 0, 0), true) == .Extended { dy: 50 }
+    assert s.export_image() == st_viewport_from_doc(doc, 0, 410, 0, 0)
+}
+
+test "scroll live ignores a playing inset and repairs a stationary button in the overlap" {
+    let doc = st_make_virtual_doc(256, 420)
+    let a = st_viewport_from_doc(doc, 0, 192, 0, 0)
+    let b = st_viewport_from_doc(doc, 64, 192, 0, 0)
+    for y in 0u32..192u32 {
+        for x in 0u32..88u32 {
+            let _ = set_pixel(mut a, x, y, rgba(245, 25, 25, 255))
+            let _ = set_pixel(mut b, x, y, rgba(25, 35, 245, 255))
+        }
+    }
+    for y in 96u32..128u32 {
+        for x in 160u32..192u32 {
+            let color = if x % 2 == 0 { rgba(20, 30, 40, 255) } else { rgba(240, 250, 255, 255) }
+            let _ = set_pixel(mut a, x, y, color)
+            let _ = set_pixel(mut b, x, y, color)
+        }
+    }
+    let s = scroll_stitcher_new(4000)
+    s.allow_page_breaks = false
+    assert scroll_live_push_frame(mut s, a, true) == .Initial
+    assert scroll_live_push_frame(mut s, b, true) == .Extended { dy: 64 }
+    let result = s.export_image()
+    for y in 96u32..128u32 {
+        for x in 160u32..192u32 { assert pixel_at(result, x, y) == pixel_at(doc, x, y) }
+    }
+}
+
+test "scroll live output preserves fixed bars at the export limit and allows smaller moves" {
+    let doc = st_make_virtual_doc(160, 480)
+    let s = scroll_stitcher_new(200)
+    s.allow_page_breaks = false
+    assert scroll_live_push_frame(mut s, st_viewport_from_doc(doc, 120, 160, 6, 5), false) == .Initial
+    assert scroll_live_push_frame(mut s, st_viewport_from_doc(doc, 180, 160, 6, 5), true) == .LimitReached
+    assert scroll_live_push_frame(mut s, st_viewport_from_doc(doc, 160, 160, 6, 5), true) == .Extended { dy: 40 }
+    let bounds = rect(0.0, 0.0, 160.0, 160.0)
+    let plan = plan_scroll_capture(bounds, bounds, 1.0, .Vertical)
+    let .Some(canvas) = s.canvas else { assert false; return }
+    assert scroll_selection_image(canvas, plan, false) == st_viewport_from_doc(doc, 120, 200, 6, 5)
+}
+
+test "scroll live preview samples the continuous bidirectional export after undo" {
+    let doc = st_make_virtual_doc(525, 1100)
+    let c = scroll_canvas_new(st_viewport_from_doc(doc, 240, 351, 6, 5))
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 429, 351, 6, 5), 189, 6, 5)
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 97, 351, 6, 5), -143, 6, 5)
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 17, 351, 6, 5), -223, 6, 5)
+    assert c.undo_last_strip()
+    let full = compose_canvas(c)
+    let small = scroll_live_preview(c)
+    assert small.width == 263 && small.height == 342
+    for y in 0u32..small.height {
+        for x in 0u32..small.width {
+            assert pixel_at(small, x, y) == pixel_at(full, x * 2, y * 2)
+        }
+    }
+}
+
+test "scroll short selection omits borrowed context on both axes after bidirectional moves" {
+    let doc = st_make_virtual_doc(128, 420)
+    let c = scroll_canvas_new(st_viewport_from_doc(doc, 80, 220, 6, 5))
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 135, 220, 6, 5), 55, 6, 5)
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 39, 220, 6, 5), -41, 6, 5)
+    let plan = plan_scroll_capture(rect(120.0, 0.0, 40.0, 128.0), rect(0.0, 0.0, 220.0, 128.0), 1.0, .Horizontal)
+    assert plan.expanded && plan.total_length_px == c.frame_height
+    let horizontal = scroll_selection_image(c, plan, false)
+    assert horizontal.width == 136 && horizontal.height == 128
+    assert horizontal == scroll_selection_image(c, plan, true)
+    plan.axis = .Vertical
+    let vertical = scroll_selection_image(c, plan, false)
+    let full = compose_canvas(c)
+    for x in 0u32..136u32 {
+        for y in 0u32..128u32 {
+            assert pixel_at(horizontal, x, y) == pixel_at(full, y, x + 120)
+            assert pixel_at(vertical, y, x) == pixel_at(horizontal, x, y)
+        }
+    }
+}
+
+test "scroll failed disk append preserves the last complete canvas for export" {
+    let doc = st_make_virtual_doc(128, 420)
+    let first = st_viewport_from_doc(doc, 80, 220, 6, 5)
+    let c = scroll_canvas_new(first)
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 135, 220, 6, 5), 55, 6, 5)
+    let saved = compose_canvas(c)
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 39, 220, 6, 5), -41, 6, 5)
+    let (_, edge, _) = scroll_take_extension(mut c, false)
+    scroll_restore_undo_pixels(mut c, move edge)
+    assert scroll_cancel_extension(mut c)
+    assert compose_canvas(c) == saved && !scroll_canvas_can_undo(c)
+}
+
+test "scroll disk undo retains the newest edge under pressure and can extend again" {
+    let doc = st_make_virtual_doc(128, 420)
+    let first = st_viewport_from_doc(doc, 80, 220, 6, 5)
+    let c = scroll_canvas_new(first)
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 135, 220, 6, 5), 55, 6, 5)
+    let (down, previous, keep) = scroll_take_extension(mut c, false)
+    assert down.len() == 55 * 128 * 4 && previous == first.data && keep == 1
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 39, 220, 6, 5), -41, 6, 5)
+    let (up, edge, retained) = scroll_take_extension(mut c, true)
+    assert up.len() == 41 * 128 * 4 && retained == 1
+    scroll_restore_undo_pixels(mut c, move edge)
+    assert c.undo_last_strip() && c.low_frame == first && !c.undo_last_strip()
+    assert scroll_canvas_extend(mut c, st_viewport_from_doc(doc, 50, 220, 6, 5), -30, 6, 5)
+    assert scroll_canvas_total_height(c) == 305
+}
+
+test "scroll undo keeps the newest full resolution frames within budget" {
+    let frame = pixel_buffer_blank(2048, 1080, rgba(255, 255, 255, 255), 2.0)
+    let c = scroll_canvas_new(frame)
+    for i in 1i32..5i32 {
+        assert scroll_canvas_extend(mut c, frame, i * 10, 0, 0)
+    }
+    assert c.undo_last_strip()
+    assert c.undo_last_strip()
+    assert c.undo_last_strip()
+    assert !c.undo_last_strip()
+    assert scroll_canvas_total_height(c) == 1090
+}
+
 test "strip undo restores exact previous height and pixels" {
     let doc = st_make_virtual_doc(160, 260)
     let s = scroll_stitcher_new(4000)
