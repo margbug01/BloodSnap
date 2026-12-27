@@ -1,0 +1,235 @@
+/// Unit tests for `core/annotation.blood` and `core/document.blood`:
+/// all 12 annotation tools, hit-testing, handle resizing, segmented eraser,
+/// 100-step undo/redo eviction, and flat 12-f64 command serialization.
+namespace myss_core
+
+test "all 12 annotation tools construct, compute bounds, hit-test, and move" {
+    let style = annotation_style_default()
+    let filled_style = AnnotationStyle { fill_style: .Filled, ..style }
+
+    let r_ann = annotation_new_box(1u64, .Rect, rect(10.0, 20.0, 100.0, 60.0), style)
+    let e_ann = annotation_new_box(2u64, .Ellipse, rect(10.0, 20.0, 100.0, 60.0), filled_style)
+    let a_ann = annotation_new_segment(3u64, .Arrow, point(0.0, 0.0), point(100.0, 0.0), style)
+    let l_ann = annotation_new_segment(4u64, .Line, point(0.0, 50.0), point(80.0, 50.0), style)
+    let pen_pts: Vec<Point> = [point(10.0, 10.0), point(40.0, 10.0), point(40.0, 40.0)]
+    let p_ann = annotation_new_stroke(5u64, .Pen, pen_pts, style)
+    let m_ann = annotation_new_stroke(6u64, .Marker, pen_pts, style)
+    let t_ann = annotation_new_text(7u64, point(30.0, 40.0), size(90.0, 28.0), "Hello", style)
+    let c_ann = annotation_new_counter(8u64, point(120.0, 120.0), 1u32, style)
+    let mos_ann = annotation_new_box(9u64, .Mosaic, rect(200.0, 10.0, 50.0, 40.0), style)
+    let blr_ann = annotation_new_box(10u64, .Blur, rect(200.0, 60.0, 50.0, 40.0), style)
+    let spt_ann = annotation_new_box(11u64, .Spotlight, rect(200.0, 110.0, 50.0, 40.0), style)
+    let crp_ann = annotation_new_box(12u64, .Crop, rect(5.0, 5.0, 300.0, 200.0), style)
+
+    assert !annotation_is_trivial(r_ann)
+    assert !annotation_is_trivial(e_ann)
+    assert !annotation_is_trivial(a_ann)
+    assert !annotation_is_trivial(l_ann)
+    assert !annotation_is_trivial(p_ann)
+    assert !annotation_is_trivial(m_ann)
+    assert !annotation_is_trivial(t_ann)
+    assert !annotation_is_trivial(c_ann)
+    assert !annotation_is_trivial(mos_ann)
+    assert !annotation_is_trivial(blr_ann)
+    assert !annotation_is_trivial(spt_ann)
+    assert !annotation_is_trivial(crp_ann)
+
+    // Hollow rect hits border, misses hollow center.
+    assert annotation_hit_test(r_ann, point(10.0, 50.0), 5.0)
+    assert !annotation_hit_test(r_ann, point(60.0, 50.0), 5.0)
+
+    // Filled ellipse hits center, misses outside corner.
+    assert annotation_hit_test(e_ann, point(60.0, 50.0), 4.0)
+    assert !annotation_hit_test(e_ann, point(11.0, 21.0), 1.0)
+
+    // Arrow, Line, Pen, Marker, Text, Counter, Mosaic, Blur, Spotlight, Crop hit-tests.
+    assert annotation_hit_test(a_ann, point(50.0, 3.0), 5.0)
+    assert !annotation_hit_test(a_ann, point(50.0, 30.0), 5.0)
+    assert annotation_hit_test(l_ann, point(40.0, 52.0), 5.0)
+    assert annotation_hit_test(p_ann, point(25.0, 10.0), 4.0)
+    assert annotation_hit_test(m_ann, point(25.0, 16.0), 4.0)
+    assert annotation_hit_test(t_ann, point(50.0, 50.0), 4.0)
+    assert annotation_hit_test(c_ann, point(125.0, 120.0), 4.0)
+    assert annotation_hit_test(mos_ann, point(225.0, 30.0), 2.0)
+    assert annotation_hit_test(blr_ann, point(225.0, 80.0), 2.0)
+    assert annotation_hit_test(spt_ann, point(225.0, 130.0), 2.0)
+    assert annotation_hit_test(crp_ann, point(100.0, 100.0), 2.0)
+
+    // Bounds & move check.
+    let moved_rect = annotation_move(r_ann, 15.0, -5.0)
+    assert moved_rect.start == point(25.0, 15.0)
+    assert moved_rect.end == point(125.0, 75.0)
+    let b = annotation_bounds(moved_rect)
+    assert b.x < 25.0 && (b.x + b.w) > 125.0
+}
+
+test "annotation_extend_stroke and annotation_resize_handle" {
+    let style = annotation_style_default()
+    let stroke = annotation_new_stroke(1u64, .Pen, [], style)
+    assert annotation_extend_stroke(mut stroke, point(10.0, 10.0))
+    // Sub-pixel jitter (< 0.5pt) is ignored.
+    assert !annotation_extend_stroke(mut stroke, point(10.2, 10.1))
+    assert annotation_extend_stroke(mut stroke, point(50.0, 10.0))
+    assert annotation_extend_stroke(mut stroke, point(50.0, 30.0))
+    assert stroke.points.len() == 3u64
+    assert stroke.end == point(50.0, 30.0)
+
+    // Resizing stroke's BottomRight handle by (+40, +20) doubles width (40->80) and height (20->40).
+    let resized_stroke = annotation_resize_handle(stroke, .BottomRight, point(40.0, 20.0), 4.0, false, .None)
+    assert resized_stroke.points.len() == 3u64
+    assert resized_stroke.points[0u64] == point(10.0, 10.0)
+    assert resized_stroke.points[2u64] == point(90.0, 50.0)
+
+    // Arrow endpoint drag moves start or end independently.
+    let arrow = annotation_new_segment(2u64, .Arrow, point(10.0, 10.0), point(60.0, 10.0), style)
+    let arrow_end_moved = annotation_resize_handle(arrow, .BottomRight, point(20.0, 30.0), 4.0, false, .None)
+    assert arrow_end_moved.start == point(10.0, 10.0)
+    assert arrow_end_moved.end == point(80.0, 40.0)
+}
+
+test "segmented eraser splits pen and marker strokes and removes hit shapes" {
+    let doc = document_new()
+    let style = annotation_style_default()
+    // Long horizontal pen stroke from x=0 to x=100 at y=50.
+    let pen = annotation_new_stroke(0u64, .Pen, [point(0.0, 50.0), point(100.0, 50.0)], style)
+    let rect_shape = annotation_new_box(0u64, .Rect, rect(200.0, 200.0, 40.0, 40.0), style)
+    let pen_id = document_add(mut doc, pen) ?? 0u64
+    let _ = document_add(mut doc, rect_shape)
+    assert doc.annotations.len() == 2u64
+
+    // Erase across the middle of the pen stroke (x=50, y=40..60).
+    assert document_erase_at(mut doc, point(50.0, 40.0), point(50.0, 60.0), 8.0)
+    // Pen split into 2 strokes + untouched rect = 3 annotations.
+    assert doc.annotations.len() == 3u64
+    assert doc.annotations[0u64].id == pen_id
+    assert doc.annotations[1u64].id != pen_id
+    assert doc.annotations[0u64].end.x < 45.0
+    assert doc.annotations[1u64].start.x > 55.0
+
+    // One undo restores the original unsplit stroke cleanly.
+    assert document_undo(mut doc)
+    assert doc.annotations.len() == 2u64
+    assert doc.annotations[0u64].points.len() == 2u64
+
+    // Erasing across the Rect border removes the entire Rect.
+    assert document_erase_at(mut doc, point(200.0, 220.0), point(202.0, 220.0), 6.0)
+    assert doc.annotations.len() == 1u64
+    assert doc.annotations[0u64].id == pen_id
+
+    // Marker stroke also splits cleanly with its wider highlighter radius.
+    let marker = annotation_new_stroke(0u64, .Marker, [point(0.0, 150.0), point(120.0, 150.0)], style)
+    let _ = document_add(mut doc, marker)
+    assert document_erase_at(mut doc, point(60.0, 140.0), point(60.0, 160.0), 6.0)
+    // Original pen + 2 split marker halves = 3 annotations.
+    assert doc.annotations.len() == 3u64
+}
+
+test "document_hit_test respects topmost-first z-order" {
+    let doc = document_new()
+    let filled = AnnotationStyle { fill_style: .Filled, ..annotation_style_default() }
+    let bottom_id = document_add(mut doc, annotation_new_box(0u64, .Rect, rect(0.0, 0.0, 100.0, 100.0), filled)) ?? 0u64
+    let top_id = document_add(mut doc, annotation_new_box(0u64, .Rect, rect(20.0, 20.0, 50.0, 50.0), filled)) ?? 0u64
+    assert document_hit_test(doc, point(40.0, 40.0), 2.0) == .Some(top_id)
+    assert document_hit_test(doc, point(10.0, 10.0), 2.0) == .Some(bottom_id)
+    assert document_hit_test(doc, point(200.0, 200.0), 2.0) == .None
+}
+
+test "document 100-step undo/redo eviction, counter reuse, update, remove, and clear" {
+    let doc = document_new()
+    let style = annotation_style_default()
+
+    // Trivial annotations are rejected without polluting undo stack.
+    let tiny = annotation_new_box(0u64, .Rect, rect(0.0, 0.0, 1.0, 1.0), style)
+    assert document_add(mut doc, tiny) == .None
+    assert !document_can_undo(doc)
+
+    // Add 115 counter annotations -> undo stack capped at MAX_UNDO_STEPS (100).
+    for i in 0u64..115u64 {
+        let x = (i * 10u64).to_f64()
+        let c = annotation_new_counter(0u64, point(x, 20.0), 0u32, style)
+        let res = document_add(mut doc, c)
+        assert res.is_some()
+    }
+    assert doc.annotations.len() == 115u64
+    assert doc.next_counter == 116u32
+    assert doc.undo_stack.len() == MAX_UNDO_STEPS
+
+    // Undo 100 times succeeds; 101st fails leaving the earliest 15 annotations.
+    for _ in 0u64..100u64 {
+        assert document_undo(mut doc)
+    }
+    assert !document_can_undo(doc)
+    assert !document_undo(mut doc)
+    assert doc.annotations.len() == 15u64
+    assert doc.next_counter == 16u32
+    assert doc.redo_stack.len() == 100u64
+
+    // Redo 10 steps restores count to 25.
+    for _ in 0u64..10u64 {
+        assert document_redo(mut doc)
+    }
+    assert doc.annotations.len() == 25u64
+    assert doc.next_counter == 26u32
+
+    // New mutation after undo clears redo_stack.
+    let target_id = doc.annotations[24u64].id
+    doc.selected_id = .Some(target_id)
+    assert document_remove(mut doc, target_id)
+    assert !document_can_redo(doc)
+    assert doc.selected_id == .None
+    assert doc.annotations.len() == 24u64
+    assert doc.next_counter == 25u32
+
+    // Update modifies existing annotation; identical update is a no-op.
+    let first_id = doc.annotations[0u64].id
+    let orig = document_get(doc, first_id) ?? annotation_new_counter(0u64, point(0.0, 0.0), 1u32, style)
+    assert !document_update(mut doc, first_id, orig)
+    let moved = annotation_move(orig, 5.0, 5.0)
+    assert document_update(mut doc, first_id, moved)
+
+    // Clear and undo restore.
+    assert document_clear(mut doc)
+    assert doc.annotations.is_empty()
+    assert doc.next_counter == 1u32
+    assert document_undo(mut doc)
+    assert doc.annotations.len() == 24u64
+}
+
+test "document_serialize_cmds emits deterministic 12-f64 records for all 12 tools" {
+    let doc = document_new()
+    let style = annotation_style_default()
+
+    let _ = document_add(mut doc, annotation_new_box(0u64, .Rect, rect(10.0, 20.0, 30.0, 40.0), style))
+    let _ = document_add(mut doc, annotation_new_box(0u64, .Ellipse, rect(10.0, 20.0, 30.0, 40.0), style))
+    let _ = document_add(mut doc, annotation_new_segment(0u64, .Arrow, point(0.0, 0.0), point(50.0, 50.0), style))
+    let _ = document_add(mut doc, annotation_new_segment(0u64, .Line, point(5.0, 5.0), point(25.0, 5.0), style))
+    let _ = document_add(mut doc, annotation_new_stroke(0u64, .Pen, [point(0.0, 0.0), point(10.0, 0.0), point(20.0, 10.0)], style))
+    let _ = document_add(mut doc, annotation_new_stroke(0u64, .Marker, [point(0.0, 0.0), point(10.0, 0.0)], style))
+    let _ = document_add(mut doc, annotation_new_text(0u64, point(1.0, 2.0), size(60.0, 24.0), "note", style))
+    let _ = document_add(mut doc, annotation_new_counter(0u64, point(70.0, 80.0), 0u32, style))
+    let _ = document_add(mut doc, annotation_new_box(0u64, .Mosaic, rect(0.0, 0.0, 20.0, 20.0), style))
+    let _ = document_add(mut doc, annotation_new_box(0u64, .Blur, rect(0.0, 0.0, 20.0, 20.0), style))
+    let _ = document_add(mut doc, annotation_new_box(0u64, .Spotlight, rect(0.0, 0.0, 20.0, 20.0), style))
+    let _ = document_add(mut doc, annotation_new_box(0u64, .Crop, rect(0.0, 0.0, 100.0, 100.0), style))
+
+    // 11 single-record tools + 1 two-segment Pen = 13 records * 12 f64s = 156 f64s.
+    let cmds = document_serialize_cmds(doc)
+    assert cmds.len() == 13u64 * CMD_RECORD_STRIDE
+    assert cmds[0u64] == CMD_RECT
+    assert cmds[12u64] == CMD_ELLIPSE
+    assert cmds[24u64] == CMD_ARROW
+    assert cmds[36u64] == CMD_LINE
+    assert cmds[48u64] == CMD_PEN_SEG
+    assert cmds[60u64] == CMD_PEN_SEG
+    assert cmds[72u64] == CMD_MARKER_SEG
+    // Marker alpha is clamped <= 0.42.
+    assert cmds[72u64 + 8u64] <= 0.421
+    assert cmds[84u64] == CMD_TEXT
+    assert cmds[84u64 + 11u64] == 4.0
+    assert cmds[96u64] == CMD_COUNTER
+    assert cmds[96u64 + 10u64] == 1.0
+    assert cmds[108u64] == CMD_MOSAIC
+    assert cmds[120u64] == CMD_BLUR
+    assert cmds[132u64] == CMD_SPOTLIGHT
+    assert cmds[144u64] == CMD_CROP
+}

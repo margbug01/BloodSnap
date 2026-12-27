@@ -1,0 +1,248 @@
+/// Unit tests for `core/geometry.blood`: Rect math, Retina mapping,
+/// 8-handle resizing, magnetic edge snapping, Display P3 -> sRGB color sampling,
+/// and lossless pixel buffer transforms.
+namespace myss_core
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "rect_normalize handles negative width and height" {
+    let r = rect_normalize(rect(100.0, 80.0, -40.0, -30.0))
+    assert r == rect(60.0, 50.0, 40.0, 30.0)
+    assert rect_normalize(rect(10.0, 20.0, 30.0, 40.0)) == rect(10.0, 20.0, 30.0, 40.0)
+}
+
+test "rect_contains, intersects, intersect, and union" {
+    let a = rect(10.0, 20.0, 100.0, 50.0)
+    let b = rect(60.0, 40.0, 80.0, 60.0)
+    let touching = rect(110.0, 20.0, 30.0, 50.0)
+
+    assert rect_contains(a, point(10.0, 20.0))
+    assert rect_contains(a, point(110.0, 70.0))
+    assert !rect_contains(a, point(111.0, 40.0))
+    assert !rect_contains(rect(0.0, 0.0, 0.0, 10.0), point(0.0, 5.0))
+
+    assert rect_intersects(a, b)
+    assert !rect_intersects(a, touching)
+    assert rect_intersect(a, b) == .Some(rect(60.0, 40.0, 50.0, 30.0))
+    assert rect_intersect(a, touching) == .None
+
+    assert rect_union(a, b) == rect(10.0, 20.0, 130.0, 80.0)
+    assert rect_union(rect(0.0, 0.0, 0.0, 0.0), b) == b
+}
+
+test "rect_inset, clamp_to_bounds, and aspect_fit" {
+    let r = rect(10.0, 20.0, 100.0, 60.0)
+    assert rect_inset(r, 5.0, 10.0) == rect(15.0, 30.0, 90.0, 40.0)
+    assert rect_inset(r, -5.0, -5.0) == rect(5.0, 15.0, 110.0, 70.0)
+    let collapsed = rect_inset(r, 80.0, 40.0)
+    assert collapsed.w == 0.0 && collapsed.h == 0.0
+
+    let bounds = rect(0.0, 0.0, 200.0, 150.0)
+    assert rect_clamp_to_bounds(rect(-20.0, 130.0, 50.0, 40.0), bounds) == rect(0.0, 110.0, 50.0, 40.0)
+    assert rect_clamp_to_bounds(rect(10.0, 10.0, 300.0, 200.0), bounds) == bounds
+
+    // Landscape 400x200 inside square 100x100 container at (20, 30) -> 100x50 centered vertically.
+    let fitted = rect_aspect_fit(size(400.0, 200.0), rect(20.0, 30.0, 100.0, 100.0))
+    assert approx_eq(fitted.x, 20.0, 1.0e-6)
+    assert approx_eq(fitted.y, 55.0, 1.0e-6)
+    assert approx_eq(fitted.w, 100.0, 1.0e-6)
+    assert approx_eq(fitted.h, 50.0, 1.0e-6)
+}
+
+test "retina logical <-> physical pixel conversion" {
+    let logical = rect(12.5, 20.0, 100.5, 50.0)
+    let px = rect_to_pixels(logical, 2.0)
+    assert px == IntRect { x: 25i32, y: 40i32, w: 201i32, h: 100i32 }
+    let back = pixels_to_rect(px, 2.0)
+    assert approx_eq(back.x, 12.5, 1.0e-6)
+    assert approx_eq(back.y, 20.0, 1.0e-6)
+    assert approx_eq(back.w, 100.5, 1.0e-6)
+    assert approx_eq(back.h, 50.0, 1.0e-6)
+
+    // Invalid scale falls back safely to 1.0.
+    assert rect_to_pixels(rect(5.0, 6.0, 10.0, 20.0), 0.0) == IntRect { x: 5i32, y: 6i32, w: 10i32, h: 20i32 }
+}
+
+test "hit_test_handles covers all 8 handles, body, none, and corner priority" {
+    let r = rect(100.0, 200.0, 80.0, 60.0)
+    assert rect_handle_point(r, .TopLeft) == point(100.0, 200.0)
+    assert rect_handle_point(r, .Top) == point(140.0, 200.0)
+    assert rect_handle_point(r, .TopRight) == point(180.0, 200.0)
+    assert rect_handle_point(r, .Right) == point(180.0, 230.0)
+    assert rect_handle_point(r, .BottomRight) == point(180.0, 260.0)
+    assert rect_handle_point(r, .Bottom) == point(140.0, 260.0)
+    assert rect_handle_point(r, .BottomLeft) == point(100.0, 260.0)
+    assert rect_handle_point(r, .Left) == point(100.0, 230.0)
+
+    assert hit_test_handles(r, point(102.0, 199.0), 6.0) == .TopLeft
+    assert hit_test_handles(r, point(140.0, 201.0), 6.0) == .Top
+    assert hit_test_handles(r, point(179.0, 202.0), 6.0) == .TopRight
+    assert hit_test_handles(r, point(181.0, 230.0), 6.0) == .Right
+    assert hit_test_handles(r, point(180.0, 260.0), 6.0) == .BottomRight
+    assert hit_test_handles(r, point(140.0, 259.0), 6.0) == .Bottom
+    assert hit_test_handles(r, point(100.0, 262.0), 6.0) == .BottomLeft
+    assert hit_test_handles(r, point(98.0, 230.0), 6.0) == .Left
+    assert hit_test_handles(r, point(140.0, 230.0), 6.0) == .Body
+    assert hit_test_handles(r, point(50.0, 50.0), 6.0) == .None
+
+    // Small rect: corner handle wins when point is within radius of both corner and edge midpoint.
+    let tiny = rect(10.0, 10.0, 8.0, 8.0)
+    assert hit_test_handles(tiny, point(11.0, 10.0), 6.0) == .TopLeft
+}
+
+test "resize_rect free, min_size, aspect lock, and bounds clamping" {
+    let start = rect(50.0, 50.0, 100.0, 50.0)
+    let bounds = rect(0.0, 0.0, 200.0, 200.0)
+
+    // Free drag of bottom-right handle.
+    let r1 = resize_rect(start, .BottomRight, point(20.0, 30.0), 10.0, false, .Some(bounds))
+    assert r1 == rect(50.0, 50.0, 120.0, 80.0)
+
+    // Dragging past bounds clamps right edge without shifting left edge.
+    let r2 = resize_rect(start, .Right, point(200.0, 0.0), 10.0, false, .Some(bounds))
+    assert r2 == rect(50.0, 50.0, 150.0, 50.0)
+
+    // Body drag translates and clamps inside bounds.
+    let r3 = resize_rect(start, .Body, point(-80.0, 200.0), 10.0, false, .Some(bounds))
+    assert r3 == rect(0.0, 150.0, 100.0, 50.0)
+
+    // Aspect lock (2:1) on BottomRight keeps 2:1 ratio.
+    let r4 = resize_rect(start, .BottomRight, point(40.0, 5.0), 10.0, true, .None)
+    assert approx_eq(r4.w, 140.0, 1.0e-6)
+    assert approx_eq(r4.h, 70.0, 1.0e-6)
+    assert approx_eq(r4.x, 50.0, 1.0e-6)
+    assert approx_eq(r4.y, 50.0, 1.0e-6)
+
+    // Shrinking below min_size enforces min_size.
+    let r5 = resize_rect(start, .Right, point(-99.0, 0.0), 16.0, false, .None)
+    assert r5.w == 16.0
+}
+
+test "snap_rect_to_targets snaps X and Y edges independently" {
+    let targets: Vec<Rect> = [
+        rect(0.0, 0.0, 1440.0, 900.0),
+        rect(200.0, 100.0, 300.0, 200.0),
+    ]
+    // Left edge near sibling right edge (500 + 5 = 505), top edge near sibling top (100 - 4 = 96).
+    let moving = rect(505.0, 96.0, 120.0, 80.0)
+    let snapped = snap_rect_to_targets(moving, targets, 8.0)
+    assert snapped == rect(500.0, 100.0, 120.0, 80.0)
+
+    // Far from all target edges -> untouched.
+    let far = rect(600.0, 450.0, 100.0, 100.0)
+    assert snap_rect_to_targets(far, targets, 8.0) == far
+}
+
+test "color sampling: sRGB transfer, Display P3 -> sRGB matrix, and HEX/RGB/HSL formatting" {
+    // sRGB decode/encode round-trip in both linear toe and gamma curve.
+    assert approx_eq(srgb_encode(srgb_decode(0.02)), 0.02, 1.0e-9)
+    assert approx_eq(srgb_encode(srgb_decode(0.5)), 0.5, 1.0e-9)
+    assert approx_eq(srgb_encode(srgb_decode(1.0)), 1.0, 1.0e-9)
+
+    // Neutrals are invariant under Display P3 -> sRGB and alpha is preserved.
+    assert p3_to_srgb(rgba(0u8, 0u8, 0u8, 255u8)) == rgba(0u8, 0u8, 0u8, 255u8)
+    assert p3_to_srgb(rgba(128u8, 128u8, 128u8, 180u8)) == rgba(128u8, 128u8, 128u8, 180u8)
+    assert p3_to_srgb(rgba(255u8, 255u8, 255u8, 255u8)) == rgba(255u8, 255u8, 255u8, 255u8)
+
+    // sRGB pure red encoded in Display P3 (~234, 51, 35) converts back to saturated sRGB red.
+    let from_p3_red = p3_to_srgb(rgba(234u8, 51u8, 35u8, 255u8))
+    assert from_p3_red.r >= 254u8 && from_p3_red.g <= 2u8 && from_p3_red.b <= 2u8
+
+    // Formatting checks.
+    assert format_hex(rgba(5u8, 10u8, 255u8, 255u8)) == "#050AFF"
+    assert format_rgb(rgba(5u8, 10u8, 255u8, 255u8)) == "rgb(5, 10, 255)"
+    assert format_hsl(rgba(255u8, 0u8, 0u8, 255u8)) == "hsl(0, 100%, 50%)"
+    assert format_hsl(rgba(0u8, 255u8, 0u8, 255u8)) == "hsl(120, 100%, 50%)"
+    assert format_hsl(rgba(0u8, 0u8, 255u8, 255u8)) == "hsl(240, 100%, 50%)"
+    assert format_hsl(rgba(128u8, 128u8, 128u8, 255u8)) == "hsl(0, 0%, 50%)"
+}
+
+test "sample_patch extracts magnifier grid with edge clamping" {
+    let buf = pixel_buffer_blank(4u32, 4u32, rgba(10u8, 20u8, 30u8, 255u8), 2.0)
+    buf.color_space = .DisplayP3
+    let _ = set_pixel(mut buf, 0u32, 0u32, rgba(255u8, 0u8, 0u8, 255u8))
+    let _ = set_pixel(mut buf, 1u32, 0u32, rgba(0u8, 255u8, 0u8, 255u8))
+
+    let patch = sample_patch(buf, 0i32, 0i32, 1u32)
+    assert patch.width == 3u32 && patch.height == 3u32
+    assert patch.color_space == .DisplayP3 && patch.scale == 2.0
+    // Top-left (-1, -1) clamps to (0, 0) red; center (0, 0) is red; right (1, 0) is green.
+    assert pixel_at(patch, 0u32, 0u32) == .Some(rgba(255u8, 0u8, 0u8, 255u8))
+    assert pixel_at(patch, 1u32, 1u32) == .Some(rgba(255u8, 0u8, 0u8, 255u8))
+    assert pixel_at(patch, 2u32, 1u32) == .Some(rgba(0u8, 255u8, 0u8, 255u8))
+}
+
+test "pixel_buffer crop, rotate 90 CW/CCW, and flip H/V preserve metadata and pixels" {
+    // 3x2 image with 6 uniquely tagged pixels:
+    // Row 0: (1,0), (2,0), (3,0)
+    // Row 1: (4,0), (5,0), (6,0)
+    let buf = pixel_buffer_blank(3u32, 2u32, rgba(0u8, 0u8, 0u8, 255u8), 2.0)
+    buf.color_space = .DisplayP3
+    let _ = set_pixel(mut buf, 0u32, 0u32, rgba(1u8, 10u8, 0u8, 255u8))
+    let _ = set_pixel(mut buf, 1u32, 0u32, rgba(2u8, 20u8, 0u8, 255u8))
+    let _ = set_pixel(mut buf, 2u32, 0u32, rgba(3u8, 30u8, 0u8, 255u8))
+    let _ = set_pixel(mut buf, 0u32, 1u32, rgba(4u8, 40u8, 0u8, 255u8))
+    let _ = set_pixel(mut buf, 1u32, 1u32, rgba(5u8, 50u8, 0u8, 255u8))
+    let _ = set_pixel(mut buf, 2u32, 1u32, rgba(6u8, 60u8, 0u8, 255u8))
+
+    // Crop sub-rectangle (1, 0, 2, 2).
+    let cropped = pixel_buffer_crop(buf, IntRect { x: 1i32, y: 0i32, w: 2i32, h: 2i32 })
+    assert cropped.width == 2u32 && cropped.height == 2u32
+    assert cropped.color_space == .DisplayP3 && cropped.scale == 2.0
+    assert pixel_at(cropped, 0u32, 0u32) == .Some(rgba(2u8, 20u8, 0u8, 255u8))
+    assert pixel_at(cropped, 1u32, 1u32) == .Some(rgba(6u8, 60u8, 0u8, 255u8))
+
+    // Out-of-bounds crop returns empty buffer with preserved metadata.
+    let empty = pixel_buffer_crop(buf, IntRect { x: 10i32, y: 10i32, w: 4i32, h: 4i32 })
+    assert empty.width == 0u32 && empty.height == 0u32 && empty.color_space == .DisplayP3
+
+    // Rotate 90 CW -> 2x3:
+    // Row 0: (4), (1)
+    // Row 1: (5), (2)
+    // Row 2: (6), (3)
+    let cw = pixel_buffer_rotate_90_cw(buf)
+    assert cw.width == 2u32 && cw.height == 3u32
+    assert cw.color_space == .DisplayP3 && cw.scale == 2.0
+    assert pixel_at(cw, 0u32, 0u32) == .Some(rgba(4u8, 40u8, 0u8, 255u8))
+    assert pixel_at(cw, 1u32, 0u32) == .Some(rgba(1u8, 10u8, 0u8, 255u8))
+    assert pixel_at(cw, 1u32, 2u32) == .Some(rgba(3u8, 30u8, 0u8, 255u8))
+
+    // CCW is the exact inverse of CW; 4x CW is identity.
+    assert pixel_buffer_rotate_90_ccw(cw) == buf
+    let cw2 = pixel_buffer_rotate_90_cw(cw)
+    let cw4 = pixel_buffer_rotate_90_cw(pixel_buffer_rotate_90_cw(cw2))
+    assert cw4 == buf
+
+    // Flip H and Flip V.
+    let fh = pixel_buffer_flip_h(buf)
+    assert fh.color_space == .DisplayP3 && fh.scale == 2.0
+    assert pixel_at(fh, 0u32, 0u32) == .Some(rgba(3u8, 30u8, 0u8, 255u8))
+    assert pixel_at(fh, 2u32, 1u32) == .Some(rgba(4u8, 40u8, 0u8, 255u8))
+    assert pixel_buffer_flip_h(fh) == buf
+
+    let fv = pixel_buffer_flip_v(buf)
+    assert pixel_at(fv, 0u32, 0u32) == .Some(rgba(4u8, 40u8, 0u8, 255u8))
+    assert pixel_at(fv, 2u32, 1u32) == .Some(rgba(3u8, 30u8, 0u8, 255u8))
+    assert pixel_buffer_flip_v(fv) == buf
+    // Flip H + Flip V == 180-degree rotation.
+    assert pixel_buffer_flip_v(fh) == cw2
+
+    // Custom padded bytes_per_row stride works safely on crop and rotate.
+    let padded_data: Vec<u8> = [
+        10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 255u8, 99u8, 99u8, 99u8, 99u8,
+        70u8, 80u8, 90u8, 255u8, 100u8, 110u8, 120u8, 255u8, 99u8, 99u8, 99u8, 99u8,
+    ]
+    let padded = PixelBuffer {
+        width: 2u32,
+        height: 2u32,
+        bytes_per_row: 12u32,
+        color_space: .Srgb,
+        scale: 1.0,
+        data: padded_data,
+    }
+    let tight = pixel_buffer_crop(padded, IntRect { x: 0i32, y: 0i32, w: 2i32, h: 2i32 })
+    assert tight.bytes_per_row == 8u32 && tight.data.len() == 16u64
+    assert pixel_at(tight, 1u32, 1u32) == .Some(rgba(100u8, 110u8, 120u8, 255u8))
+}

@@ -1,0 +1,1196 @@
+/// Pure MSnip decision policies: AutoSnap, AutomaticCopy synthetic Cmd+C filter,
+/// ScrollInputActivity & ScrollAutoPilot state machine, OCRDefaultPresentation,
+/// HotKeySpec conflict analysis, and UpdateCheck SemVer parsing/comparison.
+namespace myss_core
+
+// ============================================================================
+// 1. AutoSnapMode, AutoSnapStickyTrail & AutoSnapPolicy
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum AutoSnapMode {
+    Off,
+    WindowsOnly,
+    WindowsAndControls,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SnapCacheEntry {
+    pub rect: Rect
+    pub is_leaf: bool
+    pub is_panel: bool
+    pub is_row: bool
+}
+
+/// Resolves effective auto-snap scope given configured preference and session toggle.
+pub fn auto_snap_active_mode(configured: AutoSnapMode, enabled: bool) -> AutoSnapMode {
+    if !enabled {
+        return .Off
+    }
+    match configured {
+        .WindowsOnly => .WindowsOnly,
+        .Off | .WindowsAndControls => .WindowsAndControls,
+    }
+}
+
+/// Returns true when `a` and `b` represent the same UI region within 2pt tolerance.
+pub fn auto_snap_is_same_region(a: Rect, b: Rect) -> bool {
+    let na = rect_normalize(a)
+    let nb = rect_normalize(b)
+    std.f64.abs(na.x - nb.x) <= 2.0
+        && std.f64.abs(na.y - nb.y) <= 2.0
+        && std.f64.abs(na.w - nb.w) <= 2.0
+        && std.f64.abs(na.h - nb.h) <= 2.0
+}
+
+/// Returns true when `inner` lies inside `outer` (1pt tolerance) with strictly smaller area (< 98%).
+pub fn auto_snap_is_strictly_inside(inner: Rect, outer: Rect) -> bool {
+    let ni = rect_normalize(inner)
+    let no = rect_normalize(outer)
+    let expanded = rect_inset(no, -1.0, -1.0)
+    rect_contains_rect(expanded, ni) && (ni.w * ni.h) < (no.w * no.h * 0.98)
+}
+
+/// Fast-cache lookup replacement rule: while cursor stays inside `current`,
+/// only a strictly smaller child rect may replace it.
+pub fn auto_snap_fast_cache_may_replace(
+    current: Option<Rect>,
+    fast_innermost: Option<Rect>,
+    pt: Point,
+) -> bool {
+    let .Some(cur) = current else { return true }
+    if !rect_contains(cur, pt) {
+        return true
+    }
+    let .Some(inner) = fast_innermost else { return false }
+    auto_snap_is_strictly_inside(inner, cur)
+}
+
+/// Background refined probe admission rule: target must still cover live cursor,
+/// and if cursor moved while staying inside `current`, never regress to a larger box.
+pub fn auto_snap_refined_may_apply(
+    target: Rect,
+    query_pt: Point,
+    live_pt: Option<Point>,
+    current: Option<Rect>,
+) -> bool {
+    let .Some(live) = live_pt else { return false }
+    if !rect_contains(target, live) {
+        return false
+    }
+    let moved = point_distance(live, query_pt) > 0.5
+    if moved {
+        if current is .Some(cur) && rect_contains(cur, live) {
+            return auto_snap_is_same_region(cur, target)
+                || auto_snap_is_strictly_inside(target, cur)
+        }
+    }
+    true
+}
+
+/// Merges newly confirmed snap rects into a bounded LRU window cache.
+pub fn auto_snap_merge_cache(
+    pool: [SnapCacheEntry],
+    confirmed: [SnapCacheEntry],
+    pt: Option<Point>,
+    capacity: u64,
+) -> Vec<SnapCacheEntry> {
+    let out: Vec<SnapCacheEntry> = []
+    for i in 0u64..pool.len() {
+        let entry = pool[i]
+        let drop_stale = if pt is .Some(p) {
+            if rect_contains(entry.rect, p) {
+                let kept = false
+                for j in 0u64..confirmed.len() {
+                    if auto_snap_is_same_region(confirmed[j].rect, entry.rect) {
+                        kept = true
+                    }
+                }
+                !kept
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !drop_stale {
+            out.push(entry)
+        }
+    }
+    for i in 0u64..confirmed.len() {
+        let item = confirmed[i]
+        out.retain { e => !auto_snap_is_same_region(e.rect, item.rect) }
+        out.push(item)
+    }
+    if capacity > 0u64 {
+        while out.len() > capacity {
+            let _ = out.try_remove(0u64)
+        }
+    }
+    out
+}
+
+/// Monotonic outer-to-inner sticky trail of confirmed rects within one window.
+/// - While cursor remains inside current rect: only accepts strictly smaller child rects.
+/// - Leaving a child falls back to the nearest enclosing parent still containing cursor.
+/// - Switching windows resets the trail completely.
+pub struct AutoSnapStickyTrail {
+    pub rects: Vec<Rect>
+    pub window_id: u64
+}
+
+pub fn sticky_trail_new() -> AutoSnapStickyTrail {
+    AutoSnapStickyTrail { rects: [], window_id: 0u64 }
+}
+
+pub fn sticky_trail_reset(mut trail: AutoSnapStickyTrail, initial: Option<Rect>, window_id: u64) {
+    trail.rects.clear()
+    trail.window_id = window_id
+    if initial is .Some(r) {
+        trail.rects.push(rect_normalize(r))
+    }
+}
+
+pub fn sticky_trail_current(trail: AutoSnapStickyTrail) -> Option<Rect> {
+    let n = trail.rects.len()
+    if n == 0u64 {
+        return .None
+    }
+    .Some(trail.rects[n - 1u64])
+}
+
+/// Resolves the active snap rect for `candidate` at `pt` in `window_id`.
+pub fn sticky_trail_resolve(
+    mut trail: AutoSnapStickyTrail,
+    candidate: Option<Rect>,
+    pt: Point,
+    window_id: u64,
+) -> Option<Rect> {
+    if window_id != trail.window_id {
+        trail.rects.clear()
+        trail.window_id = window_id
+    }
+    // Parent fallback: pop any rect that no longer contains the cursor.
+    trail.rects.retain { r => rect_contains(r, pt) }
+
+    let .Some(raw_target) = candidate else {
+        return sticky_trail_current(trail)
+    }
+    let target = rect_normalize(raw_target)
+    if !rect_contains(target, pt) {
+        return sticky_trail_current(trail)
+    }
+    let n = trail.rects.len()
+    if n == 0u64 {
+        trail.rects.push(target)
+        return .Some(target)
+    }
+    let current = trail.rects[n - 1u64]
+    if auto_snap_is_same_region(target, current) {
+        trail.rects[n - 1u64] = target
+        return .Some(target)
+    }
+    if auto_snap_is_strictly_inside(target, current) {
+        trail.rects.push(target)
+        return .Some(target)
+    }
+    // Reject larger outer boxes or crossing boxes while cursor stays inside `current`.
+    .Some(current)
+}
+
+pub const AUTO_SNAP_DWELL_INWARD_MS: i64 = 24
+pub const AUTO_SNAP_DWELL_OUTWARD_MS: i64 = 50
+pub const AUTO_SNAP_GAP_GRACE_MS: i64 = 60
+
+/// Stateful auto-snap decision policy combining window-change reset,
+/// hover-dwell / gap debounce, and monotonic sticky trail resolution.
+pub struct AutoSnapPolicy {
+    pub mode: AutoSnapMode
+    pub trail: AutoSnapStickyTrail
+    pub pending_rect: Option<Rect>
+    pub pending_since_ms: i64
+    pub last_hit_ms: i64
+}
+
+pub fn auto_snap_policy_new(mode: AutoSnapMode) -> AutoSnapPolicy {
+    AutoSnapPolicy {
+        mode,
+        trail: sticky_trail_new(),
+        pending_rect: .None,
+        pending_since_ms: -1i64,
+        last_hit_ms: -1i64,
+    }
+}
+
+pub fn auto_snap_policy_reset(mut policy: AutoSnapPolicy) {
+    sticky_trail_reset(mut policy.trail, .None, 0u64)
+    policy.pending_rect = .None
+    policy.pending_since_ms = -1i64
+    policy.last_hit_ms = -1i64
+}
+
+/// Evaluates one hover sample at `(pt, now_ms)` in `window_id` and returns the stable highlight rect.
+pub fn auto_snap_policy_step(
+    mut policy: AutoSnapPolicy,
+    window_id: u64,
+    candidate: Option<Rect>,
+    pt: Point,
+    now_ms: i64,
+) -> Option<Rect> {
+    if policy.mode is .Off {
+        auto_snap_policy_reset(mut policy)
+        return .None
+    }
+
+    // Switching windows resets trail and pending dwell immediately.
+    if window_id != policy.trail.window_id {
+        sticky_trail_reset(mut policy.trail, .None, window_id)
+        policy.pending_rect = .None
+        policy.pending_since_ms = -1i64
+        policy.last_hit_ms = -1i64
+    }
+
+    // Gap debounce: brief probe miss preserves the enclosing highlight along the sticky trail.
+    let .Some(raw_cand) = candidate else {
+        policy.pending_rect = .None
+        policy.pending_since_ms = -1i64
+        return sticky_trail_resolve(mut policy.trail, .None, pt, window_id)
+    }
+
+    let cand = rect_normalize(raw_cand)
+    let current = sticky_trail_current(policy.trail)
+
+    // First lock in a window applies immediately with no dwell lag.
+    let .Some(cur) = current else {
+        policy.pending_rect = .None
+        policy.pending_since_ms = -1i64
+        policy.last_hit_ms = now_ms
+        return sticky_trail_resolve(mut policy.trail, .Some(cand), pt, window_id)
+    }
+
+    // If cursor left current rect, update trail (parent fallback) immediately if candidate matches parent,
+    // otherwise apply hover dwell before switching to a sibling/outside target.
+    if auto_snap_is_same_region(cand, cur) && rect_contains(cur, pt) {
+        policy.pending_rect = .None
+        policy.pending_since_ms = -1i64
+        policy.last_hit_ms = now_ms
+        return sticky_trail_resolve(mut policy.trail, .Some(cand), pt, window_id)
+    }
+
+    // If cursor is still inside `cur` and candidate is NOT strictly inside `cur`,
+    // monotonic rule holds `cur` without starting a dwell toward a larger parent.
+    if rect_contains(cur, pt) && !auto_snap_is_strictly_inside(cand, cur) {
+        policy.pending_rect = .None
+        policy.pending_since_ms = -1i64
+        policy.last_hit_ms = now_ms
+        return .Some(cur)
+    }
+
+    // Track hover dwell for switching targets (24ms inward, 50ms outward or within 3pt of edge).
+    let same_pending = if policy.pending_rect is .Some(pr) {
+        auto_snap_is_same_region(pr, cand)
+    } else {
+        false
+    }
+    if !same_pending {
+        policy.pending_rect = .Some(cand)
+        policy.pending_since_ms = now_ms
+    }
+
+    let inner_margin = rect_inset(cand, 3.0, 3.0)
+    let near_edge = !rect_contains(inner_margin, pt)
+    let outward = auto_snap_is_strictly_inside(cur, cand) || !rect_contains(cur, pt)
+    let dwell_ms = if outward || near_edge {
+        AUTO_SNAP_DWELL_OUTWARD_MS
+    } else {
+        AUTO_SNAP_DWELL_INWARD_MS
+    }
+
+    if (now_ms - policy.pending_since_ms) >= dwell_ms {
+        policy.pending_rect = .None
+        policy.pending_since_ms = -1i64
+        policy.last_hit_ms = now_ms
+        return sticky_trail_resolve(mut policy.trail, .Some(cand), pt, window_id)
+    }
+
+    // Dwell not elapsed yet: keep current rect if cursor still inside, else fall back along trail.
+    sticky_trail_resolve(mut policy.trail, .None, pt, window_id)
+}
+
+// ============================================================================
+// 2. AutomaticCopyPolicy (PopClip / Doubao Synthetic Cmd+C Filter)
+// ============================================================================
+
+/// Watch window after drag/double-click release during which synthetic Cmd+C arrives.
+pub const AUTO_COPY_WATCH_MS: i64 = 1000
+/// Minimum lead time between Cmd modifier press and C keystroke for human chords.
+pub const AUTO_COPY_CHORD_LEAD_MS: i64 = 40
+
+@derive(Copy, Eq, Show)
+pub struct AutomaticCopyPolicy {
+    pub selected_at_ms: i64
+    pub is_selecting: bool
+    pub command_pressed_at_ms: i64
+    pub keyboard_command_held: bool
+}
+
+pub fn auto_copy_policy_new() -> AutomaticCopyPolicy {
+    AutomaticCopyPolicy {
+        selected_at_ms: -1i64,
+        is_selecting: false,
+        command_pressed_at_ms: -1i64,
+        keyboard_command_held: false,
+    }
+}
+
+pub fn auto_copy_mouse_down(mut p: AutomaticCopyPolicy, click_count: u32) {
+    p.is_selecting = click_count >= 2u32
+}
+
+pub fn auto_copy_mouse_dragged(mut p: AutomaticCopyPolicy, now_ms: i64) {
+    p.is_selecting = true
+    p.selected_at_ms = now_ms
+}
+
+pub fn auto_copy_mouse_up(mut p: AutomaticCopyPolicy, now_ms: i64) {
+    if p.is_selecting {
+        p.selected_at_ms = now_ms
+    }
+}
+
+pub fn auto_copy_release_keyboard_cmd(mut p: AutomaticCopyPolicy) {
+    p.keyboard_command_held = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum CmdModifierState {
+    Released,
+    SyntheticPressed,
+    KeyboardPressed,
+}
+
+pub fn auto_copy_modifiers_changed(
+    mut p: AutomaticCopyPolicy,
+    state: CmdModifierState,
+    now_ms: i64,
+) {
+    match state {
+        .Released => {
+            p.command_pressed_at_ms = -1i64
+        },
+        .SyntheticPressed => {
+            if p.command_pressed_at_ms < 0i64 {
+                p.command_pressed_at_ms = now_ms
+            }
+        },
+        .KeyboardPressed => {
+            if p.command_pressed_at_ms < 0i64 {
+                p.command_pressed_at_ms = now_ms
+            }
+            p.keyboard_command_held = true
+        },
+    }
+}
+
+/// Returns true if a `Cmd+C` arriving at `now_ms` from `source_pid` should be suppressed
+/// as a synthetic selection-watcher copy (PopClip/Doubao) rather than real user input.
+/// Real hardware keyboard events (`source_pid == 0`), held physical Cmd, or chords with
+/// `cmd_lead_ms >= 40` after selection are always allowed (`false`).
+pub fn auto_copy_is_synthetic(p: AutomaticCopyPolicy, source_pid: i32, now_ms: i64) -> bool {
+    if source_pid == 0i32 || p.keyboard_command_held {
+        return false
+    }
+    if p.selected_at_ms < 0i64 || now_ms < p.selected_at_ms {
+        return false
+    }
+    if (now_ms - p.selected_at_ms) >= AUTO_COPY_WATCH_MS {
+        return false
+    }
+    p.command_pressed_at_ms < p.selected_at_ms
+        || (now_ms - p.command_pressed_at_ms) < AUTO_COPY_CHORD_LEAD_MS
+}
+
+// ============================================================================
+// 3. ScrollInputActivity & ScrollAutoPilot
+// ============================================================================
+
+/// Idle threshold (1000 ms) separating user-driven scroll from background page mutations.
+pub const SCROLL_IDLE_THRESHOLD_MS: f64 = 1000.0
+
+/// Returns true when the input idle clock is trustworthy at session startup.
+pub fn scroll_input_clock_available(elapsed_since_input_ms: f64) -> bool {
+    std.f64.is_finite(elapsed_since_input_ms)
+        && elapsed_since_input_ms >= 0.0
+        && elapsed_since_input_ms < SCROLL_IDLE_THRESHOLD_MS
+}
+
+/// Returns true if frame changes at this moment can be attributed to active scroll input.
+pub fn scroll_input_is_active(
+    elapsed_since_input_ms: f64,
+    elapsed_since_start_ms: f64,
+    auto_scrolling: bool,
+) -> bool {
+    if auto_scrolling {
+        return true
+    }
+    if !std.f64.is_finite(elapsed_since_input_ms) || elapsed_since_input_ms < 0.0 {
+        return true
+    }
+    elapsed_since_input_ms < elapsed_since_start_ms
+        && elapsed_since_input_ms <= SCROLL_IDLE_THRESHOLD_MS
+}
+
+pub const AUTOPILOT_FIRST_TARGET: f64 = 0.25
+pub const AUTOPILOT_STEP_TARGET: f64 = 0.40
+pub const AUTOPILOT_TICK_TARGET: f64 = 0.05
+pub const AUTOPILOT_MAX_CHUNK: i32 = 12
+pub const AUTOPILOT_MIN_SETTLE_MS: f64 = 250.0
+pub const AUTOPILOT_MIN_QUIET_MS: f64 = 180.0
+pub const AUTOPILOT_MAX_SETTLE_MS: f64 = 1200.0
+pub const AUTOPILOT_IDLE_STEPS: i32 = 2
+pub const AUTOPILOT_IDLE_TIME_MS: f64 = 1500.0
+pub const AUTOPILOT_BACK_RATIO: f64 = 0.70
+pub const AUTOPILOT_RECOVER_WAIT_MS: f64 = 1500.0
+pub const AUTOPILOT_LOST_SETTLE_MS: f64 = 800.0
+
+@derive(Copy, Eq, Show)
+pub enum AutoPilotAxis {
+    Vertical,
+    Horizontal,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutoPilotEnd {
+    Edge,
+    NotScrolling,
+    Lost,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutoPilotCommand {
+    Scroll(i32),
+    Wait,
+    Finish(AutoPilotEnd),
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutoPilotSignal {
+    Moved,
+    Lost,
+    Realigned,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutoPilotPhase {
+    Moving(i32),
+    Settling(f64),
+    Backing(i32),
+    Awaiting(f64),
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutoPilotDirection {
+    Forward,
+    Backward,
+}
+
+@derive(Eq, Show)
+pub struct ScrollAutoPilot {
+    pub axis: AutoPilotAxis
+    pub toward_end: bool
+    pub inverted: bool
+    pub inverted_confirmed: bool
+    pub direction_checked: bool
+    pub verify_inverted_step: i32
+    pub uninvert_tried: bool
+    pub reverse_px: Option<i32>
+    pub window_px: i32
+    pub probe_count: i32
+    pub px_per_unit: f64
+    pub probe_index: i32
+    pub phase: AutoPilotPhase
+    pub quota: i32
+    pub step_sent: i32
+    pub back_remaining: i32
+    pub step_motion: i32
+    pub step_start_px: i32
+    pub last_motion_ms: f64
+    pub progressed: bool
+    pub ever_moved: bool
+    pub lost_at_ms: Option<f64>
+    pub idle_count: i32
+    pub recovery_total: Option<i32>
+    pub stalled_recoveries: i32
+}
+
+priv fn autopilot_units(window_px: i32, px_per_unit: f64, fraction: f64) -> i32 {
+    let raw = std.f64.round(window_px.to_f64() * fraction / px_per_unit).to_i32_sat()
+    std.num.clamp(raw, 1i32, 4000i32)
+}
+
+priv fn autopilot_chunk(pilot: ScrollAutoPilot) -> i32 {
+    let u = autopilot_units(pilot.window_px, pilot.px_per_unit, AUTOPILOT_TICK_TARGET)
+    std.num.clamp(u, 1i32, AUTOPILOT_MAX_CHUNK)
+}
+
+priv fn autopilot_is_recovering(pilot: ScrollAutoPilot) -> bool {
+    pilot.phase is .Backing(_) | .Awaiting(_)
+}
+
+priv fn autopilot_begin_step(mut pilot: ScrollAutoPilot) {
+    pilot.step_sent = 0i32
+    pilot.step_motion = 0i32
+    pilot.progressed = false
+    if pilot.verify_inverted_step == 1i32 {
+        pilot.verify_inverted_step = 2i32
+    }
+    pilot.phase = .Moving(pilot.quota)
+}
+
+/// Creates a new `ScrollAutoPilot` with first-step quota set to 25% of `window_px`.
+pub fn scroll_autopilot_new(
+    window_px: i32,
+    px_per_unit: f64,
+    probe_count: i32,
+    axis: AutoPilotAxis,
+    direction: AutoPilotDirection,
+    inverted: bool,
+) -> ScrollAutoPilot {
+    let wp = std.num.max(1i32, window_px)
+    let pc = std.num.max(1i32, probe_count)
+    let ppu = std.f64.clamp(px_per_unit, 0.2, 20.0)
+    let q = autopilot_units(wp, ppu, AUTOPILOT_FIRST_TARGET)
+    let toward_end = direction is .Forward
+    ScrollAutoPilot {
+        axis,
+        toward_end,
+        inverted,
+        inverted_confirmed: false,
+        direction_checked: false,
+        verify_inverted_step: 0i32,
+        uninvert_tried: false,
+        reverse_px: .None,
+        window_px: wp,
+        probe_count: pc,
+        px_per_unit: ppu,
+        probe_index: 0i32,
+        phase: .Moving(q),
+        quota: q,
+        step_sent: 0i32,
+        back_remaining: 0i32,
+        step_motion: 0i32,
+        step_start_px: 0i32,
+        last_motion_ms: std.f64.NEG_INFINITY,
+        progressed: false,
+        ever_moved: false,
+        lost_at_ms: .None,
+        idle_count: 0i32,
+        recovery_total: .None,
+        stalled_recoveries: 0i32,
+    }
+}
+
+/// Computes main probe (56%, 55%) and fallback probes (30%, 52%) and (78%, 52%).
+/// For narrow selections (< 120pt), returns a single center probe (50%, 55%).
+pub fn scroll_autopilot_probe_points(selection: Rect, window: Option<Rect>) -> Vec<Point> {
+    let box_r = rect_normalize(selection)
+    if window is .Some(w) {
+        if rect_intersect(box_r, w) is .Some(inter) {
+            let sel_area = box_r.w * box_r.h
+            let inter_area = inter.w * inter.h
+            if sel_area > 0.0 && inter_area >= sel_area * 0.5 {
+                box_r = inter
+            }
+        }
+    }
+    let out: Vec<Point> = []
+    if box_r.w < 120.0 {
+        out.push(Point { x: box_r.x + box_r.w * 0.5, y: box_r.y + box_r.h * 0.55 })
+        return out
+    }
+    out.push(Point { x: box_r.x + box_r.w * 0.56, y: box_r.y + box_r.h * 0.55 })
+    out.push(Point { x: box_r.x + box_r.w * 0.30, y: box_r.y + box_r.h * 0.52 })
+    out.push(Point { x: box_r.x + box_r.w * 0.78, y: box_r.y + box_r.h * 0.52 })
+    out
+}
+
+/// Converts autopilot scroll units to Quartz `(dx, dy)` wheel deltas.
+pub fn scroll_autopilot_wheel_deltas(pilot: ScrollAutoPilot, units: i32) -> (i32, i32) {
+    let neg_forward = pilot.toward_end != pilot.inverted
+    let delta = if neg_forward { -units } else { units }
+    match pilot.axis {
+        .Horizontal => (delta, 0i32),
+        .Vertical => (0i32, delta),
+    }
+}
+
+/// Returns true when user/page moved backward by more than 1/3 viewport.
+pub fn scroll_autopilot_should_yield(pilot: ScrollAutoPilot) -> bool {
+    let rev = pilot.reverse_px ?? 0i32
+    rev > (pilot.window_px / 3i32)
+}
+
+/// Feeds stitcher feedback (`Moved`, `Lost`, `Realigned`) into the autopilot state machine.
+pub fn scroll_autopilot_note(
+    mut pilot: ScrollAutoPilot,
+    signal: AutoPilotSignal,
+    now_ms: f64,
+    movement_px: i32,
+    viewport_px: i32,
+) {
+    if viewport_px > 0i32 {
+        pilot.window_px = viewport_px
+    }
+    let is_moved = signal is .Moved
+    let is_realigned_move = (signal is .Realigned) && movement_px != 0i32
+    if is_moved || is_realigned_move {
+        pilot.last_motion_ms = now_ms
+        if movement_px != 0i32 {
+            pilot.progressed = true
+            pilot.ever_moved = true
+        }
+        if !autopilot_is_recovering(pilot) {
+            let progress = if pilot.toward_end { movement_px } else { -movement_px }
+            if progress > 0i32 {
+                pilot.reverse_px = .Some(0i32)
+            } else if pilot.reverse_px is .Some(prev_rev) {
+                pilot.reverse_px = .Some(prev_rev - progress)
+            }
+        }
+    }
+
+    match signal {
+        .Moved => {
+            pilot.step_motion += movement_px
+            let forward = if pilot.toward_end { movement_px > 0i32 } else { movement_px < 0i32 }
+            if pilot.inverted && forward {
+                pilot.inverted_confirmed = true
+                pilot.verify_inverted_step = 0i32
+            }
+            if !pilot.direction_checked && pilot.step_sent > 0i32 && movement_px != 0i32 {
+                pilot.direction_checked = true
+                if !forward {
+                    pilot.inverted = !pilot.inverted
+                    pilot.verify_inverted_step = if pilot.inverted { 1i32 } else { 0i32 }
+                    if !pilot.inverted {
+                        pilot.inverted_confirmed = false
+                    }
+                }
+            }
+        },
+        .Lost => {
+            if autopilot_is_recovering(pilot) {
+                return
+            }
+            if pilot.lost_at_ms is .None {
+                pilot.lost_at_ms = .Some(now_ms)
+            }
+            if pilot.phase is .Moving(_) {
+                if pilot.step_sent == 0i32 {
+                    let probe_q = std.num.min(autopilot_chunk(pilot), pilot.quota)
+                    pilot.phase = .Moving(probe_q)
+                } else {
+                    pilot.phase = .Settling(now_ms)
+                }
+            }
+        },
+        .Realigned => {
+            pilot.lost_at_ms = .None
+            if !autopilot_is_recovering(pilot) {
+                pilot.step_motion += movement_px
+                return
+            }
+            // Step halving after recovery to prevent repeated desync.
+            pilot.quota = std.num.max(1i32, pilot.quota / 2i32)
+            pilot.idle_count = 0i32
+            autopilot_begin_step(mut pilot)
+        },
+    }
+}
+
+/// Advances the autopilot state machine by one tick at `now_ms` with stitched `total_px`.
+pub fn scroll_autopilot_next(
+    mut pilot: ScrollAutoPilot,
+    now_ms: f64,
+    total_px: i32,
+) -> AutoPilotCommand {
+    match pilot.phase {
+        .Moving(target) => {
+            if pilot.step_sent == 0i32 {
+                pilot.step_start_px = total_px
+            }
+            if pilot.step_sent >= target {
+                pilot.phase = .Settling(now_ms)
+                return .Wait
+            }
+            let c = std.num.min(autopilot_chunk(pilot), target - pilot.step_sent)
+            pilot.step_sent += c
+            .Scroll(c)
+        },
+        .Settling(since_ms) => {
+            let settled = (now_ms - since_ms) >= AUTOPILOT_MIN_SETTLE_MS
+                && (now_ms - pilot.last_motion_ms) >= AUTOPILOT_MIN_QUIET_MS
+            if !settled && (now_ms - since_ms) < AUTOPILOT_MAX_SETTLE_MS {
+                return .Wait
+            }
+            if pilot.lost_at_ms is .Some(lost_ms) {
+                // Wait 800ms for animations / lazy loads to settle before rolling back.
+                if (now_ms - lost_ms) < AUTOPILOT_LOST_SETTLE_MS {
+                    return .Wait
+                }
+                let moved = if pilot.toward_end { pilot.step_motion } else { -pilot.step_motion }
+                let expected = pilot.step_sent.to_f64() * pilot.px_per_unit
+                if pilot.step_sent == pilot.quota
+                    && moved >= (pilot.window_px / 5i32)
+                    && moved <= (pilot.window_px / 2i32)
+                    && std.f64.abs(moved.to_f64() - expected) <= expected * 0.02 {
+                    pilot.quota = autopilot_units(
+                        pilot.window_px,
+                        pilot.px_per_unit,
+                        AUTOPILOT_FIRST_TARGET * 0.5,
+                    )
+                    autopilot_begin_step(mut pilot)
+                    pilot.lost_at_ms = .Some(now_ms)
+                    return .Wait
+                }
+                pilot.lost_at_ms = .None
+                if pilot.recovery_total is .Some(prev_tot) {
+                    if total_px <= prev_tot {
+                        pilot.stalled_recoveries += 1i32
+                    } else {
+                        pilot.recovery_total = .Some(total_px)
+                        pilot.stalled_recoveries = 0i32
+                    }
+                } else {
+                    pilot.recovery_total = .Some(total_px)
+                    pilot.stalled_recoveries = 0i32
+                }
+                if pilot.step_sent <= 0i32 || pilot.stalled_recoveries >= 2i32 {
+                    return .Finish(.Lost)
+                }
+                pilot.direction_checked = true
+                pilot.reverse_px = .None
+                // 70% first rollback, then remaining 30% if still not aligned.
+                let first_back = std.num.max(
+                    1i32,
+                    (pilot.step_sent.to_f64() * AUTOPILOT_BACK_RATIO).to_i32_sat(),
+                )
+                pilot.back_remaining = pilot.step_sent - first_back
+                pilot.phase = .Backing(first_back)
+                return .Wait
+            }
+
+            if pilot.verify_inverted_step == 2i32 {
+                pilot.verify_inverted_step = 0i32
+                if pilot.inverted && !pilot.inverted_confirmed {
+                    pilot.inverted = false
+                    pilot.uninvert_tried = true
+                    pilot.idle_count = 0i32
+                    autopilot_begin_step(mut pilot)
+                    return .Wait
+                }
+            }
+
+            if pilot.progressed || (pilot.step_start_px > 0i32 && total_px > pilot.step_start_px) {
+                if !pilot.progressed {
+                    pilot.last_motion_ms = now_ms
+                }
+                pilot.ever_moved = true
+                pilot.idle_count = 0i32
+                if pilot.step_motion != 0i32 && pilot.step_sent > 0i32 {
+                    let abs_m = if pilot.step_motion < 0i32 { -pilot.step_motion } else { pilot.step_motion }
+                    let measured = abs_m.to_f64() / pilot.step_sent.to_f64()
+                    pilot.px_per_unit = std.f64.clamp((pilot.px_per_unit + measured) * 0.5, 0.2, 20.0)
+                }
+                pilot.quota = autopilot_units(pilot.window_px, pilot.px_per_unit, AUTOPILOT_STEP_TARGET)
+            } else if !pilot.ever_moved && (pilot.probe_index + 1i32) < pilot.probe_count {
+                pilot.probe_index += 1i32
+            } else if !pilot.ever_moved && pilot.inverted && !pilot.uninvert_tried {
+                pilot.inverted = false
+                pilot.inverted_confirmed = false
+                pilot.uninvert_tried = true
+                pilot.direction_checked = false
+                pilot.probe_index = 0i32
+                pilot.idle_count = 0i32
+            } else {
+                pilot.idle_count += 1i32
+                if pilot.idle_count >= AUTOPILOT_IDLE_STEPS
+                    && (now_ms - pilot.last_motion_ms) >= AUTOPILOT_IDLE_TIME_MS {
+                    let end = if pilot.ever_moved { AutoPilotEnd.Edge } else { AutoPilotEnd.NotScrolling }
+                    return .Finish(end)
+                }
+            }
+            autopilot_begin_step(mut pilot)
+            .Wait
+        },
+        .Backing(left) => {
+            if left <= 0i32 {
+                pilot.phase = .Awaiting(now_ms)
+                return .Wait
+            }
+            let c = std.num.min(autopilot_chunk(pilot), left)
+            pilot.phase = .Backing(left - c)
+            .Scroll(-c)
+        },
+        .Awaiting(since_ms) => {
+            if (now_ms - since_ms) < AUTOPILOT_RECOVER_WAIT_MS {
+                return .Wait
+            }
+            if pilot.back_remaining <= 0i32 {
+                return .Finish(.Lost)
+            }
+            let rem = pilot.back_remaining
+            pilot.back_remaining = 0i32
+            pilot.phase = .Backing(rem)
+            .Wait
+        },
+    }
+}
+
+// ============================================================================
+// 4. OCRDefaultPresentation
+// ============================================================================
+
+pub const OCR_LARGE_HEIGHT_PT: f64 = 400.0
+pub const OCR_LARGE_AREA_FRACTION: f64 = 1.0 / 3.0
+pub const OCR_DEFAULT_MAX_SILENT_LINES: u32 = 15
+pub const OCR_DEFAULT_MAX_SILENT_CHARS: u32 = 300
+
+@derive(Copy, Eq, Show)
+pub enum OCRDefaultPresentation {
+    Auto,
+    SilentCopy,
+    DualPane,
+}
+
+@derive(Copy, Eq, Show)
+pub struct OCRAutoOpenPolicy {
+    pub max_silent_lines: u32
+    pub max_silent_chars: u32
+    pub open_on_table: bool
+    pub open_on_large_region: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct OCRPresentationDecision {
+    pub opens_dual_pane: bool
+    pub reviews_long_result: bool
+}
+
+pub fn ocr_auto_open_policy_default() -> OCRAutoOpenPolicy {
+    OCRAutoOpenPolicy {
+        max_silent_lines: OCR_DEFAULT_MAX_SILENT_LINES,
+        max_silent_chars: OCR_DEFAULT_MAX_SILENT_CHARS,
+        open_on_table: true,
+        open_on_large_region: true,
+    }
+}
+
+/// Returns true if an OCR capture region is large (>400pt tall or >1/3 screen area).
+pub fn ocr_is_large_region(image_size_pt: Size, screen_size_pt: Size) -> bool {
+    if image_size_pt.h > OCR_LARGE_HEIGHT_PT {
+        return true
+    }
+    let screen_area = screen_size_pt.w * screen_size_pt.h
+    screen_area > 0.0 && (image_size_pt.w * image_size_pt.h) > (screen_area * OCR_LARGE_AREA_FRACTION)
+}
+
+@derive(Copy, Eq, Show)
+pub struct OCRPresentationInput {
+    pub image_size_pt: Size
+    pub screen_size_pt: Size
+    pub is_long_image: bool
+    pub option_held: bool
+}
+
+/// Pre-recognition OCR presentation decision (supports Option-key inversion).
+pub fn ocr_decide_presentation(
+    mode: OCRDefaultPresentation,
+    input: OCRPresentationInput,
+    policy: OCRAutoOpenPolicy,
+) -> OCRPresentationDecision {
+    let base_dual = match mode {
+        .SilentCopy => false,
+        .DualPane => true,
+        .Auto => {
+            policy.open_on_large_region
+                && (input.is_long_image || ocr_is_large_region(input.image_size_pt, input.screen_size_pt))
+        },
+    }
+    let opens_dual = if input.option_held { !base_dual } else { base_dual }
+    let has_post = policy.max_silent_lines > 0u32
+        || policy.max_silent_chars > 0u32
+        || policy.open_on_table
+    let reviews_long = (mode is .Auto) && !input.option_held && !opens_dual && has_post
+    OCRPresentationDecision {
+        opens_dual_pane: opens_dual,
+        reviews_long_result: reviews_long,
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Post-recognition escalation check: >15 non-empty lines, >300 non-whitespace chars,
+/// or detected table escalates silent OCR to dual-pane review.
+pub fn ocr_needs_dual_pane_review(text: str, has_table: bool, policy: OCRAutoOpenPolicy) -> bool {
+    if policy.open_on_table && has_table {
+        return true
+    }
+    let non_empty_lines = 0u32
+    let non_ws_chars = 0u32
+    let line_has_content = false
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '\n' {
+            if line_has_content {
+                non_empty_lines += 1u32
+                line_has_content = false
+            }
+        } else if !is_ascii_ws(b) {
+            line_has_content = true
+            // Count UTF-8 leading bytes (not 10xxxxxx continuation bytes) as characters.
+            if (b & 0xC0u8) != 0x80u8 {
+                non_ws_chars += 1u32
+            }
+        }
+    }
+    if line_has_content {
+        non_empty_lines += 1u32
+    }
+    if policy.max_silent_lines > 0u32 && non_empty_lines > policy.max_silent_lines {
+        return true
+    }
+    if policy.max_silent_chars > 0u32 && non_ws_chars > policy.max_silent_chars {
+        return true
+    }
+    false
+}
+
+// ============================================================================
+// 5. HotKeySpec & Conflict Detection
+// ============================================================================
+
+pub const MOD_CMD: u32 = 256u32
+pub const MOD_SHIFT: u32 = 512u32
+pub const MOD_OPTION: u32 = 2048u32
+pub const MOD_CTRL: u32 = 4096u32
+pub const KEYCODE_MODIFIER_ONLY: u32 = 65535u32
+
+@derive(Copy, Eq, Show)
+pub struct HotKeySpec {
+    pub action_id: u32
+    pub key_code: u32
+    pub modifiers: u32
+    pub is_double_tap: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum HotKeyConflictKind {
+    DuplicateBinding,
+    SinglePreemptsDoubleTap,
+    SystemReserved,
+}
+
+@derive(Eq)
+pub struct HotKeyConflict {
+    pub kind: HotKeyConflictKind
+    pub action_a: u32
+    pub action_b: u32
+    pub detail: str
+}
+
+pub fn hotkey_is_modifier_only(spec: HotKeySpec) -> bool {
+    spec.key_code == KEYCODE_MODIFIER_ONLY
+}
+
+/// Checks whether a hotkey matches a well-known macOS system-reserved shortcut.
+pub fn hotkey_is_system_reserved(spec: HotKeySpec) -> Option<str> {
+    if hotkey_is_modifier_only(spec) {
+        return .None
+    }
+    // Carbon virtual keycodes: Space=49, Tab=48, Esc=53, Q=12, 3=20, 4=21, 5=23.
+    let kc = spec.key_code
+    let m = spec.modifiers
+    if kc == 49u32 && m == MOD_CMD {
+        return .Some("Spotlight Search (Cmd+Space)")
+    }
+    if kc == 48u32 && (m == MOD_CMD || m == (MOD_CMD | MOD_SHIFT)) {
+        return .Some("Application Switcher (Cmd+Tab)")
+    }
+    if kc == 20u32 && (m == (MOD_CMD | MOD_SHIFT) || m == (MOD_CTRL | MOD_CMD | MOD_SHIFT)) {
+        return .Some("macOS Fullscreen Screenshot")
+    }
+    if kc == 21u32 && (m == (MOD_CMD | MOD_SHIFT) || m == (MOD_CTRL | MOD_CMD | MOD_SHIFT)) {
+        return .Some("macOS Area Screenshot")
+    }
+    if kc == 23u32 && m == (MOD_CMD | MOD_SHIFT) {
+        return .Some("macOS Screenshot & Recording")
+    }
+    if kc == 12u32 && m == (MOD_CTRL | MOD_CMD) {
+        return .Some("macOS Lock Screen (Ctrl+Cmd+Q)")
+    }
+    if kc == 53u32 && m == (MOD_OPTION | MOD_CMD) {
+        return .Some("macOS Force Quit (Opt+Cmd+Esc)")
+    }
+    .None
+}
+
+/// Compares two hotkey specs for binding or single-vs-double-tap conflict.
+pub fn hotkey_pair_conflicts(a: HotKeySpec, b: HotKeySpec) -> Option<HotKeyConflictKind> {
+    if a.key_code != b.key_code || a.modifiers != b.modifiers {
+        return .None
+    }
+    if a.is_double_tap == b.is_double_tap {
+        return .Some(.DuplicateBinding)
+    }
+    if !hotkey_is_modifier_only(a) && !hotkey_is_modifier_only(b) {
+        return .Some(.SinglePreemptsDoubleTap)
+    }
+    .None
+}
+
+/// Scans a list of hotkey specs for pairwise conflicts and macOS system reservations.
+pub fn hotkey_conflicts(specs: [HotKeySpec]) -> Vec<HotKeyConflict> {
+    let out: Vec<HotKeyConflict> = []
+    let n = specs.len()
+    for i in 0u64..n {
+        let a = specs[i]
+        if hotkey_is_system_reserved(a) is .Some(sys_name) {
+            out.push(HotKeyConflict {
+                kind: .SystemReserved,
+                action_a: a.action_id,
+                action_b: 0u32,
+                detail: sys_name,
+            })
+        }
+        for j in (i + 1u64)..n {
+            let b = specs[j]
+            if hotkey_pair_conflicts(a, b) is .Some(kind) {
+                let msg = match kind {
+                    .DuplicateBinding => "duplicate hotkey binding",
+                    .SinglePreemptsDoubleTap => "single-tap hotkey preempts double-tap binding",
+                    .SystemReserved => "system reserved",
+                }
+                out.push(HotKeyConflict {
+                    kind,
+                    action_a: a.action_id,
+                    action_b: b.action_id,
+                    detail: msg,
+                })
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 6. UpdateCheck: SemVer Parsing & Comparison
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SemVer {
+    pub major: u32
+    pub minor: u32
+    pub patch: u32
+    pub build: u32
+}
+
+priv fn parse_u32_digits(s: str) -> Option<u32> {
+    let n = s.len()
+    if n == 0u64 || n > 6u64 {
+        return .None
+    }
+    let acc = 0u32
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u32 + (b - '0').to_u32()
+    }
+    .Some(acc)
+}
+
+/// Parses numeric release versions (`"1.2.3"`, `"v1.2"`, `"1.2.3.4"`).
+/// Rejects prerelease suffixes (`"1.2.0-beta"`) and malformed strings.
+pub fn semver_parse(raw: str) -> Option<SemVer> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let body = if trimmed.byte(0u64) == 'v' || trimmed.byte(0u64) == 'V' {
+        let b = std.bytes.Bytes.with_capacity(trimmed.len() - 1u64)
+        for i in 1u64..trimmed.len() {
+            b.push_byte(trimmed.byte(i))
+        }
+        b.into_str_lossy()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return .None
+    }
+    let parts = body.split(".")
+    if parts.len() == 0u64 || parts.len() > 4u64 {
+        return .None
+    }
+    let .Some(major) = parse_u32_digits(parts[0u64]) else { return .None }
+    let minor = if parts.len() >= 2u64 {
+        let .Some(v) = parse_u32_digits(parts[1u64]) else { return .None }
+        v
+    } else {
+        0u32
+    }
+    let patch = if parts.len() >= 3u64 {
+        let .Some(v) = parse_u32_digits(parts[2u64]) else { return .None }
+        v
+    } else {
+        0u32
+    }
+    let build = if parts.len() == 4u64 {
+        let .Some(v) = parse_u32_digits(parts[3u64]) else { return .None }
+        v
+    } else {
+        0u32
+    }
+    .Some(SemVer { major, minor, patch, build })
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Compares two parsed versions lexicographically (major -> minor -> patch -> build).
+pub fn semver_compare(a: SemVer, b: SemVer) -> Ordering {
+    let c0 = cmp_u32(a.major, b.major)
+    if !(c0 is .Equal) { return c0 }
+    let c1 = cmp_u32(a.minor, b.minor)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = cmp_u32(a.patch, b.patch)
+    if !(c2 is .Equal) { return c2 }
+    cmp_u32(a.build, b.build)
+}
+
+/// Formats a `SemVer` as `"major.minor.patch"` (or `"major.minor.patch.build"` if `build > 0`).
+pub fn semver_format(v: SemVer) -> str {
+    if v.build > 0u32 {
+        "${v.major}.${v.minor}.${v.patch}.${v.build}"
+    } else {
+        "${v.major}.${v.minor}.${v.patch}"
+    }
+}
+
+/// Returns true iff both version strings parse as stable releases and `candidate > current`.
+pub fn update_check_is_newer(current: str, candidate: str) -> bool {
+    let .Some(cur) = semver_parse(current) else { return false }
+    let .Some(cand) = semver_parse(candidate) else { return false }
+    semver_compare(cand, cur) is .Greater
+}

@@ -1,0 +1,351 @@
+/// Unit tests for `core/policy.blood`: AutoSnapPolicy/StickyTrail,
+/// AutomaticCopyPolicy, ScrollInputActivity, ScrollAutoPilot state machine,
+/// OCRDefaultPresentation, HotKeySpec conflicts, and UpdateCheck SemVer.
+namespace myss_core
+
+// ============================================================================
+// AutoSnap Tests
+// ============================================================================
+
+test "AutoSnapMode active resolution and sticky trail monotonic/fallback/window reset" {
+    assert auto_snap_active_mode(.Off, false) == .Off
+    assert auto_snap_active_mode(.Off, true) == .WindowsAndControls
+    assert auto_snap_active_mode(.WindowsOnly, true) == .WindowsOnly
+    assert auto_snap_active_mode(.WindowsAndControls, true) == .WindowsAndControls
+
+    let win = rect(0.0, 0.0, 800.0, 600.0)
+    let panel = rect(20.0, 20.0, 300.0, 400.0)
+    let button = rect(40.0, 40.0, 100.0, 32.0)
+
+    let trail = sticky_trail_new()
+    // 1. Lock window, drill down into panel, then button.
+    assert sticky_trail_resolve(mut trail, .Some(win), point(60.0, 50.0), 1u64) == .Some(win)
+    assert sticky_trail_resolve(mut trail, .Some(panel), point(60.0, 50.0), 1u64) == .Some(panel)
+    assert sticky_trail_resolve(mut trail, .Some(button), point(60.0, 50.0), 1u64) == .Some(button)
+    assert trail.rects.len() == 3u64
+
+    // 2. While cursor remains inside button, probe returning outer window is rejected (monotonic).
+    assert sticky_trail_resolve(mut trail, .Some(win), point(65.0, 55.0), 1u64) == .Some(button)
+
+    // 3. Cursor moves outside button but stays inside panel -> falls back to panel.
+    assert sticky_trail_resolve(mut trail, .Some(win), point(200.0, 200.0), 1u64) == .Some(panel)
+    assert trail.rects.len() == 2u64
+
+    // 4. Switching window_id resets trail completely.
+    let other_win = rect(900.0, 0.0, 400.0, 400.0)
+    assert sticky_trail_resolve(mut trail, .Some(other_win), point(950.0, 50.0), 2u64) == .Some(other_win)
+    assert trail.rects.len() == 1u64
+}
+
+test "AutoSnapPolicy hover dwell debounce across gaps and window changes" {
+    let policy = auto_snap_policy_new(.WindowsAndControls)
+    let win = rect(0.0, 0.0, 800.0, 600.0)
+    let child = rect(100.0, 100.0, 120.0, 80.0)
+
+    // First lock applies immediately.
+    assert auto_snap_policy_step(mut policy, 10u64, .Some(win), point(150.0, 140.0), 1000i64) == .Some(win)
+
+    // Moving onto interior of smaller child requires 24ms dwell.
+    assert auto_snap_policy_step(mut policy, 10u64, .Some(child), point(150.0, 140.0), 1010i64) == .Some(win)
+    assert auto_snap_policy_step(mut policy, 10u64, .Some(child), point(150.0, 140.0), 1025i64) == .Some(win)
+    assert auto_snap_policy_step(mut policy, 10u64, .Some(child), point(150.0, 140.0), 1035i64) == .Some(child)
+
+    // Brief probe gap (.None) within grace window preserves highlight.
+    assert auto_snap_policy_step(mut policy, 10u64, .None, point(150.0, 140.0), 1055i64) == .Some(child)
+
+    // Window change resets and locks new window immediately.
+    let win2 = rect(50.0, 50.0, 500.0, 500.0)
+    assert auto_snap_policy_step(mut policy, 11u64, .Some(win2), point(200.0, 200.0), 1060i64) == .Some(win2)
+
+    // Off mode returns .None.
+    let off_policy = auto_snap_policy_new(.Off)
+    assert auto_snap_policy_step(mut off_policy, 1u64, .Some(win), point(100.0, 100.0), 100i64) == .None
+}
+
+test "auto_snap cache merge evicts stale entries and enforces capacity" {
+    let e1 = SnapCacheEntry { rect: rect(0.0, 0.0, 100.0, 100.0), is_leaf: false, is_panel: true, is_row: false }
+    let e2 = SnapCacheEntry { rect: rect(10.0, 10.0, 50.0, 50.0), is_leaf: true, is_panel: false, is_row: false }
+    let e3 = SnapCacheEntry { rect: rect(200.0, 0.0, 80.0, 80.0), is_leaf: true, is_panel: false, is_row: false }
+    let merged = auto_snap_merge_cache([e1, e2], [e1, e3], .Some(point(25.0, 25.0)), 2u64)
+    // e2 covered (25, 25) but was not re-confirmed -> evicted; e1 and e3 kept.
+    assert merged.len() == 2u64
+    assert merged[0u64].rect == e1.rect
+    assert merged[1u64].rect == e3.rect
+}
+
+// ============================================================================
+// AutomaticCopyPolicy Tests
+// ============================================================================
+
+test "AutomaticCopyPolicy separates hardware/human Cmd+C from synthetic PopClip/Doubao Cmd+C" {
+    let p = auto_copy_policy_new()
+    auto_copy_mouse_down(mut p, 1u32)
+    auto_copy_mouse_dragged(mut p, 1000i64)
+    auto_copy_mouse_up(mut p, 1100i64)
+
+    // Real hardware keyboard (source_pid == 0) is never blocked even 10ms after mouse up.
+    assert !auto_copy_is_synthetic(p, 0i32, 1110i64)
+
+    // PopClip synthetic Cmd+C (source_pid != 0, no Cmd press event) 200ms after release -> blocked.
+    assert auto_copy_is_synthetic(p, 4231i32, 1300i64)
+
+    // Doubao synthetic Cmd+C sending Cmd + C only 10ms apart (< 40ms lead) -> blocked.
+    auto_copy_modifiers_changed(mut p, .SyntheticPressed, 1350i64)
+    assert auto_copy_is_synthetic(p, 5100i32, 1360i64)
+
+    // Human remapped chord with >= 40ms Cmd lead after release -> allowed.
+    assert !auto_copy_is_synthetic(p, 5100i32, 1390i64)
+
+    // Beyond 1000ms watch window -> allowed.
+    auto_copy_modifiers_changed(mut p, .Released, 1400i64)
+    assert !auto_copy_is_synthetic(p, 4231i32, 2100i64)
+
+    // Physical keyboard Cmd held before release -> allowed until released.
+    let p2 = auto_copy_policy_new()
+    auto_copy_modifiers_changed(mut p2, .KeyboardPressed, 500i64)
+    auto_copy_mouse_down(mut p2, 2u32)
+    auto_copy_mouse_up(mut p2, 600i64)
+    assert !auto_copy_is_synthetic(p2, 999i32, 620i64)
+    auto_copy_release_keyboard_cmd(mut p2)
+    assert auto_copy_is_synthetic(p2, 999i32, 620i64)
+}
+
+// ============================================================================
+// ScrollInputActivity & ScrollAutoPilot Tests
+// ============================================================================
+
+test "ScrollInputActivity 1000ms idle threshold" {
+    assert scroll_input_clock_available(250.0)
+    assert !scroll_input_clock_available(1000.0)
+    assert !scroll_input_clock_available(-1.0)
+
+    assert scroll_input_is_active(5000.0, 2000.0, true)
+    assert scroll_input_is_active(200.0, 500.0, false)
+    // Input happened before session started -> not active.
+    assert !scroll_input_is_active(600.0, 500.0, false)
+    // Input happened > 1000ms ago -> idle.
+    assert !scroll_input_is_active(1200.0, 5000.0, false)
+}
+
+test "ScrollAutoPilot probe points, 25%->40% step sizing, and edge confirmation" {
+    let probes = scroll_autopilot_probe_points(rect(100.0, 200.0, 500.0, 400.0), .None)
+    assert probes.len() == 3u64
+    assert std.f64.abs(probes[0u64].x - 380.0) <= 1.0e-6
+    assert std.f64.abs(probes[0u64].y - 420.0) <= 1.0e-6
+    assert std.f64.abs(probes[1u64].x - 250.0) <= 1.0e-6
+    assert std.f64.abs(probes[2u64].x - 490.0) <= 1.0e-6
+
+    let narrow = scroll_autopilot_probe_points(rect(0.0, 0.0, 80.0, 200.0), .None)
+    assert narrow.len() == 1u64
+    assert std.f64.abs(narrow[0u64].x - 40.0) <= 1.0e-6
+
+    // 400px viewport at 2.0 px/unit: first step = 25% = 100px = 50 units; next = 40% = 160px = 80 units.
+    let pilot = scroll_autopilot_new(400i32, 2.0, 3i32, .Vertical, .Forward, false)
+    assert pilot.quota == 50i32
+    assert scroll_autopilot_wheel_deltas(pilot, 10i32) == (0i32, -10i32)
+
+    // Drain first step (chunks of min(12, 5% = 10) -> 10 units * 5 ticks).
+    let t = 0.0
+    let sent = 0i32
+    for _ in 0u64..10u64 {
+        let cmd = scroll_autopilot_next(mut pilot, t, 400i32)
+        if cmd is .Scroll(u) {
+            sent += u
+        } else {
+            break
+        }
+        t += 16.0
+    }
+    assert sent == 50i32
+
+    // Report forward movement matching 100px, then let settle (min 250ms & 180ms quiet).
+    scroll_autopilot_note(mut pilot, .Moved, t, 100i32, 400i32)
+    let _ = scroll_autopilot_next(mut pilot, t + 300.0, 500i32)
+    // Subsequent step expands to 40% = 80 units!
+    assert pilot.quota == 80i32
+
+    // Now simulate end-of-page: 2 idle steps with >= 1500ms since last motion -> Finish(.Edge).
+    let now = t + 400.0
+    let ended: Option<AutoPilotEnd> = .None
+    for _ in 0u64..200u64 {
+        let cmd = scroll_autopilot_next(mut pilot, now, 500i32)
+        if cmd is .Finish(e) {
+            ended = .Some(e)
+            break
+        }
+        now += 100.0
+    }
+    assert ended == .Some(.Edge)
+}
+
+test "ScrollAutoPilot desync 800ms settle, 70%/30% rollback, and step halving on realign" {
+    let pilot = scroll_autopilot_new(400i32, 2.0, 1i32, .Vertical, .Forward, false)
+    // Send 20 units (2 ticks of 10), then signal Lost at t=50.
+    assert scroll_autopilot_next(mut pilot, 0.0, 400i32) == .Scroll(10i32)
+    assert scroll_autopilot_next(mut pilot, 20.0, 400i32) == .Scroll(10i32)
+    scroll_autopilot_note(mut pilot, .Lost, 50.0, 0i32, 400i32)
+
+    // Before 800ms lost settle elapses -> must keep waiting.
+    assert scroll_autopilot_next(mut pilot, 500.0, 400i32) == .Wait
+    assert scroll_autopilot_next(mut pilot, 840.0, 400i32) == .Wait
+
+    // At t=860 (>= 50 + 800) -> enters 70% rollback (70% of 20 = 14 units back, 6 remaining).
+    assert scroll_autopilot_next(mut pilot, 860.0, 400i32) == .Wait
+    assert pilot.back_remaining == 6i32
+    let back1 = scroll_autopilot_next(mut pilot, 880.0, 400i32)
+    assert back1 == .Scroll(-10i32)
+    let back2 = scroll_autopilot_next(mut pilot, 900.0, 400i32)
+    assert back2 == .Scroll(-4i32)
+
+    // If realigned during recovery -> quota halves (50 -> 25) and resumes moving!
+    let prev_quota = pilot.quota
+    scroll_autopilot_note(mut pilot, .Realigned, 920.0, 0i32, 400i32)
+    assert pilot.quota == prev_quota / 2i32
+    assert pilot.phase is .Moving(_)
+}
+
+test "ScrollAutoPilot completes 30% second rollback then finishes Lost when unaligned" {
+    let pilot = scroll_autopilot_new(400i32, 2.0, 1i32, .Vertical, .Forward, false)
+    assert scroll_autopilot_next(mut pilot, 0.0, 400i32) == .Scroll(10i32)
+    scroll_autopilot_note(mut pilot, .Lost, 10.0, 0i32, 400i32)
+    // Wait out 800ms desync settle -> 70% of 10 = 7 units back, 3 remaining.
+    assert scroll_autopilot_next(mut pilot, 820.0, 400i32) == .Wait
+    assert scroll_autopilot_next(mut pilot, 840.0, 400i32) == .Scroll(-7i32)
+    // Enter awaiting, wait 1500ms -> start remaining 30% (3 units).
+    assert scroll_autopilot_next(mut pilot, 860.0, 400i32) == .Wait
+    assert scroll_autopilot_next(mut pilot, 2000.0, 400i32) == .Wait
+    assert scroll_autopilot_next(mut pilot, 2370.0, 400i32) == .Wait
+    assert scroll_autopilot_next(mut pilot, 2390.0, 400i32) == .Scroll(-3i32)
+    assert scroll_autopilot_next(mut pilot, 2410.0, 400i32) == .Wait
+    // Wait another 1500ms with 0 remaining -> Finish(.Lost).
+    assert scroll_autopilot_next(mut pilot, 3920.0, 400i32) == .Finish(.Lost)
+}
+
+test "ScrollAutoPilot rotates fallback probes then finishes NotScrolling, and detects inversion" {
+    let pilot = scroll_autopilot_new(400i32, 2.0, 3i32, .Vertical, .Forward, false)
+    let now = 0.0
+    let ended: Option<AutoPilotEnd> = .None
+    for _ in 0u64..300u64 {
+        let cmd = scroll_autopilot_next(mut pilot, now, 400i32)
+        if cmd is .Finish(e) {
+            ended = .Some(e)
+            break
+        }
+        now += 100.0
+    }
+    assert pilot.probe_index == 2i32
+    assert ended == .Some(.NotScrolling)
+
+    // Direction inversion auto-detection on reversed first movement.
+    let inv_pilot = scroll_autopilot_new(400i32, 2.0, 1i32, .Vertical, .Forward, false)
+    assert scroll_autopilot_next(mut inv_pilot, 0.0, 400i32) == .Scroll(10i32)
+    scroll_autopilot_note(mut inv_pilot, .Moved, 20.0, -20i32, 400i32)
+    assert inv_pilot.inverted
+    assert scroll_autopilot_wheel_deltas(inv_pilot, 10i32) == (0i32, 10i32)
+}
+
+// ============================================================================
+// OCRDefaultPresentation, HotKeySpec & UpdateCheck Tests
+// ============================================================================
+
+test "OCRDefaultPresentation area routing and >15-line / table dual-pane escalation" {
+    let pol = ocr_auto_open_policy_default()
+    let screen = size(1440.0, 900.0)
+
+    // Small region in Auto -> silent copy with post-recognition review enabled.
+    let small = ocr_decide_presentation(
+        .Auto,
+        OCRPresentationInput { image_size_pt: size(200.0, 100.0), screen_size_pt: screen, is_long_image: false, option_held: false },
+        pol,
+    )
+    assert !small.opens_dual_pane && small.reviews_long_result
+
+    // Tall region (> 400pt) or > 1/3 screen area or long image -> immediate dual-pane.
+    assert ocr_decide_presentation(
+        .Auto,
+        OCRPresentationInput { image_size_pt: size(200.0, 450.0), screen_size_pt: screen, is_long_image: false, option_held: false },
+        pol,
+    ).opens_dual_pane
+    assert ocr_decide_presentation(
+        .Auto,
+        OCRPresentationInput { image_size_pt: size(1200.0, 390.0), screen_size_pt: screen, is_long_image: false, option_held: false },
+        pol,
+    ).opens_dual_pane
+    assert ocr_decide_presentation(
+        .Auto,
+        OCRPresentationInput { image_size_pt: size(200.0, 100.0), screen_size_pt: screen, is_long_image: true, option_held: false },
+        pol,
+    ).opens_dual_pane
+
+    // Option-held flips decision and disables post-recognition auto-review.
+    let opt = ocr_decide_presentation(
+        .Auto,
+        OCRPresentationInput { image_size_pt: size(200.0, 100.0), screen_size_pt: screen, is_long_image: false, option_held: true },
+        pol,
+    )
+    assert opt.opens_dual_pane && !opt.reviews_long_result
+
+    // 15 lines stays silent; 16 lines escalates; table escalates.
+    let fifteen = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n\n"
+    let sixteen = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16"
+    assert !ocr_needs_dual_pane_review(fifteen, false, pol)
+    assert ocr_needs_dual_pane_review(sixteen, false, pol)
+    assert ocr_needs_dual_pane_review("short", true, pol)
+}
+
+test "HotKeySpec conflict detection covers duplicate, single-vs-double-tap, and system reserved" {
+    let specs: Vec<HotKeySpec> = [
+        HotKeySpec { action_id: 1u32, key_code: 0u32, modifiers: MOD_OPTION, is_double_tap: false },
+        HotKeySpec { action_id: 2u32, key_code: 0u32, modifiers: MOD_OPTION, is_double_tap: false },
+        HotKeySpec { action_id: 3u32, key_code: 0u32, modifiers: MOD_OPTION, is_double_tap: true },
+        HotKeySpec { action_id: 4u32, key_code: 49u32, modifiers: MOD_CMD, is_double_tap: false },
+        HotKeySpec { action_id: 5u32, key_code: KEYCODE_MODIFIER_ONLY, modifiers: MOD_CMD, is_double_tap: true },
+    ]
+    let conflicts = hotkey_conflicts(specs)
+    let has_dup = false
+    let has_preempt = false
+    let has_sys = false
+    for i in 0u64..conflicts.len() {
+        let c = conflicts[i]
+        if c.kind is .DuplicateBinding { has_dup = true }
+        if c.kind is .SinglePreemptsDoubleTap { has_preempt = true }
+        if c.kind is .SystemReserved && c.action_a == 4u32 { has_sys = true }
+        assert c.action_a != 5u32
+    }
+    assert has_dup && has_preempt && has_sys
+
+    // Non-conflicting specs yield 0 conflicts.
+    let clean: Vec<HotKeySpec> = [
+        HotKeySpec { action_id: 1u32, key_code: 0u32, modifiers: MOD_OPTION, is_double_tap: false },
+        HotKeySpec { action_id: 2u32, key_code: 1u32, modifiers: MOD_OPTION, is_double_tap: false },
+    ]
+    assert hotkey_conflicts(clean).is_empty()
+}
+
+test "UpdateCheck SemVer parse, compare, format, and newer-version check" {
+    let v12 = semver_parse("v1.2") ?? SemVer { major: 0u32, minor: 0u32, patch: 0u32, build: 0u32 }
+    let v120 = semver_parse(" 1.2.0 ") ?? SemVer { major: 0u32, minor: 0u32, patch: 0u32, build: 0u32 }
+    let v110 = semver_parse("V1.10.0") ?? SemVer { major: 0u32, minor: 0u32, patch: 0u32, build: 0u32 }
+    let v4 = semver_parse("1.2.3.4") ?? SemVer { major: 0u32, minor: 0u32, patch: 0u32, build: 0u32 }
+
+    assert v12 == v120
+    assert semver_compare(v12, v120) is .Equal
+    assert semver_compare(v120, v110) is .Less
+    assert semver_compare(v110, v120) is .Greater
+    assert semver_format(v120) == "1.2.0"
+    assert semver_format(v4) == "1.2.3.4"
+
+    // Reject prereleases and malformed versions.
+    assert semver_parse("1.2.0-beta") == .None
+    assert semver_parse("") == .None
+    assert semver_parse("v") == .None
+    assert semver_parse("1..2") == .None
+    assert semver_parse("1.2.3.4.5") == .None
+    assert semver_parse("1234567.0.0") == .None
+
+    assert update_check_is_newer("1.2.0", "v1.2.1")
+    assert update_check_is_newer("1.9.9", "1.10.0")
+    assert !update_check_is_newer("1.2.0", "1.2")
+    assert !update_check_is_newer("1.2.1", "1.2.0")
+    assert !update_check_is_newer("1.2.0", "1.3.0-rc1")
+}

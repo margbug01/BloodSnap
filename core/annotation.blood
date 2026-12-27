@@ -1,0 +1,641 @@
+/// 12-tool annotation model, pure bounding boxes, hit-testing, handle resizing,
+/// incremental stroke extension, and segmented eraser splitting.
+namespace myss_core
+
+@derive(Copy, Eq, Show)
+pub enum ArrowHeadStyle {
+    Classic,
+    Tapered,
+    OpenV,
+    Double,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FillStyle {
+    Stroke,
+    Dashed,
+    Filled,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnnotationStyle {
+    pub color: Rgba
+    pub stroke_width: f64
+    pub font_size: f64
+    pub block_radius: f64
+    pub opacity: f64
+    pub arrow_style: ArrowHeadStyle
+    pub fill_style: FillStyle
+    pub text_capsule: bool
+}
+
+/// Complete 12-tool annotation entity covering Rect, Ellipse, Arrow, Line, Pen,
+/// Marker, Text, Counter, Mosaic, Blur, Spotlight, and Crop.
+@derive(Eq)
+pub struct Annotation {
+    pub id: u64
+    pub tool: ToolKind
+    pub start: Point
+    pub end: Point
+    pub points: Vec<Point>
+    pub text: str
+    pub counter: u32
+    pub style: AnnotationStyle
+}
+
+/// Result of erasing along a segment against a single annotation.
+pub struct EraseOutcome {
+    pub changed: bool
+    pub remaining: Vec<Annotation>
+}
+
+pub fn annotation_style_default() -> AnnotationStyle {
+    AnnotationStyle {
+        color: rgba(255u8, 59u8, 48u8, 255u8),
+        stroke_width: 3.0,
+        font_size: 18.0,
+        block_radius: 10.0,
+        opacity: 1.0,
+        arrow_style: .Classic,
+        fill_style: .Stroke,
+        text_capsule: false,
+    }
+}
+
+pub fn style_marker_width(s: AnnotationStyle) -> f64 {
+    std.f64.max(14.0, s.stroke_width * 4.2)
+}
+
+pub fn style_counter_radius(s: AnnotationStyle) -> f64 {
+    std.f64.max(12.0, 9.0 + s.stroke_width * 1.4)
+}
+
+pub fn style_eraser_radius(s: AnnotationStyle) -> f64 {
+    std.f64.max(6.0, 4.0 + s.stroke_width * 1.8)
+}
+
+/// Builds a box-based annotation (`Rect`, `Ellipse`, `Mosaic`, `Blur`, `Spotlight`, `Crop`).
+pub fn annotation_new_box(id: u64, tool: ToolKind, r: Rect, style: AnnotationStyle) -> Annotation {
+    let nr = rect_normalize(r)
+    Annotation {
+        id,
+        tool,
+        start: point(nr.x, nr.y),
+        end: point(nr.x + nr.w, nr.y + nr.h),
+        points: [],
+        text: "",
+        counter: 0u32,
+        style,
+    }
+}
+
+/// Builds a segment-based annotation (`Arrow`, `Line`).
+pub fn annotation_new_segment(
+    id: u64,
+    tool: ToolKind,
+    start: Point,
+    end: Point,
+    style: AnnotationStyle,
+) -> Annotation {
+    Annotation {
+        id,
+        tool,
+        start,
+        end,
+        points: [],
+        text: "",
+        counter: 0u32,
+        style,
+    }
+}
+
+/// Builds a polyline stroke annotation (`Pen`, `Marker`).
+pub fn annotation_new_stroke(
+    id: u64,
+    tool: ToolKind,
+    pts: [Point],
+    style: AnnotationStyle,
+) -> Annotation {
+    let copied = Vec.with_capacity<Point>(pts.len())
+    for i in 0u64..pts.len() {
+        copied.push(pts[i])
+    }
+    let s = if copied.len() > 0u64 { copied[0u64] } else { point(0.0, 0.0) }
+    let e = if copied.len() > 0u64 { copied[copied.len() - 1u64] } else { point(0.0, 0.0) }
+    Annotation {
+        id,
+        tool,
+        start: s,
+        end: e,
+        points: copied,
+        text: "",
+        counter: 0u32,
+        style,
+    }
+}
+
+/// Builds a text callout annotation.
+pub fn annotation_new_text(
+    id: u64,
+    origin: Point,
+    box_size: Size,
+    content: str,
+    style: AnnotationStyle,
+) -> Annotation {
+    let w = std.f64.max(20.0, box_size.w)
+    let h = std.f64.max(20.0, box_size.h)
+    Annotation {
+        id,
+        tool: .Text,
+        start: origin,
+        end: point(origin.x + w, origin.y + h),
+        points: [],
+        text: content.clone(),
+        counter: 0u32,
+        style,
+    }
+}
+
+/// Builds a numbered step counter badge annotation.
+pub fn annotation_new_counter(
+    id: u64,
+    center: Point,
+    counter: u32,
+    style: AnnotationStyle,
+) -> Annotation {
+    Annotation {
+        id,
+        tool: .Counter,
+        start: center,
+        end: center,
+        points: [],
+        text: "",
+        counter,
+        style,
+    }
+}
+
+priv fn polyline_raw_bounds(pts: [Point]) -> Rect {
+    if pts.len() == 0u64 {
+        return rect(0.0, 0.0, 0.0, 0.0)
+    }
+    let min_x = pts[0u64].x
+    let max_x = pts[0u64].x
+    let min_y = pts[0u64].y
+    let max_y = pts[0u64].y
+    for i in 1u64..pts.len() {
+        let p = pts[i]
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y }
+}
+
+priv fn text_inner_rect(a: Annotation) -> Rect {
+    let raw = rect_from_points(a.start, a.end)
+    let est_w = std.f64.max(20.0, a.text.len().to_f64() * a.style.font_size * 0.6)
+    let est_h = std.f64.max(20.0, a.style.font_size * 1.4)
+    let w = if raw.w >= 20.0 { raw.w } else { est_w }
+    let h = if raw.h >= 20.0 { raw.h } else { est_h }
+    Rect { x: a.start.x, y: a.start.y, w, h }
+}
+
+/// Returns true if an annotation is degenerate (ghost click) and should not be committed.
+pub fn annotation_is_trivial(a: Annotation) -> bool {
+    match a.tool {
+        .Select => true,
+        .Rect | .Ellipse | .Mosaic | .Blur | .Spotlight | .Crop => {
+            let r = rect_from_points(a.start, a.end)
+            r.w < 3.0 || r.h < 3.0
+        },
+        .Arrow | .Line => {
+            a.points.is_empty() && point_distance(a.start, a.end) < 4.0
+        },
+        .Pen | .Marker => {
+            a.points.len() < 2u64
+        },
+        .Counter => false,
+        .Text => a.text.trim().is_empty(),
+    }
+}
+
+/// Returns the outer bounding box (including stroke width / arrowhead / badge padding).
+pub fn annotation_bounds(a: Annotation) -> Rect {
+    let pad = a.style.stroke_width * 0.5 + 2.0
+    match a.tool {
+        .Select => rect(0.0, 0.0, 0.0, 0.0),
+        .Rect | .Ellipse => {
+            rect_inset(rect_from_points(a.start, a.end), -pad, -pad)
+        },
+        .Mosaic | .Blur | .Spotlight | .Crop => {
+            rect_from_points(a.start, a.end)
+        },
+        .Line => {
+            let r = rect_from_points(a.start, a.end)
+            if !a.points.is_empty() {
+                let pb = polyline_raw_bounds(a.points)
+                return rect_inset(rect_union(r, pb), -pad, -pad)
+            }
+            rect_inset(r, -pad, -pad)
+        },
+        .Arrow => {
+            let extra = std.f64.max(pad, std.f64.max(14.0, a.style.stroke_width * 4.4) * 0.55)
+            let r = rect_from_points(a.start, a.end)
+            if !a.points.is_empty() {
+                let pb = polyline_raw_bounds(a.points)
+                return rect_inset(rect_union(r, pb), -extra, -extra)
+            }
+            rect_inset(r, -extra, -extra)
+        },
+        .Pen => {
+            if a.points.is_empty() {
+                return rect(0.0, 0.0, 0.0, 0.0)
+            }
+            rect_inset(polyline_raw_bounds(a.points), -pad, -pad)
+        },
+        .Marker => {
+            if a.points.is_empty() {
+                return rect(0.0, 0.0, 0.0, 0.0)
+            }
+            let mpad = style_marker_width(a.style) * 0.5 + 2.0
+            rect_inset(polyline_raw_bounds(a.points), -mpad, -mpad)
+        },
+        .Counter => {
+            let rad = style_counter_radius(a.style) + 4.0
+            let badge = Rect {
+                x: a.start.x - rad,
+                y: a.start.y - rad,
+                w: rad * 2.0,
+                h: rad * 2.0,
+            }
+            if point_distance(a.start, a.end) > 1.0 {
+                let tail_box = Rect { x: a.end.x - 10.0, y: a.end.y - 10.0, w: 20.0, h: 20.0 }
+                return rect_union(badge, tail_box)
+            }
+            badge
+        },
+        .Text => {
+            rect_inset(text_inner_rect(a), -4.0, -2.0)
+        },
+    }
+}
+
+/// Hit-tests `pt` against `a` with click `tolerance`.
+pub fn annotation_hit_test(a: Annotation, pt: Point, tolerance: f64) -> bool {
+    let tol = std.f64.max(0.0, tolerance)
+    let half_w = a.style.stroke_width * 0.5 + tol
+    match a.tool {
+        .Select => false,
+        .Rect => {
+            let r = rect_from_points(a.start, a.end)
+            let outer = rect_inset(r, -half_w, -half_w)
+            if a.style.fill_style is .Filled {
+                return rect_contains(outer, pt)
+            }
+            let inner = rect_inset(r, half_w, half_w)
+            if inner.w <= 0.0 || inner.h <= 0.0 {
+                return rect_contains(outer, pt)
+            }
+            rect_contains(outer, pt) && !rect_contains(inner, pt)
+        },
+        .Ellipse => {
+            let r = rect_from_points(a.start, a.end)
+            hit_test_ellipse(pt, r, a.style.fill_style is .Filled, half_w)
+        },
+        .Mosaic | .Blur | .Spotlight | .Crop => {
+            let r = rect_from_points(a.start, a.end)
+            rect_contains(rect_inset(r, -tol, -tol), pt)
+        },
+        .Line | .Arrow => {
+            if a.points.is_empty() {
+                return distance_to_segment(pt, a.start, a.end) <= half_w
+            }
+            let full = Vec.with_capacity<Point>(a.points.len() + 2u64)
+            full.push(a.start)
+            for i in 0u64..a.points.len() {
+                full.push(a.points[i])
+            }
+            full.push(a.end)
+            distance_to_polyline(pt, full) <= half_w
+        },
+        .Pen => {
+            distance_to_polyline(pt, a.points) <= half_w
+        },
+        .Marker => {
+            let mw = style_marker_width(a.style) * 0.5 + tol
+            distance_to_polyline(pt, a.points) <= mw
+        },
+        .Counter => {
+            let rad = style_counter_radius(a.style) + tol
+            if point_distance(pt, a.start) <= rad {
+                return true
+            }
+            if point_distance(a.start, a.end) > 1.0 {
+                return distance_to_segment(pt, a.start, a.end) <= half_w
+            }
+            false
+        },
+        .Text => {
+            let box_r = rect_inset(text_inner_rect(a), -(4.0 + tol), -(2.0 + tol))
+            rect_contains(box_r, pt)
+        },
+    }
+}
+
+/// Returns a translated copy of `a` shifted by `(dx, dy)`.
+pub fn annotation_move(a: Annotation, dx: f64, dy: f64) -> Annotation {
+    let moved_pts = Vec.with_capacity<Point>(a.points.len())
+    for i in 0u64..a.points.len() {
+        let p = a.points[i]
+        moved_pts.push(Point { x: p.x + dx, y: p.y + dy })
+    }
+    Annotation {
+        id: a.id,
+        tool: a.tool,
+        start: Point { x: a.start.x + dx, y: a.start.y + dy },
+        end: Point { x: a.end.x + dx, y: a.end.y + dy },
+        points: moved_pts,
+        text: a.text.clone(),
+        counter: a.counter,
+        style: a.style,
+    }
+}
+
+priv fn clamp_point_opt(pt: Point, bounds: Option<Rect>) -> Point {
+    if bounds is .Some(b) {
+        let nb = rect_normalize(b)
+        if nb.w > 0.0 && nb.h > 0.0 {
+            return Point {
+                x: std.f64.clamp(pt.x, nb.x, nb.x + nb.w),
+                y: std.f64.clamp(pt.y, nb.y, nb.y + nb.h),
+            }
+        }
+    }
+    pt
+}
+
+/// Resizes or repositions an annotation via a handle drag.
+pub fn annotation_resize_handle(
+    a: Annotation,
+    handle: HandleKind,
+    delta: Point,
+    min_size: f64,
+    lock_aspect: bool,
+    bounds: Option<Rect>,
+) -> Annotation {
+    if handle is .None {
+        return a.clone()
+    }
+    match a.tool {
+        .Select => a.clone(),
+        .Rect | .Ellipse | .Mosaic | .Blur | .Spotlight | .Crop => {
+            let cur = rect_from_points(a.start, a.end)
+            let next = resize_rect(cur, handle, delta, min_size, lock_aspect, bounds)
+            Annotation {
+                id: a.id,
+                tool: a.tool,
+                start: Point { x: next.x, y: next.y },
+                end: Point { x: next.x + next.w, y: next.y + next.h },
+                points: [],
+                text: a.text.clone(),
+                counter: a.counter,
+                style: a.style,
+            }
+        },
+        .Arrow | .Line => {
+            if handle is .Body {
+                let moved = annotation_move(a, delta.x, delta.y)
+                if bounds is .Some(_) {
+                    moved.start = clamp_point_opt(moved.start, bounds)
+                    moved.end = clamp_point_opt(moved.end, bounds)
+                }
+                return moved
+            }
+            let out = a.clone()
+            let moves_start = handle is .TopLeft | .Left | .Top
+            if moves_start {
+                out.start = clamp_point_opt(
+                    Point { x: out.start.x + delta.x, y: out.start.y + delta.y },
+                    bounds,
+                )
+            } else {
+                out.end = clamp_point_opt(
+                    Point { x: out.end.x + delta.x, y: out.end.y + delta.y },
+                    bounds,
+                )
+            }
+            out
+        },
+        .Pen | .Marker => {
+            if a.points.is_empty() {
+                return a.clone()
+            }
+            if handle is .Body {
+                return annotation_move(a, delta.x, delta.y)
+            }
+            let raw = polyline_raw_bounds(a.points)
+            let src = Rect {
+                x: raw.x,
+                y: raw.y,
+                w: std.f64.max(1.0, raw.w),
+                h: std.f64.max(1.0, raw.h),
+            }
+            let dst = resize_rect(src, handle, delta, min_size, lock_aspect, bounds)
+            let scaled = Vec.with_capacity<Point>(a.points.len())
+            for i in 0u64..a.points.len() {
+                let p = a.points[i]
+                let nx = dst.x + ((p.x - src.x) / src.w) * dst.w
+                let ny = dst.y + ((p.y - src.y) / src.h) * dst.h
+                scaled.push(Point { x: nx, y: ny })
+            }
+            let s = scaled[0u64]
+            let e = scaled[scaled.len() - 1u64]
+            Annotation {
+                id: a.id,
+                tool: a.tool,
+                start: s,
+                end: e,
+                points: scaled,
+                text: a.text.clone(),
+                counter: a.counter,
+                style: a.style,
+            }
+        },
+        .Text => {
+            let cur = text_inner_rect(a)
+            let next = resize_rect(cur, handle, delta, std.f64.max(20.0, min_size), lock_aspect, bounds)
+            Annotation {
+                id: a.id,
+                tool: .Text,
+                start: Point { x: next.x, y: next.y },
+                end: Point { x: next.x + next.w, y: next.y + next.h },
+                points: [],
+                text: a.text.clone(),
+                counter: a.counter,
+                style: a.style,
+            }
+        },
+        .Counter => {
+            if handle is .Body {
+                let moved = annotation_move(a, delta.x, delta.y)
+                moved.start = clamp_point_opt(moved.start, bounds)
+                moved.end = clamp_point_opt(moved.end, bounds)
+                return moved
+            }
+            let out = a.clone()
+            let growth = (delta.x + delta.y) * 0.25
+            let new_w = std.f64.clamp(out.style.stroke_width + growth, 1.0, 18.0)
+            out.style.stroke_width = new_w
+            out
+        },
+    }
+}
+
+/// Appends a sample point to a freehand stroke (`Pen` / `Marker`), skipping sub-pixel jitter `< 0.5pt`.
+pub fn annotation_extend_stroke(mut a: Annotation, pt: Point) -> bool {
+    let is_stroke = a.tool is .Pen | .Marker
+    if !is_stroke {
+        return false
+    }
+    let n = a.points.len()
+    if n > 0u64 {
+        let last = a.points[n - 1u64]
+        if point_distance(last, pt) < 0.5 {
+            return false
+        }
+    } else {
+        a.start = pt
+    }
+    a.points.push(pt)
+    a.end = pt
+    true
+}
+
+priv fn split_polyline_by_eraser(
+    pts: [Point],
+    from: Point,
+    to: Point,
+    radius: f64,
+) -> (bool, Vec<Vec<Point>>) {
+    if pts.len() < 2u64 {
+        return (false, [])
+    }
+    let stroke_box = rect_inset(polyline_raw_bounds(pts), -radius, -radius)
+    let seg_box = rect_inset(rect_from_points(from, to), -0.5, -0.5)
+    if !rect_intersects(stroke_box, seg_box) {
+        return (false, [])
+    }
+
+    // Subdivide long segments to <= 4pt so fast-drawn strokes split cleanly in the middle.
+    let dense = Vec.with_capacity<Point>(pts.len() * 2u64)
+    dense.push(pts[0u64])
+    let seg_count = pts.len() - 1u64
+    for i in 0u64..seg_count {
+        let p0 = pts[i]
+        let p1 = pts[i + 1u64]
+        let d = point_distance(p0, p1)
+        let sub_f = std.f64.ceil(d / 4.0)
+        let sub = if sub_f < 1.0 { 1u64 } else { sub_f.to_u64() }
+        for s in 1u64..=sub {
+            let t = s.to_f64() / sub.to_f64()
+            dense.push(Point {
+                x: p0.x + (p1.x - p0.x) * t,
+                y: p0.y + (p1.y - p0.y) * t,
+            })
+        }
+    }
+
+    let any_erased = false
+    let chunks: Vec<Vec<Point>> = []
+    let current: Vec<Point> = []
+    for i in 0u64..dense.len() {
+        let pt = dense[i]
+        if distance_to_segment(pt, from, to) <= radius {
+            any_erased = true
+            if current.len() >= 2u64 {
+                chunks.push(current)
+                current = []
+            } else {
+                current.clear()
+            }
+        } else {
+            current.push(pt)
+        }
+    }
+    if current.len() >= 2u64 {
+        chunks.push(current)
+    }
+    (any_erased, chunks)
+}
+
+/// Applies a segmented eraser stroke (`from -> to`, `radius`) to a single annotation.
+/// - `Pen` / `Marker`: splits the stroke into surviving polyline chunks (reusing `a.id` for chunk 0 and allocating fresh IDs from `next_id` for split pieces).
+/// - All other tools: removes the whole annotation if any sampled probe hits it.
+pub fn annotation_erase_segment(
+    a: Annotation,
+    from: Point,
+    to: Point,
+    radius: f64,
+    mut next_id: u64,
+) -> EraseOutcome {
+    let r = std.f64.max(4.0, radius)
+    match a.tool {
+        .Pen | .Marker => {
+            let extra_w = if a.tool is .Marker {
+                style_marker_width(a.style) * 0.5
+            } else {
+                a.style.stroke_width * 0.5
+            }
+            let hit_r = r + extra_w
+            let (erased, chunks) = split_polyline_by_eraser(a.points, from, to, hit_r)
+            if !erased {
+                let keep: Vec<Annotation> = []
+                keep.push(a.clone())
+                return EraseOutcome { changed: false, remaining: keep }
+            }
+            let out: Vec<Annotation> = []
+            for i in 0u64..chunks.len() {
+                let chunk = chunks[i]
+                if chunk.len() >= 2u64 {
+                    let id = if i == 0u64 {
+                        a.id
+                    } else {
+                        let nid = next_id
+                        next_id += 1u64
+                        nid
+                    }
+                    out.push(annotation_new_stroke(id, a.tool, chunk, a.style))
+                }
+            }
+            EraseOutcome { changed: true, remaining: out }
+        },
+        _ => {
+            let quick = rect_inset(annotation_bounds(a), -(r + 2.0), -(r + 2.0))
+            let seg_box = rect_inset(rect_from_points(from, to), -0.5, -0.5)
+            if !rect_intersects(quick, seg_box) {
+                let keep: Vec<Annotation> = []
+                keep.push(a.clone())
+                return EraseOutcome { changed: false, remaining: keep }
+            }
+            let probe_step = std.f64.max(3.0, r * 0.5)
+            let seg_len = point_distance(from, to)
+            let steps_f = std.f64.ceil(seg_len / probe_step)
+            let steps = if steps_f < 1.0 { 1u64 } else { steps_f.to_u64() }
+            for i in 0u64..=steps {
+                let t = i.to_f64() / steps.to_f64()
+                let probe = Point {
+                    x: from.x + (to.x - from.x) * t,
+                    y: from.y + (to.y - from.y) * t,
+                }
+                if annotation_hit_test(a, probe, r) {
+                    return EraseOutcome { changed: true, remaining: [] }
+                }
+            }
+            let keep: Vec<Annotation> = []
+            keep.push(a.clone())
+            EraseOutcome { changed: false, remaining: keep }
+        },
+    }
+}

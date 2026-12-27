@@ -1,0 +1,429 @@
+/// Annotation document state with 100-step snapshot undo/redo history
+/// and deterministic 12-f64 flat command serialization for native rendering.
+namespace myss_core
+
+pub const MAX_UNDO_STEPS: u64 = 100
+pub const CMD_RECORD_STRIDE: u64 = 12
+
+// Deterministic cmd_kind codes emitted by `document_serialize_cmds`.
+// Record layout (12 f64s):
+//   [cmd_kind, x1, y1, x2, y2, r, g, b, a, stroke_w, extra1, extra2]
+pub const CMD_RECT: f64 = 1.0
+pub const CMD_ELLIPSE: f64 = 2.0
+pub const CMD_ARROW: f64 = 3.0
+pub const CMD_LINE: f64 = 4.0
+pub const CMD_PEN_SEG: f64 = 5.0
+pub const CMD_MARKER_SEG: f64 = 6.0
+pub const CMD_TEXT: f64 = 7.0
+pub const CMD_COUNTER: f64 = 8.0
+pub const CMD_MOSAIC: f64 = 9.0
+pub const CMD_BLUR: f64 = 10.0
+pub const CMD_SPOTLIGHT: f64 = 11.0
+pub const CMD_CROP: f64 = 12.0
+
+pub struct Document {
+    pub annotations: Vec<Annotation>
+    pub undo_stack: Vec<Vec<Annotation>>
+    pub redo_stack: Vec<Vec<Annotation>>
+    pub active_tool: ToolKind
+    pub active_style: AnnotationStyle
+    pub next_id: u64
+    pub next_counter: u32
+    pub selected_id: Option<u64>
+}
+
+pub fn document_new() -> Document {
+    Document {
+        annotations: [],
+        undo_stack: [],
+        redo_stack: [],
+        active_tool: .Select,
+        active_style: annotation_style_default(),
+        next_id: 1u64,
+        next_counter: 1u32,
+        selected_id: .None,
+    }
+}
+
+pub fn document_can_undo(doc: Document) -> bool {
+    !doc.undo_stack.is_empty()
+}
+
+pub fn document_can_redo(doc: Document) -> bool {
+    !doc.redo_stack.is_empty()
+}
+
+priv fn clone_annotations(src: [Annotation]) -> Vec<Annotation> {
+    let out = Vec.with_capacity<Annotation>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn recompute_next_counter(doc: Document) -> u32 {
+    let max_c = 0u32
+    for i in 0u64..doc.annotations.len() {
+        let a = doc.annotations[i]
+        if a.tool is .Counter && a.counter > max_c {
+            max_c = a.counter
+        }
+    }
+    max_c + 1u32
+}
+
+priv fn find_annotation_index(doc: Document, id: u64) -> Option<u64> {
+    for i in 0u64..doc.annotations.len() {
+        if doc.annotations[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn revalidate_selection(mut doc: Document) {
+    if doc.selected_id is .Some(sid) {
+        if find_annotation_index(doc, sid) is .None {
+            doc.selected_id = .None
+        }
+    }
+}
+
+priv fn push_undo_snapshot(mut doc: Document) {
+    let snap = clone_annotations(doc.annotations)
+    doc.undo_stack.push(snap)
+    if doc.undo_stack.len() > MAX_UNDO_STEPS {
+        let _ = doc.undo_stack.try_remove(0u64)
+    }
+    doc.redo_stack.clear()
+}
+
+/// Adds a non-trivial annotation to `doc`, recording one undo step and returning its assigned ID.
+pub fn document_add(mut doc: Document, ann: Annotation) -> Option<u64> {
+    if annotation_is_trivial(ann) {
+        return .None
+    }
+    let item = ann.clone()
+    let assigned_id = if item.id == 0u64 {
+        let nid = doc.next_id
+        doc.next_id += 1u64
+        nid
+    } else {
+        if item.id >= doc.next_id {
+            doc.next_id = item.id + 1u64
+        }
+        item.id
+    }
+    item.id = assigned_id
+    if item.tool is .Counter && item.counter == 0u32 {
+        item.counter = doc.next_counter
+    }
+    push_undo_snapshot(mut doc)
+    doc.annotations.push(item)
+    doc.next_counter = recompute_next_counter(doc)
+    .Some(assigned_id)
+}
+
+/// Replaces the annotation with `id` if it exists and changed, recording one undo step.
+pub fn document_update(mut doc: Document, id: u64, updated: Annotation) -> bool {
+    let .Some(idx) = find_annotation_index(doc, id) else { return false }
+    let next = updated.clone()
+    next.id = id
+    if doc.annotations[idx] == next {
+        return false
+    }
+    push_undo_snapshot(mut doc)
+    doc.annotations[idx] = next
+    doc.next_counter = recompute_next_counter(doc)
+    true
+}
+
+/// Removes the annotation with `id`, recording one undo step.
+pub fn document_remove(mut doc: Document, id: u64) -> bool {
+    let .Some(idx) = find_annotation_index(doc, id) else { return false }
+    push_undo_snapshot(mut doc)
+    let _ = doc.annotations.try_remove(idx)
+    if doc.selected_id == .Some(id) {
+        doc.selected_id = .None
+    }
+    doc.next_counter = recompute_next_counter(doc)
+    true
+}
+
+/// Applies the segmented eraser along `from -> to` across all annotations in `doc`.
+/// Records a single undo step if any annotation was modified or removed.
+pub fn document_erase_at(mut doc: Document, from: Point, to: Point, radius: f64) -> bool {
+    if doc.annotations.is_empty() {
+        return false
+    }
+    let any_changed = false
+    let rebuilt = Vec.with_capacity<Annotation>(doc.annotations.len())
+    let next_id = doc.next_id
+    for i in 0u64..doc.annotations.len() {
+        let outcome = annotation_erase_segment(doc.annotations[i], from, to, radius, mut next_id)
+        if outcome.changed {
+            any_changed = true
+        }
+        for j in 0u64..outcome.remaining.len() {
+            rebuilt.push(outcome.remaining[j].clone())
+        }
+    }
+    if !any_changed {
+        return false
+    }
+    push_undo_snapshot(mut doc)
+    doc.next_id = next_id
+    doc.annotations = rebuilt
+    revalidate_selection(mut doc)
+    doc.next_counter = recompute_next_counter(doc)
+    true
+}
+
+/// Reverts one snapshot from `undo_stack`, pushing current annotations onto `redo_stack`.
+pub fn document_undo(mut doc: Document) -> bool {
+    let .Some(prev) = doc.undo_stack.try_pop() else { return false }
+    let cur = clone_annotations(doc.annotations)
+    doc.redo_stack.push(cur)
+    if doc.redo_stack.len() > MAX_UNDO_STEPS {
+        let _ = doc.redo_stack.try_remove(0u64)
+    }
+    doc.annotations = prev
+    revalidate_selection(mut doc)
+    doc.next_counter = recompute_next_counter(doc)
+    true
+}
+
+/// Re-applies one snapshot from `redo_stack`, pushing current annotations onto `undo_stack`.
+pub fn document_redo(mut doc: Document) -> bool {
+    let .Some(next) = doc.redo_stack.try_pop() else { return false }
+    let cur = clone_annotations(doc.annotations)
+    doc.undo_stack.push(cur)
+    if doc.undo_stack.len() > MAX_UNDO_STEPS {
+        let _ = doc.undo_stack.try_remove(0u64)
+    }
+    doc.annotations = next
+    revalidate_selection(mut doc)
+    doc.next_counter = recompute_next_counter(doc)
+    true
+}
+
+/// Clears all annotations in `doc`, recording one undo step if non-empty.
+pub fn document_clear(mut doc: Document) -> bool {
+    if doc.annotations.is_empty() {
+        return false
+    }
+    push_undo_snapshot(mut doc)
+    doc.annotations.clear()
+    doc.selected_id = .None
+    doc.next_counter = 1u32
+    true
+}
+
+/// Searches annotations topmost-first and returns the ID of the first hit.
+pub fn document_hit_test(doc: Document, pt: Point, tolerance: f64) -> Option<u64> {
+    let n = doc.annotations.len()
+    if n == 0u64 {
+        return .None
+    }
+    loop (i: u64 = n) {
+        if i == 0u64 {
+            break .None
+        }
+        let idx = i - 1u64
+        if annotation_hit_test(doc.annotations[idx], pt, tolerance) {
+            break .Some(doc.annotations[idx].id)
+        }
+        continue(idx)
+    }
+}
+
+/// Returns a cloned copy of the annotation matching `id`, if present.
+pub fn document_get(doc: Document, id: u64) -> Option<Annotation> {
+    let .Some(idx) = find_annotation_index(doc, id) else { return .None }
+    .Some(doc.annotations[idx].clone())
+}
+
+priv fn fill_style_code(fs: FillStyle) -> f64 {
+    match fs {
+        .Stroke => 0.0,
+        .Dashed => 1.0,
+        .Filled => 2.0,
+    }
+}
+
+priv fn arrow_style_code(as_: ArrowHeadStyle) -> f64 {
+    match as_ {
+        .Classic => 0.0,
+        .Tapered => 1.0,
+        .OpenV => 2.0,
+        .Double => 3.0,
+    }
+}
+
+priv fn push_cmd_record(
+    mut out: Vec<f64>,
+    cmd_kind: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+    stroke_w: f64,
+    extra1: f64,
+    extra2: f64,
+) {
+    out.push(cmd_kind)
+    out.push(x1)
+    out.push(y1)
+    out.push(x2)
+    out.push(y2)
+    out.push(r)
+    out.push(g)
+    out.push(b)
+    out.push(a)
+    out.push(stroke_w)
+    out.push(extra1)
+    out.push(extra2)
+}
+
+/// Serializes all annotations in `doc` to a flat `Vec<f64>` of 12-element draw records:
+/// `[cmd_kind, x1, y1, x2, y2, r, g, b, a, stroke_w, extra1, extra2]`.
+pub fn document_serialize_cmds(doc: Document) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0u64..doc.annotations.len() {
+        let ann = doc.annotations[i]
+        let rf = ann.style.color.r.to_f64() / 255.0
+        let gf = ann.style.color.g.to_f64() / 255.0
+        let bf = ann.style.color.b.to_f64() / 255.0
+        let af = std.f64.clamp((ann.style.color.a.to_f64() / 255.0) * ann.style.opacity, 0.0, 1.0)
+        match ann.tool {
+            .Select => {},
+            .Rect => {
+                let r = rect_from_points(ann.start, ann.end)
+                push_cmd_record(
+                    mut out, CMD_RECT,
+                    r.x, r.y, r.x + r.w, r.y + r.h,
+                    rf, gf, bf, af,
+                    ann.style.stroke_width, fill_style_code(ann.style.fill_style), 0.0,
+                )
+            },
+            .Ellipse => {
+                let r = rect_from_points(ann.start, ann.end)
+                push_cmd_record(
+                    mut out, CMD_ELLIPSE,
+                    r.x, r.y, r.x + r.w, r.y + r.h,
+                    rf, gf, bf, af,
+                    ann.style.stroke_width, fill_style_code(ann.style.fill_style), 0.0,
+                )
+            },
+            .Arrow => {
+                push_cmd_record(
+                    mut out, CMD_ARROW,
+                    ann.start.x, ann.start.y, ann.end.x, ann.end.y,
+                    rf, gf, bf, af,
+                    ann.style.stroke_width, arrow_style_code(ann.style.arrow_style), 0.0,
+                )
+            },
+            .Line => {
+                push_cmd_record(
+                    mut out, CMD_LINE,
+                    ann.start.x, ann.start.y, ann.end.x, ann.end.y,
+                    rf, gf, bf, af,
+                    ann.style.stroke_width, fill_style_code(ann.style.fill_style), 0.0,
+                )
+            },
+            .Pen => {
+                if ann.points.len() >= 2u64 {
+                    let segs = ann.points.len() - 1u64
+                    for s in 0u64..segs {
+                        let p0 = ann.points[s]
+                        let p1 = ann.points[s + 1u64]
+                        push_cmd_record(
+                            mut out, CMD_PEN_SEG,
+                            p0.x, p0.y, p1.x, p1.y,
+                            rf, gf, bf, af,
+                            ann.style.stroke_width, s.to_f64(), segs.to_f64(),
+                        )
+                    }
+                }
+            },
+            .Marker => {
+                if ann.points.len() >= 2u64 {
+                    let segs = ann.points.len() - 1u64
+                    let mw = style_marker_width(ann.style)
+                    let ma = std.f64.min(af, 0.42)
+                    for s in 0u64..segs {
+                        let p0 = ann.points[s]
+                        let p1 = ann.points[s + 1u64]
+                        push_cmd_record(
+                            mut out, CMD_MARKER_SEG,
+                            p0.x, p0.y, p1.x, p1.y,
+                            rf, gf, bf, ma,
+                            mw, s.to_f64(), segs.to_f64(),
+                        )
+                    }
+                }
+            },
+            .Text => {
+                let r = rect_from_points(ann.start, ann.end)
+                let cap = if ann.style.text_capsule { 1.0 } else { 0.0 }
+                push_cmd_record(
+                    mut out, CMD_TEXT,
+                    r.x, r.y, r.x + r.w, r.y + r.h,
+                    rf, gf, bf, af,
+                    ann.style.font_size, cap, ann.text.len().to_f64(),
+                )
+            },
+            .Counter => {
+                let rad = style_counter_radius(ann.style)
+                let has_tail = if point_distance(ann.start, ann.end) > 1.0 { 1.0 } else { 0.0 }
+                push_cmd_record(
+                    mut out, CMD_COUNTER,
+                    ann.start.x, ann.start.y, ann.end.x, ann.end.y,
+                    rf, gf, bf, af,
+                    rad, ann.counter.to_f64(), has_tail,
+                )
+            },
+            .Mosaic => {
+                let r = rect_from_points(ann.start, ann.end)
+                push_cmd_record(
+                    mut out, CMD_MOSAIC,
+                    r.x, r.y, r.x + r.w, r.y + r.h,
+                    rf, gf, bf, af,
+                    ann.style.block_radius, ann.style.block_radius, 0.0,
+                )
+            },
+            .Blur => {
+                let r = rect_from_points(ann.start, ann.end)
+                push_cmd_record(
+                    mut out, CMD_BLUR,
+                    r.x, r.y, r.x + r.w, r.y + r.h,
+                    rf, gf, bf, af,
+                    ann.style.block_radius, ann.style.block_radius, 0.0,
+                )
+            },
+            .Spotlight => {
+                let r = rect_from_points(ann.start, ann.end)
+                push_cmd_record(
+                    mut out, CMD_SPOTLIGHT,
+                    r.x, r.y, r.x + r.w, r.y + r.h,
+                    rf, gf, bf, af,
+                    ann.style.stroke_width, ann.style.opacity, 0.0,
+                )
+            },
+            .Crop => {
+                let r = rect_from_points(ann.start, ann.end)
+                push_cmd_record(
+                    mut out, CMD_CROP,
+                    r.x, r.y, r.x + r.w, r.y + r.h,
+                    rf, gf, bf, af,
+                    ann.style.stroke_width, 0.0, 0.0,
+                )
+            },
+        }
+    }
+    out
+}

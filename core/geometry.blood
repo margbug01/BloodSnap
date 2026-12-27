@@ -1,0 +1,865 @@
+/// Pure geometry, Retina coordinate mapping, 8-handle resizing,
+/// magnetic window snapping, Display P3 -> sRGB color sampling, and
+/// lossless pixel buffer transforms.
+namespace myss_core
+
+// ============================================================================
+// Rect Math & Retina Logical <-> Physical Conversions
+// ============================================================================
+
+/// Returns an equivalent rectangle with non-negative width and height.
+pub fn rect_normalize(r: Rect) -> Rect {
+    let x = if r.w < 0.0 { r.x + r.w } else { r.x }
+    let w = if r.w < 0.0 { -r.w } else { r.w }
+    let y = if r.h < 0.0 { r.y + r.h } else { r.y }
+    let h = if r.h < 0.0 { -r.h } else { r.h }
+    Rect { x, y, w, h }
+}
+
+/// Builds a normalized rectangle spanning two arbitrary corner points.
+pub fn rect_from_points(a: Point, b: Point) -> Rect {
+    let x0 = std.f64.min(a.x, b.x)
+    let y0 = std.f64.min(a.y, b.y)
+    let x1 = std.f64.max(a.x, b.x)
+    let y1 = std.f64.max(a.y, b.y)
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// Returns true when `pt` lies inside (or on the boundary of) a non-empty `r`.
+pub fn rect_contains(r: Rect, pt: Point) -> bool {
+    let nr = rect_normalize(r)
+    if nr.w <= 0.0 || nr.h <= 0.0 {
+        return false
+    }
+    pt.x >= nr.x && pt.x <= nr.x + nr.w && pt.y >= nr.y && pt.y <= nr.y + nr.h
+}
+
+/// Returns true when `inner` lies completely within `outer`.
+pub fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
+    let no = rect_normalize(outer)
+    let ni = rect_normalize(inner)
+    if no.w <= 0.0 || no.h <= 0.0 {
+        return false
+    }
+    ni.x >= no.x && ni.y >= no.y && (ni.x + ni.w) <= (no.x + no.w) && (ni.y + ni.h) <= (no.y + no.h)
+}
+
+/// Returns true when two rectangles overlap with strictly positive area.
+pub fn rect_intersects(a: Rect, b: Rect) -> bool {
+    let na = rect_normalize(a)
+    let nb = rect_normalize(b)
+    if na.w <= 0.0 || na.h <= 0.0 || nb.w <= 0.0 || nb.h <= 0.0 {
+        return false
+    }
+    na.x < nb.x + nb.w && nb.x < na.x + na.w && na.y < nb.y + nb.h && nb.y < na.y + na.h
+}
+
+/// Returns the non-empty intersection of two rectangles, or `.None` if disjoint.
+pub fn rect_intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let na = rect_normalize(a)
+    let nb = rect_normalize(b)
+    if na.w <= 0.0 || na.h <= 0.0 || nb.w <= 0.0 || nb.h <= 0.0 {
+        return .None
+    }
+    let x0 = std.f64.max(na.x, nb.x)
+    let y0 = std.f64.max(na.y, nb.y)
+    let x1 = std.f64.min(na.x + na.w, nb.x + nb.w)
+    let y1 = std.f64.min(na.y + na.h, nb.y + nb.h)
+    if x1 <= x0 || y1 <= y0 {
+        return .None
+    }
+    .Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// Returns the smallest bounding rectangle covering both `a` and `b`.
+pub fn rect_union(a: Rect, b: Rect) -> Rect {
+    let na = rect_normalize(a)
+    let nb = rect_normalize(b)
+    let a_empty = na.w <= 0.0 || na.h <= 0.0
+    let b_empty = nb.w <= 0.0 || nb.h <= 0.0
+    if a_empty && b_empty {
+        return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    if a_empty {
+        return nb
+    }
+    if b_empty {
+        return na
+    }
+    let x0 = std.f64.min(na.x, nb.x)
+    let y0 = std.f64.min(na.y, nb.y)
+    let x1 = std.f64.max(na.x + na.w, nb.x + nb.w)
+    let y1 = std.f64.max(na.y + na.h, nb.y + nb.h)
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// Insets a rectangle by `(dx, dy)` on each side (negative values expand it).
+pub fn rect_inset(r: Rect, dx: f64, dy: f64) -> Rect {
+    let nr = rect_normalize(r)
+    let nw = std.f64.max(0.0, nr.w - 2.0 * dx)
+    let nh = std.f64.max(0.0, nr.h - 2.0 * dy)
+    let nx = if nw == 0.0 { nr.x + nr.w * 0.5 } else { nr.x + dx }
+    let ny = if nh == 0.0 { nr.y + nr.h * 0.5 } else { nr.y + dy }
+    Rect { x: nx, y: ny, w: nw, h: nh }
+}
+
+/// Clamps `r` inside `bounds`, shrinking only when `r` exceeds `bounds` dimensions.
+pub fn rect_clamp_to_bounds(r: Rect, bounds: Rect) -> Rect {
+    let nr = rect_normalize(r)
+    let nb = rect_normalize(bounds)
+    let w = std.f64.min(nr.w, nb.w)
+    let h = std.f64.min(nr.h, nb.h)
+    let max_x = nb.x + nb.w - w
+    let max_y = nb.y + nb.h - h
+    let x = std.f64.clamp(nr.x, nb.x, max_x)
+    let y = std.f64.clamp(nr.y, nb.y, max_y)
+    Rect { x, y, w, h }
+}
+
+/// Scales `content` proportionally to fit centered inside `container`.
+pub fn rect_aspect_fit(content: Size, container: Rect) -> Rect {
+    let nc = rect_normalize(container)
+    if content.w <= 0.0 || content.h <= 0.0 || nc.w <= 0.0 || nc.h <= 0.0 {
+        return nc
+    }
+    let scale = std.f64.min(nc.w / content.w, nc.h / content.h)
+    let w = content.w * scale
+    let h = content.h * scale
+    let x = nc.x + (nc.w - w) * 0.5
+    let y = nc.y + (nc.h - h) * 0.5
+    Rect { x, y, w, h }
+}
+
+/// Converts a logical-point rectangle to physical pixel coordinates at `scale`.
+pub fn rect_to_pixels(r: Rect, scale: f64) -> IntRect {
+    let s = if scale > 0.0 && std.f64.is_finite(scale) { scale } else { 1.0 }
+    let nr = rect_normalize(r)
+    let x0 = std.f64.round(nr.x * s).to_i32_sat()
+    let y0 = std.f64.round(nr.y * s).to_i32_sat()
+    let x1 = std.f64.round((nr.x + nr.w) * s).to_i32_sat()
+    let y1 = std.f64.round((nr.y + nr.h) * s).to_i32_sat()
+    let w = if x1 > x0 { x1 - x0 } else { 0i32 }
+    let h = if y1 > y0 { y1 - y0 } else { 0i32 }
+    IntRect { x: x0, y: y0, w, h }
+}
+
+/// Converts a physical pixel rectangle back to logical points at `scale`.
+pub fn pixels_to_rect(ir: IntRect, scale: f64) -> Rect {
+    let s = if scale > 0.0 && std.f64.is_finite(scale) { scale } else { 1.0 }
+    let w = if ir.w < 0i32 { 0.0 } else { ir.w.to_f64() / s }
+    let h = if ir.h < 0i32 { 0.0 } else { ir.h.to_f64() / s }
+    Rect {
+        x: ir.x.to_f64() / s,
+        y: ir.y.to_f64() / s,
+        w,
+        h,
+    }
+}
+
+/// Returns the anchor point of a given handle on `r`.
+pub fn rect_handle_point(r: Rect, handle: HandleKind) -> Point {
+    let nr = rect_normalize(r)
+    let mid_x = nr.x + nr.w * 0.5
+    let mid_y = nr.y + nr.h * 0.5
+    let max_x = nr.x + nr.w
+    let max_y = nr.y + nr.h
+    match handle {
+        .TopLeft => Point { x: nr.x, y: nr.y },
+        .Top => Point { x: mid_x, y: nr.y },
+        .TopRight => Point { x: max_x, y: nr.y },
+        .Right => Point { x: max_x, y: mid_y },
+        .BottomRight => Point { x: max_x, y: max_y },
+        .Bottom => Point { x: mid_x, y: max_y },
+        .BottomLeft => Point { x: nr.x, y: max_y },
+        .Left => Point { x: nr.x, y: mid_y },
+        .Body => Point { x: mid_x, y: mid_y },
+        .None => Point { x: mid_x, y: mid_y },
+    }
+}
+
+// ============================================================================
+// Distance Helpers & Shape Hit-Testing
+// ============================================================================
+
+/// Euclidean distance between two points.
+pub fn point_distance(a: Point, b: Point) -> f64 {
+    std.f64.hypot(b.x - a.x, b.y - a.y)
+}
+
+/// Shortest Euclidean distance from `pt` to segment `a -> b`.
+pub fn distance_to_segment(pt: Point, a: Point, b: Point) -> f64 {
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let len_sq = vx * vx + vy * vy
+    if len_sq <= 1.0e-9 {
+        return point_distance(pt, a)
+    }
+    let raw_t = ((pt.x - a.x) * vx + (pt.y - a.y) * vy) / len_sq
+    let t = std.f64.clamp(raw_t, 0.0, 1.0)
+    let proj = Point { x: a.x + t * vx, y: a.y + t * vy }
+    point_distance(pt, proj)
+}
+
+/// Shortest Euclidean distance from `pt` to a polyline `pts`.
+pub fn distance_to_polyline(pt: Point, pts: [Point]) -> f64 {
+    if pts.len() == 0u64 {
+        return std.f64.INFINITY
+    }
+    if pts.len() == 1u64 {
+        return point_distance(pt, pts[0u64])
+    }
+    let best = std.f64.INFINITY
+    let count = pts.len() - 1u64
+    for i in 0u64..count {
+        let d = distance_to_segment(pt, pts[i], pts[i + 1u64])
+        if d < best {
+            best = d
+        }
+    }
+    best
+}
+
+/// Hit-tests `pt` against an ellipse inscribed in `r` (stroke ring or filled interior).
+pub fn hit_test_ellipse(pt: Point, r: Rect, filled: bool, tolerance: f64) -> bool {
+    let nr = rect_normalize(r)
+    let rx = nr.w * 0.5
+    let ry = nr.h * 0.5
+    if rx <= 1.0 || ry <= 1.0 {
+        return false
+    }
+    let cx = nr.x + rx
+    let cy = nr.y + ry
+    let dx = pt.x - cx
+    let dy = pt.y - cy
+    let tol = std.f64.max(0.0, tolerance)
+    let outer_rx = rx + tol
+    let outer_ry = ry + tol
+    let outer_val = (dx * dx) / (outer_rx * outer_rx) + (dy * dy) / (outer_ry * outer_ry)
+    if filled {
+        return outer_val <= 1.0
+    }
+    let inner_rx = std.f64.max(0.1, rx - tol)
+    let inner_ry = std.f64.max(0.1, ry - tol)
+    let inner_val = (dx * dx) / (inner_rx * inner_rx) + (dy * dy) / (inner_ry * inner_ry)
+    outer_val <= 1.0 && inner_val >= 1.0
+}
+
+// ============================================================================
+// 8-Handle Hit-Testing & Drag-Resizing
+// ============================================================================
+
+/// Hit-tests the 8 resize handles (corners prioritized over edge midpoints),
+/// falling back to `.Body` when inside `r` or `.None` otherwise.
+pub fn hit_test_handles(r: Rect, pt: Point, radius: f64) -> HandleKind {
+    let nr = rect_normalize(r)
+    let tol = std.f64.max(0.0, radius)
+    let corners: [HandleKind; 4] = [.TopLeft, .TopRight, .BottomRight, .BottomLeft]
+    let best_corner: HandleKind = .None
+    let best_corner_dist = tol + 1.0
+    for i in 0u64..4u64 {
+        let h = corners[i]
+        let hp = rect_handle_point(nr, h)
+        let d = point_distance(pt, hp)
+        if d <= tol && d < best_corner_dist {
+            best_corner = h
+            best_corner_dist = d
+        }
+    }
+    if !(best_corner is .None) {
+        return best_corner
+    }
+
+    let edges: [HandleKind; 4] = [.Top, .Right, .Bottom, .Left]
+    let best_edge: HandleKind = .None
+    let best_edge_dist = tol + 1.0
+    for i in 0u64..4u64 {
+        let h = edges[i]
+        let hp = rect_handle_point(nr, h)
+        let d = point_distance(pt, hp)
+        if d <= tol && d < best_edge_dist {
+            best_edge = h
+            best_edge_dist = d
+        }
+    }
+    if !(best_edge is .None) {
+        return best_edge
+    }
+
+    if rect_contains(nr, pt) {
+        .Body
+    } else {
+        .None
+    }
+}
+
+priv fn clamp_resized_edges(r: Rect, bounds: Rect, min_size: f64) -> Rect {
+    let nr = rect_normalize(r)
+    let nb = rect_normalize(bounds)
+    if nb.w <= 0.0 || nb.h <= 0.0 {
+        return nr
+    }
+    let min_x = nb.x
+    let max_x = nb.x + nb.w
+    let min_y = nb.y
+    let max_y = nb.y + nb.h
+    let x0 = std.f64.clamp(nr.x, min_x, max_x)
+    let x1 = std.f64.clamp(nr.x + nr.w, min_x, max_x)
+    let y0 = std.f64.clamp(nr.y, min_y, max_y)
+    let y1 = std.f64.clamp(nr.y + nr.h, min_y, max_y)
+    let eff_min_w = std.f64.min(min_size, nb.w)
+    let eff_min_h = std.f64.min(min_size, nb.h)
+    let w = std.f64.max(eff_min_w, x1 - x0)
+    let h = std.f64.max(eff_min_h, y1 - y0)
+    let fx = std.f64.clamp(x0, min_x, max_x - w)
+    let fy = std.f64.clamp(y0, min_y, max_y - h)
+    Rect { x: fx, y: fy, w, h }
+}
+
+/// Resizes (or translates for `.Body`) `start` by `delta` using `handle`,
+/// respecting `min_size`, optional `lock_aspect`, and optional `bounds`.
+pub fn resize_rect(
+    start: Rect,
+    handle: HandleKind,
+    delta: Point,
+    min_size: f64,
+    lock_aspect: bool,
+    bounds: Option<Rect>,
+) -> Rect {
+    let s = rect_normalize(start)
+    let ms = std.f64.max(1.0, min_size)
+
+    if handle is .None {
+        if bounds is .Some(b) {
+            return rect_clamp_to_bounds(s, b)
+        }
+        return s
+    }
+
+    if handle is .Body {
+        let moved = Rect { x: s.x + delta.x, y: s.y + delta.y, w: s.w, h: s.h }
+        if bounds is .Some(b) {
+            return rect_clamp_to_bounds(moved, b)
+        }
+        return moved
+    }
+
+    if lock_aspect && s.w >= 1.0 && s.h >= 1.0 {
+        let ratio = s.w / s.h
+        let is_corner = handle is .TopLeft | .TopRight | .BottomRight | .BottomLeft
+        if is_corner {
+            let left_side = handle is .TopLeft | .BottomLeft
+            let top_side = handle is .TopLeft | .TopRight
+            let anchor_x = if left_side { s.x + s.w } else { s.x }
+            let anchor_y = if top_side { s.y + s.h } else { s.y }
+            let dir_x = if left_side { -1.0 } else { 1.0 }
+            let dir_y = if top_side { -1.0 } else { 1.0 }
+            let raw_w = std.f64.max(ms, s.w + delta.x * dir_x)
+            let raw_h = std.f64.max(ms, s.h + delta.y * dir_y)
+            let scale = std.f64.max(raw_w / s.w, raw_h / s.h)
+            let w = std.f64.max(ms, s.w * scale)
+            let h = std.f64.max(ms, w / ratio)
+            if h > w / ratio {
+                w = h * ratio
+            }
+            if bounds is .Some(b) {
+                let nb = rect_normalize(b)
+                let avail_w = if left_side { anchor_x - nb.x } else { nb.x + nb.w - anchor_x }
+                let avail_h = if top_side { anchor_y - nb.y } else { nb.y + nb.h - anchor_y }
+                if avail_w > 0.0 && avail_h > 0.0 {
+                    let cap_scale = std.f64.min(1.0, std.f64.min(avail_w / w, avail_h / h))
+                    w = w * cap_scale
+                    h = h * cap_scale
+                }
+            }
+            let rx = if left_side { anchor_x - w } else { anchor_x }
+            let ry = if top_side { anchor_y - h } else { anchor_y }
+            return Rect { x: rx, y: ry, w, h }
+        }
+        // Edge handle with aspect lock scales proportionally around orthogonal midpoint.
+        let mid_x = s.x + s.w * 0.5
+        let mid_y = s.y + s.h * 0.5
+        let res = match handle {
+            .Left => {
+                let w = std.f64.max(ms, s.w - delta.x)
+                let h = std.f64.max(ms, w / ratio)
+                Rect { x: s.x + s.w - w, y: mid_y - h * 0.5, w, h }
+            },
+            .Right => {
+                let w = std.f64.max(ms, s.w + delta.x)
+                let h = std.f64.max(ms, w / ratio)
+                Rect { x: s.x, y: mid_y - h * 0.5, w, h }
+            },
+            .Top => {
+                let h = std.f64.max(ms, s.h - delta.y)
+                let w = std.f64.max(ms, h * ratio)
+                Rect { x: mid_x - w * 0.5, y: s.y + s.h - h, w, h }
+            },
+            _ => {
+                let h = std.f64.max(ms, s.h + delta.y)
+                let w = std.f64.max(ms, h * ratio)
+                Rect { x: mid_x - w * 0.5, y: s.y, w, h }
+            },
+        }
+        if bounds is .Some(b) {
+            return rect_clamp_to_bounds(res, b)
+        }
+        return res
+    }
+
+    let left = s.x
+    let right = s.x + s.w
+    let top = s.y
+    let bottom = s.y + s.h
+
+    match handle {
+        .TopLeft => {
+            left += delta.x
+            top += delta.y
+        },
+        .Top => {
+            top += delta.y
+        },
+        .TopRight => {
+            right += delta.x
+            top += delta.y
+        },
+        .Right => {
+            right += delta.x
+        },
+        .BottomRight => {
+            right += delta.x
+            bottom += delta.y
+        },
+        .Bottom => {
+            bottom += delta.y
+        },
+        .BottomLeft => {
+            left += delta.x
+            bottom += delta.y
+        },
+        .Left => {
+            left += delta.x
+        },
+        _ => {},
+    }
+
+    let x0 = std.f64.min(left, right)
+    let x1 = std.f64.max(left, right)
+    let y0 = std.f64.min(top, bottom)
+    let y1 = std.f64.max(top, bottom)
+    let out = Rect {
+        x: x0,
+        y: y0,
+        w: std.f64.max(ms, x1 - x0),
+        h: std.f64.max(ms, y1 - y0),
+    }
+    if bounds is .Some(b) {
+        return clamp_resized_edges(out, b, ms)
+    }
+    out
+}
+
+// ============================================================================
+// Magnetic Edge Snapping for Floating Pin Windows
+// ============================================================================
+
+/// Independently snaps X and Y edges of `moving` to edges of `targets`
+/// whenever edge distance is within `threshold`.
+pub fn snap_rect_to_targets(moving: Rect, targets: [Rect], threshold: f64) -> Rect {
+    let m = rect_normalize(moving)
+    if threshold <= 0.0 || targets.len() == 0u64 {
+        return m
+    }
+    let cur_min_x = m.x
+    let cur_max_x = m.x + m.w
+    let cur_min_y = m.y
+    let cur_max_y = m.y + m.h
+
+    let best_dx = 0.0
+    let min_abs_dx = threshold + 0.0001
+    let best_dy = 0.0
+    let min_abs_dy = threshold + 0.0001
+
+    for i in 0u64..targets.len() {
+        let t = rect_normalize(targets[i])
+        let tx0 = t.x
+        let tx1 = t.x + t.w
+        let ty0 = t.y
+        let ty1 = t.y + t.h
+
+        let d1 = tx0 - cur_min_x
+        if std.f64.abs(d1) < min_abs_dx {
+            min_abs_dx = std.f64.abs(d1)
+            best_dx = d1
+        }
+        let d2 = tx1 - cur_min_x
+        if std.f64.abs(d2) < min_abs_dx {
+            min_abs_dx = std.f64.abs(d2)
+            best_dx = d2
+        }
+        let d3 = tx0 - cur_max_x
+        if std.f64.abs(d3) < min_abs_dx {
+            min_abs_dx = std.f64.abs(d3)
+            best_dx = d3
+        }
+        let d4 = tx1 - cur_max_x
+        if std.f64.abs(d4) < min_abs_dx {
+            min_abs_dx = std.f64.abs(d4)
+            best_dx = d4
+        }
+
+        let e1 = ty0 - cur_min_y
+        if std.f64.abs(e1) < min_abs_dy {
+            min_abs_dy = std.f64.abs(e1)
+            best_dy = e1
+        }
+        let e2 = ty1 - cur_min_y
+        if std.f64.abs(e2) < min_abs_dy {
+            min_abs_dy = std.f64.abs(e2)
+            best_dy = e2
+        }
+        let e3 = ty0 - cur_max_y
+        if std.f64.abs(e3) < min_abs_dy {
+            min_abs_dy = std.f64.abs(e3)
+            best_dy = e3
+        }
+        let e4 = ty1 - cur_max_y
+        if std.f64.abs(e4) < min_abs_dy {
+            min_abs_dy = std.f64.abs(e4)
+            best_dy = e4
+        }
+    }
+
+    Rect { x: m.x + best_dx, y: m.y + best_dy, w: m.w, h: m.h }
+}
+
+// ============================================================================
+// ColorSampling: Display P3 -> sRGB, Formatting & Magnifier Patch Sampling
+// ============================================================================
+
+/// Decodes a normalized sRGB/Display-P3 electro-optical channel `[0, 1]` to linear light.
+pub fn srgb_decode(u: f64) -> f64 {
+    let c = std.f64.clamp(u, 0.0, 1.0)
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Encodes a linear light channel `[0, 1]` to sRGB gamma `[0, 1]`.
+pub fn srgb_encode(v: f64) -> f64 {
+    let c = std.f64.clamp(v, 0.0, 1.0)
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+    }
+}
+
+priv fn linear_to_srgb_u8(v: f64) -> u8 {
+    let encoded = srgb_encode(v)
+    let scaled = std.f64.clamp(std.f64.round(encoded * 255.0), 0.0, 255.0)
+    scaled.to_u8()
+}
+
+/// Converts a Display P3 8-bit RGBA color to sRGB via the exact 3x3 linear matrix
+/// matching MSnip `ColorSampling.swift` (`.relativeColorimetric`, zero heap alloc).
+pub fn p3_to_srgb(c: Rgba) -> Rgba {
+    let rl = srgb_decode(c.r.to_f64() / 255.0)
+    let gl = srgb_decode(c.g.to_f64() / 255.0)
+    let bl = srgb_decode(c.b.to_f64() / 255.0)
+    let sr = 1.2249401762805588 * rl - 0.2249401762805588 * gl
+    let sg = -0.0420569547096881 * rl + 1.0420569547096881 * gl
+    let sb = -0.0196375545903343 * rl - 0.0786360455506324 * gl + 1.0982736001409667 * bl
+    Rgba {
+        r: linear_to_srgb_u8(sr),
+        g: linear_to_srgb_u8(sg),
+        b: linear_to_srgb_u8(sb),
+        a: c.a,
+    }
+}
+
+/// Formats an RGBA color as uppercase `#RRGGBB`.
+pub fn format_hex(c: Rgba) -> str {
+    let b = std.bytes.Bytes.with_capacity(7u64)
+    b.push_byte('#')
+    b.push_hex(c.r.to_u64(), 2u64, std.enc.Case.Upper)
+    b.push_hex(c.g.to_u64(), 2u64, std.enc.Case.Upper)
+    b.push_hex(c.b.to_u64(), 2u64, std.enc.Case.Upper)
+    b.into_str_lossy()
+}
+
+/// Formats an RGBA color as `rgb(r, g, b)`.
+pub fn format_rgb(c: Rgba) -> str {
+    "rgb(${c.r}, ${c.g}, ${c.b})"
+}
+
+/// Converts 8-bit RGB to integer `(H: 0..359, S: 0..100, L: 0..100)`.
+pub fn rgb_to_hsl(c: Rgba) -> (u16, u8, u8) {
+    let rf = c.r.to_f64() / 255.0
+    let gf = c.g.to_f64() / 255.0
+    let bf = c.b.to_f64() / 255.0
+    let max_c = std.f64.max(rf, std.f64.max(gf, bf))
+    let min_c = std.f64.min(rf, std.f64.min(gf, bf))
+    let delta = max_c - min_c
+    let l = (max_c + min_c) * 0.5
+    let l_pct = std.f64.clamp(std.f64.round(l * 100.0), 0.0, 100.0).to_u8()
+    if delta <= 1.0e-6 {
+        return (0u16, 0u8, l_pct)
+    }
+    let denom = 1.0 - std.f64.abs(2.0 * l - 1.0)
+    let s = if denom <= 1.0e-9 { 0.0 } else { delta / denom }
+    let s_pct = std.f64.clamp(std.f64.round(s * 100.0), 0.0, 100.0).to_u8()
+
+    let raw_h = if max_c == rf {
+        let q = (gf - bf) / delta
+        q - 6.0 * std.f64.trunc(q / 6.0)
+    } else if max_c == gf {
+        ((bf - rf) / delta) + 2.0
+    } else {
+        ((rf - gf) / delta) + 4.0
+    }
+    let h_deg = raw_h * 60.0
+    if h_deg < 0.0 {
+        h_deg += 360.0
+    }
+    let h_int = std.f64.clamp(std.f64.round(h_deg), 0.0, 360.0).to_u16() % 360u16
+    (h_int, s_pct, l_pct)
+}
+
+/// Formats an RGBA color as `hsl(h, s%, l%)`.
+pub fn format_hsl(c: Rgba) -> str {
+    let (h, s, l) = rgb_to_hsl(c)
+    "hsl($h, $s%, $l%)"
+}
+
+/// Extracts a `(2 * half_radius + 1)` square pixel patch centered on `(cx, cy)`
+/// for magnifier loupe rendering, clamping out-of-bounds coordinates to buffer edges.
+pub fn sample_patch(buf: PixelBuffer, cx: i32, cy: i32, half_radius: u32) -> PixelBuffer {
+    let side = half_radius * 2u32 + 1u32
+    let bpr = side * 4u32
+    let total = bpr.to_u64() * side.to_u64()
+    let data = Vec.with_capacity<u8>(total)
+    let hr = half_radius.to_i32()
+
+    if buf.width == 0u32 || buf.height == 0u32 {
+        for _ in 0u64..(side.to_u64() * side.to_u64()) {
+            data.push(0u8)
+            data.push(0u8)
+            data.push(0u8)
+            data.push(0u8)
+        }
+        return PixelBuffer {
+            width: side,
+            height: side,
+            bytes_per_row: bpr,
+            color_space: buf.color_space,
+            scale: buf.scale,
+            data,
+        }
+    }
+
+    let max_x = buf.width.to_i32() - 1i32
+    let max_y = buf.height.to_i32() - 1i32
+
+    for dy in 0u32..side {
+        let sy_raw = cy - hr + dy.to_i32()
+        let sy = std.num.clamp(sy_raw, 0i32, max_y).to_u32()
+        for dx in 0u32..side {
+            let sx_raw = cx - hr + dx.to_i32()
+            let sx = std.num.clamp(sx_raw, 0i32, max_x).to_u32()
+            let px = pixel_at(buf, sx, sy) ?? rgba(0u8, 0u8, 0u8, 0u8)
+            data.push(px.r)
+            data.push(px.g)
+            data.push(px.b)
+            data.push(px.a)
+        }
+    }
+
+    PixelBuffer {
+        width: side,
+        height: side,
+        bytes_per_row: bpr,
+        color_space: buf.color_space,
+        scale: buf.scale,
+        data,
+    }
+}
+
+// ============================================================================
+// ImageTransform: Pure Lossless PixelBuffer Operations
+// ============================================================================
+
+priv fn empty_buffer_like(buf: PixelBuffer) -> PixelBuffer {
+    PixelBuffer {
+        width: 0u32,
+        height: 0u32,
+        bytes_per_row: 0u32,
+        color_space: buf.color_space,
+        scale: buf.scale,
+        data: [],
+    }
+}
+
+/// Crops `buf` to the intersection of `crop` with `buf`'s bounds,
+/// preserving `color_space` and `scale`.
+pub fn pixel_buffer_crop(buf: PixelBuffer, crop: IntRect) -> PixelBuffer {
+    if buf.width == 0u32 || buf.height == 0u32 || crop.w <= 0i32 || crop.h <= 0i32 {
+        return empty_buffer_like(buf)
+    }
+    let bw = buf.width.to_i32()
+    let bh = buf.height.to_i32()
+    let x0 = std.num.max(0i32, crop.x)
+    let y0 = std.num.max(0i32, crop.y)
+    let x1 = std.num.min(bw, crop.x + crop.w)
+    let y1 = std.num.min(bh, crop.y + crop.h)
+    if x1 <= x0 || y1 <= y0 {
+        return empty_buffer_like(buf)
+    }
+    let out_w = (x1 - x0).to_u32()
+    let out_h = (y1 - y0).to_u32()
+    let bpr = out_w * 4u32
+    let data = Vec.with_capacity<u8>(bpr.to_u64() * out_h.to_u64())
+    for y in 0u32..out_h {
+        let sy = y0.to_u32() + y
+        for x in 0u32..out_w {
+            let sx = x0.to_u32() + x
+            let c = pixel_at(buf, sx, sy) ?? rgba(0u8, 0u8, 0u8, 0u8)
+            data.push(c.r)
+            data.push(c.g)
+            data.push(c.b)
+            data.push(c.a)
+        }
+    }
+    PixelBuffer {
+        width: out_w,
+        height: out_h,
+        bytes_per_row: bpr,
+        color_space: buf.color_space,
+        scale: buf.scale,
+        data,
+    }
+}
+
+/// Lossless 90-degree clockwise pixel rotation (top-left origin: `(sx, sy) -> (H-1-sy, sx)`).
+pub fn pixel_buffer_rotate_90_cw(buf: PixelBuffer) -> PixelBuffer {
+    if buf.width == 0u32 || buf.height == 0u32 {
+        return empty_buffer_like(buf)
+    }
+    let src_w = buf.width
+    let src_h = buf.height
+    let dst_w = src_h
+    let dst_h = src_w
+    let bpr = dst_w * 4u32
+    let data = Vec.with_capacity<u8>(bpr.to_u64() * dst_h.to_u64())
+    for dy in 0u32..dst_h {
+        let sx = dy
+        for dx in 0u32..dst_w {
+            let sy = src_h - 1u32 - dx
+            let c = pixel_at(buf, sx, sy) ?? rgba(0u8, 0u8, 0u8, 0u8)
+            data.push(c.r)
+            data.push(c.g)
+            data.push(c.b)
+            data.push(c.a)
+        }
+    }
+    PixelBuffer {
+        width: dst_w,
+        height: dst_h,
+        bytes_per_row: bpr,
+        color_space: buf.color_space,
+        scale: buf.scale,
+        data,
+    }
+}
+
+/// Lossless 90-degree counter-clockwise pixel rotation (exact inverse of CW: `(sx, sy) -> (sy, W-1-sx)`).
+pub fn pixel_buffer_rotate_90_ccw(buf: PixelBuffer) -> PixelBuffer {
+    if buf.width == 0u32 || buf.height == 0u32 {
+        return empty_buffer_like(buf)
+    }
+    let src_w = buf.width
+    let src_h = buf.height
+    let dst_w = src_h
+    let dst_h = src_w
+    let bpr = dst_w * 4u32
+    let data = Vec.with_capacity<u8>(bpr.to_u64() * dst_h.to_u64())
+    for dy in 0u32..dst_h {
+        let sx = src_w - 1u32 - dy
+        for dx in 0u32..dst_w {
+            let sy = dx
+            let c = pixel_at(buf, sx, sy) ?? rgba(0u8, 0u8, 0u8, 0u8)
+            data.push(c.r)
+            data.push(c.g)
+            data.push(c.b)
+            data.push(c.a)
+        }
+    }
+    PixelBuffer {
+        width: dst_w,
+        height: dst_h,
+        bytes_per_row: bpr,
+        color_space: buf.color_space,
+        scale: buf.scale,
+        data,
+    }
+}
+
+/// Lossless horizontal mirror flip (`(sx, sy) -> (W-1-sx, sy)`).
+pub fn pixel_buffer_flip_h(buf: PixelBuffer) -> PixelBuffer {
+    if buf.width == 0u32 || buf.height == 0u32 {
+        return empty_buffer_like(buf)
+    }
+    let w = buf.width
+    let h = buf.height
+    let bpr = w * 4u32
+    let data = Vec.with_capacity<u8>(bpr.to_u64() * h.to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let sx = w - 1u32 - x
+            let c = pixel_at(buf, sx, y) ?? rgba(0u8, 0u8, 0u8, 0u8)
+            data.push(c.r)
+            data.push(c.g)
+            data.push(c.b)
+            data.push(c.a)
+        }
+    }
+    PixelBuffer {
+        width: w,
+        height: h,
+        bytes_per_row: bpr,
+        color_space: buf.color_space,
+        scale: buf.scale,
+        data,
+    }
+}
+
+/// Lossless vertical mirror flip (`(sx, sy) -> (sx, H-1-sy)`).
+pub fn pixel_buffer_flip_v(buf: PixelBuffer) -> PixelBuffer {
+    if buf.width == 0u32 || buf.height == 0u32 {
+        return empty_buffer_like(buf)
+    }
+    let w = buf.width
+    let h = buf.height
+    let bpr = w * 4u32
+    let data = Vec.with_capacity<u8>(bpr.to_u64() * h.to_u64())
+    for y in 0u32..h {
+        let sy = h - 1u32 - y
+        for x in 0u32..w {
+            let c = pixel_at(buf, x, sy) ?? rgba(0u8, 0u8, 0u8, 0u8)
+            data.push(c.r)
+            data.push(c.g)
+            data.push(c.b)
+            data.push(c.a)
+        }
+    }
+    PixelBuffer {
+        width: w,
+        height: h,
+        bytes_per_row: bpr,
+        color_space: buf.color_space,
+        scale: buf.scale,
+        data,
+    }
+}
