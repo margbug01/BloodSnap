@@ -19,6 +19,8 @@ int main() {
     assert(editorShortcut('S', true, false, cmd) && cmd == Command::SaveAs);
     assert(kToolbarItems[kToolbarCount - 1].command == Command::More);
     assert(editorShortcut('D', false, true, cmd) && cmd == Command::Highlight);
+    assert(editorShortcut('M', false, false, cmd) && cmd == Command::Mosaic);
+    assert(editorShortcut('M', false, true, cmd) && cmd == Command::Blur && toolbarTool(cmd) == Command::Mosaic);
     assert(editorShortcut('7', false, false, cmd) && cmd == Command::Step);
     assert(editorShortcut('W', false, false, cmd) && cmd == Command::Label);
     assert(editorShortcut('Z', true, true, cmd) && cmd == Command::Redo);

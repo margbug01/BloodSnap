@@ -1,4 +1,5 @@
 #pragma once
+#include <emmintrin.h>
 
 // Included in editor.cpp's namespace after Surface. Label fonts use capture pixels,
 // vector strokes use logical points. Use the same bold font and line layout for input and export.
@@ -31,6 +32,102 @@ inline SIZE measureMarkLabel(HDC dc, const std::wstring& label, int fontSize, in
     return {box.right, box.bottom};
 }
 
+// Blur part of the untouched source. Samples lie on a grid fixed to the bounds,
+// so a partial repaint produces the same pixels as the full export.
+inline bool blurPixels(HDC out, HDC source, int ox, int oy, const RECT& area, const RECT& bounds, int radius) {
+    // macOS runs a tent filter of this radius twice. Average into cells, then
+    // leave out the spread that averaging and interpolation already add.
+    const int step = std::max(1, radius / 3);
+    const double cell = step * step;
+    const double variance = (radius * (radius + 2) / 3.0 - (cell - 1) / 12 - cell / 6) / cell;
+    const int reach = int(std::ceil(3 * std::sqrt(variance)));
+    std::vector<float> weights;
+    float total = 0;
+    for (int k = -reach; k <= reach; ++k) {
+        weights.push_back(float(std::exp(-k * k / (2 * variance))));
+        total += weights.back();
+    }
+    for (float& w : weights) w /= total;
+
+    const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    // Cells on either side of a pixel's center, and how far it lies towards the second.
+    struct Sample { int a, b; float t; };
+    auto sample = [step](int p, int size) {
+        int at = std::max(0, 2 * p + 1 - step), a = at / (2 * step);
+        return Sample{a, std::min(a + 1, (size - 1) / step), float(at % (2 * step)) / (2 * step)};
+    };
+    struct Range { int first, last; int count() const { return last - first + 1; } };
+    auto widen = [&](Range r, int size) {
+        return Range{std::max(0, r.first - reach), std::min((size - 1) / step, r.last + reach)};
+    };
+    const Range cols{sample(area.left - bounds.left, width).a, sample(area.right - 1 - bounds.left, width).b};
+    const Range rows{sample(area.top - bounds.top, height).a, sample(area.bottom - 1 - bounds.top, height).b};
+    const Range readCols = widen(cols, width), readRows = widen(rows, height);
+    const RECT read{bounds.left + readCols.first * step, bounds.top + readRows.first * step,
+                    std::min<LONG>(bounds.right, bounds.left + (readCols.last + 1) * step),
+                    std::min<LONG>(bounds.bottom, bounds.top + (readRows.last + 1) * step)};
+    const int w = read.right - read.left, h = read.bottom - read.top;
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+    void* bits = nullptr;
+    std::unique_ptr<HBITMAP__, decltype(&DeleteObject)> bitmap(
+        CreateDIBSection(source, &info, DIB_RGB_COLORS, &bits, nullptr, 0), DeleteObject);
+    if (!bitmap) return false;
+    Surface buffer(source, w, h, bitmap.get());
+    if (!buffer.previous || !BitBlt(buffer.dc, 0, 0, w, h, source, read.left, read.top, SRCCOPY)) return false;
+    GdiFlush();
+    auto* pixels = static_cast<DWORD*>(bits);
+
+    struct Cell { __m128 v; }; // Blue, green, red and an opaque alpha.
+    std::vector<Cell> cells;
+    cells.reserve(size_t(readCols.count()) * readRows.count());
+    for (int top = 0; top < h; top += step) for (int left = 0; left < w; left += step) {
+        const int right = std::min(left + step, w), bottom = std::min(top + step, h);
+        int r = 0, g = 0, b = 0;
+        for (int y = top; y < bottom; ++y) for (int x = left; x < right; ++x) {
+            DWORD p = pixels[size_t(y) * w + x];
+            r += p >> 16 & 255; g += p >> 8 & 255; b += p & 255;
+        }
+        float n = float((right - left) * (bottom - top));
+        cells.push_back({_mm_setr_ps(b / n, g / n, r / n, 255)});
+    }
+    // Blur along each line and swap the axes. Past the screen edge the last cell repeats.
+    auto pass = [&](const std::vector<Cell>& in, Range from, Range to, int lines) {
+        std::vector<Cell> result(size_t(lines) * to.count());
+        for (int line = 0; line < lines; ++line) for (int i = to.first; i <= to.last; ++i) {
+            __m128 sum = _mm_setzero_ps();
+            for (int k = -reach; k <= reach; ++k) {
+                const Cell& c = in[size_t(line) * from.count() + std::clamp(i + k, from.first, from.last) - from.first];
+                sum = _mm_add_ps(sum, _mm_mul_ps(c.v, _mm_set1_ps(weights[k + reach])));
+            }
+            result[size_t(i - to.first) * lines + line].v = sum;
+        }
+        return result;
+    };
+    cells = pass(pass(cells, readCols, cols, readRows.count()), readRows, rows, cols.count());
+
+    auto mix = [](const Cell& a, const Cell& b, float t) {
+        return Cell{_mm_add_ps(a.v, _mm_mul_ps(_mm_sub_ps(b.v, a.v), _mm_set1_ps(t)))};
+    };
+    std::vector<Cell> line(cols.count());
+    std::vector<Sample> across;
+    for (int x = area.left; x < area.right; ++x) across.push_back(sample(x - bounds.left, width));
+    for (int y = area.top; y < area.bottom; ++y) {
+        Sample v = sample(y - bounds.top, height);
+        for (int i = 0; i < cols.count(); ++i)
+            line[i] = mix(cells[size_t(v.a - rows.first) * cols.count() + i],
+                          cells[size_t(v.b - rows.first) * cols.count() + i], v.t);
+        DWORD* row = pixels + size_t(y - read.top) * w + area.left - read.left;
+        for (const Sample& s : across) {
+            __m128i c = _mm_cvtps_epi32(mix(line[s.a - cols.first], line[s.b - cols.first], s.t).v);
+            c = _mm_packs_epi32(c, c);
+            *row++ = DWORD(_mm_cvtsi128_si32(_mm_packus_epi16(c, c)));
+        }
+    }
+    return BitBlt(out, area.left - ox, area.top - oy, area.right - area.left, area.bottom - area.top,
+                  buffer.dc, area.left - read.left, area.top - read.top, SRCCOPY) != FALSE;
+}
+
 struct Mark {
     Command tool;
     std::vector<POINT> points;
@@ -51,7 +148,7 @@ struct Mark {
 
         // Redactions cover the entire inclusive pixel span. Never antialias an
         // edge or substitute the continuous bounds used by vector annotations.
-        if (tool == Command::Mosaic) {
+        if (toolbarTool(tool) == Command::Mosaic) {
             RECT clamped = span(a, b);
             clamped.left = std::clamp(clamped.left, sourceBounds.left, sourceBounds.right);
             clamped.top = std::clamp(clamped.top, sourceBounds.top, sourceBounds.bottom);
@@ -60,6 +157,24 @@ struct Mark {
             int w = clamped.right - clamped.left;
             int h = clamped.bottom - clamped.top;
             if (w <= 0 || h <= 0) return true;
+            if (tool == Command::Blur) {
+                // Same strength as macOS. Blur only the rectangles being repainted.
+                int radius = int(std::lround(std::max(6.0, std::round(4 + thickness * 1.8)) * scale));
+                HRGN part = CreateRectRgn(clamped.left - ox, clamped.top - oy, clamped.right - ox, clamped.bottom - oy);
+                HRGN clip = CreateRectRgn(0, 0, 0, 0);
+                if (GetClipRgn(out, clip) == 1) CombineRgn(part, part, clip, RGN_AND);
+                std::vector<BYTE> data(GetRegionData(part, 0, nullptr));
+                auto* region = reinterpret_cast<RGNDATA*>(data.data());
+                bool ok = !data.empty() && GetRegionData(part, DWORD(data.size()), region);
+                DeleteObject(clip);
+                DeleteObject(part);
+                for (DWORD i = 0; ok && i < region->rdh.nCount; ++i) {
+                    RECT r = reinterpret_cast<const RECT*>(region->Buffer)[i];
+                    OffsetRect(&r, ox, oy);
+                    ok = blurPixels(out, source, ox, oy, r, sourceBounds, radius);
+                }
+                return ok;
+            }
             int block = std::max(1, int(std::round(std::max(8, thickness * 3 + 5) * scale)));
             int sw = std::max(1, (w + block - 1) / block);
             int sh = std::max(1, (h + block - 1) / block);

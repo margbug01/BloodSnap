@@ -13,7 +13,7 @@ namespace ui = bloodsnap::ui;
 enum class Command {
     Select = BSInkSelect, Box = BSInkRect, Oval = BSInkEllipse,
     Arrow = BSInkArrowTool, Line = BSInkLine, Brush = BSInkPen,
-    Mosaic = BSInkMosaic, Step = BSInkStep, Label = BSInkText,
+    Mosaic = BSInkMosaic, Blur = BSInkBlur, Step = BSInkStep, Label = BSInkText,
     Highlight = BSInkHighlight,
     BlackFill,
     Undo,
@@ -43,7 +43,7 @@ constexpr ToolButton kToolbarItems[] = {
     {Command::Arrow,     L"箭头 (A / 3)",                  ui::Icon::Arrow,     'A',       false},
     {Command::Label,     L"文字 (T / W / 0) · Shift+回车换行", ui::Icon::Text,      'T',       false},
     {Command::Step,      L"步骤序号 (N / 7) · 拖出箭头",   ui::Icon::None,      'N',       false},
-    {Command::Mosaic,    L"马赛克 (M / 8)",                    ui::Icon::Mosaic,    'M',       false},
+    {Command::Mosaic,    L"马赛克 (M / 8) · 毛玻璃 (Shift+M / 9)", ui::Icon::Mosaic, 'M',     false},
     {Command::Undo,      L"撤销 (Ctrl+Z)",                 ui::Icon::Undo,      'Z',       true},
     {Command::Redo,      L"重做 (Ctrl+Shift+Z / Ctrl+Y)",  ui::Icon::Undo,      'Y',       true},
     {Command::Longshot,  L"滚动长截图 (F)",                ui::Icon::Longshot,  'F',       false},
@@ -68,7 +68,7 @@ bool editorShortcut(int key, bool ctrl, bool shift, Command& cmd) {
     else {
         // B is a Windows alias for D. Keep native accelerators outside the shared map.
         int tool = ctrl ? -1 : bs_annotation_tool(key == 'B' ? 'D' : key, shift);
-        if (tool >= 0 && tool != BSInkBlur) {
+        if (tool >= 0) {
             cmd = static_cast<Command>(tool);
             return true;
         }
@@ -84,7 +84,7 @@ bool editorShortcut(int key, bool ctrl, bool shift, Command& cmd) {
 }
 
 Command toolbarTool(Command tool) {
-    return tool == Command::Highlight ? Command::Brush : tool;
+    return tool == Command::Highlight ? Command::Brush : tool == Command::Blur ? Command::Mosaic : tool;
 }
 
 bool disabledTool(Command cmd, bool canUndo, bool canRedo) {
@@ -263,7 +263,7 @@ struct EditorBar {
             } else if (active && tool == Command::Highlight) {
                 drawHighlighter(g, cx, cy, iconSize, color);
             } else {
-                drawEditorIcon(g, item.icon, cx, cy, iconSize, color);
+                drawEditorIcon(g, active && tool == Command::Blur ? ui::Icon::Drop : item.icon, cx, cy, iconSize, color);
             }
             if (i + 1 < kToolbarCount && slots[i + 1].top == r.top && slots[i + 1].left > r.right) {
                 int x = (r.right + slots[i + 1].left - px(1)) / 2;

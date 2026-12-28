@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <chrono>
 #include <cstring>
+#include <tuple>
 
 static HDC output;
 
@@ -461,6 +462,79 @@ static void editText(HWND w, Editor& e, UINT dpi) {
     assert(e.marks.size()==1 && e.marks[0].label==L"later" && e.redo.empty());
 }
 
+static void blurRedaction(HWND w, Editor& e, UINT dpi) {
+    e.phase = Phase::Ready;
+    e.action = CaptureAction::None;
+    e.dpi = dpi;
+    e.tool = Command::Select;
+    e.selection = {40,40,900,350};
+    e.barMonitor = e.bounds;
+    e.bar.layout(dpi, 940);
+    e.bar.move(10,370,e.bounds);
+    e.marks.clear(); e.undo.clear(); e.redo.clear();
+    e.thickness = 3;
+    // A high-contrast checkerboard with cells about as wide as a letter stroke.
+    const int cell = e.px(4);
+    for (int y = 100; y < 290; ++y) for (int x = 80; x < 430; ++x)
+        SetPixelV(e.source, x, y, (x/cell + y/cell) % 2 ? RGB(0,0,0) : RGB(255,255,255));
+    invalidate(w,nullptr,FALSE);
+    auto send = [&](UINT msg, int x, int y) {
+        SendMessageW(w,msg,msg==WM_LBUTTONUP?0:MK_LBUTTON,MAKELPARAM(x,y));
+    };
+    auto click = [&](POINT p) { send(WM_LBUTTONDOWN,p.x,p.y); send(WM_LBUTTONUP,p.x,p.y); };
+    auto toolbar = [&](Command cmd) {
+        for (int i = 0; i < kToolbarCount; ++i) if (kToolbarItems[i].command == cmd) return click(center(e.bar.slots[i]));
+    };
+    auto choose = [&](Command cmd) {
+        for (auto item : e.styleItems)
+            if (item.kind == StyleItem::Kind::Tool && item.value == int(cmd)) return click(center(item.rect));
+        std::abort();
+    };
+    // The export must match the live frame, hide the checkerboard on every pixel
+    // of the inclusive span and leave every other pixel alone.
+    auto check = [&](RECT hidden) {
+        checkFrame(w,e);
+        auto crop = e.flatten();
+        assert(crop);
+        Surface result(e.source,0,0,crop->bitmap);
+        for (int y = 130; y < 270; ++y) for (int x = 90; x < 420; ++x) {
+            COLORREF out = GetPixel(result.dc, x-e.selection.left, y-e.selection.top);
+            assert(out == GetPixel(e.backbuf->dc,x,y));
+            if (PtInRect(&hidden,{x,y})) {
+                for (int value : {GetRValue(out), GetGValue(out), GetBValue(out)}) assert(std::abs(value-128) <= 4);
+            } else assert(out == GetPixel(e.source,x,y));
+        }
+    };
+    BYTE keys[256]{};
+    keys[VK_SHIFT] = 0x80;
+    SetKeyboardState(keys);
+    SendMessageW(w,WM_KEYDOWN,'M',0);
+    keys[VK_SHIFT] = 0;
+    SetKeyboardState(keys);
+    assert(e.tool == Command::Blur);
+    choose(Command::Mosaic);
+    assert(e.tool == Command::Mosaic);
+    choose(Command::Blur);
+    assert(e.tool == Command::Blur);
+    toolbar(Command::Box);
+    toolbar(Command::Mosaic); // The button returns to the last choice.
+    assert(e.tool == Command::Blur);
+    send(WM_LBUTTONDOWN,140,150);
+    send(WM_MOUSEMOVE,380,250);
+    checkFrame(w,e);
+    send(WM_MOUSEMOVE,330,260);
+    checkFrame(w,e);
+    send(WM_LBUTTONUP,360,240);
+    const RECT hidden{140,150,361,241};
+    check(hidden);
+    e.command(w,Command::Undo);
+    present(w);
+    check({});
+    e.command(w,Command::Redo);
+    present(w);
+    check(hidden);
+}
+
 static void detectWindows(HWND w, Editor& e, UINT dpi) {
     e.dpi = dpi;
     e.detectorMonitor = e.bounds;
@@ -803,6 +877,24 @@ static void benchmark(const WNDCLASSW& cls) {
     event(WM_LBUTTONDOWN, 150, 640);
     measure("brush over ink", [&](int i){ event(WM_MOUSEMOVE, 160+i*6, 640+(i%8)*3); });
     event(WM_LBUTTONUP, 810, 640);
+    e.selection = e.bounds;
+    e.marks.clear(); e.undo.clear();
+    for (auto [cmd, name, wheel] : {std::tuple{Command::Mosaic, "mosaic", "mosaic wheel"},
+                                   std::tuple{Command::Blur, "blur", "blur wheel"}}) {
+        e.tool = cmd;
+        e.thickness = 5;
+        event(WM_LBUTTONDOWN, 60, 60);
+        assert(e.phase == Phase::Drawing);
+        event(WM_MOUSEMOVE, 4500, 1000);
+        measure(name, [&](int i){ event(WM_MOUSEMOVE, 4500+i*5, 1000+i*5); });
+        event(WM_LBUTTONUP, 5020, 1520);
+        measure(wheel, [&](int i){
+            SendMessageW(w, WM_MOUSEWHEEL, MAKEWPARAM(0, i%2 ? -WHEEL_DELTA : WHEEL_DELTA), MAKELPARAM(2500,800));
+            GdiFlush();
+            assert(e.marks.back().thickness == (i%2 ? 5 : 6));
+        });
+        e.marks.clear(); e.undo.clear();
+    }
     target = nullptr;
     DestroyWindow(w);
 }
@@ -839,6 +931,7 @@ int main(int argc, char** argv) {
         exercise(w, editor, dpi);
         fillRectangles(w, editor, dpi);
         editText(w, editor, dpi);
+        blurRedaction(w, editor, dpi);
         if (updates) DeleteObject(updates);
         updates = nullptr;
         pending = {};
@@ -846,6 +939,6 @@ int main(int argc, char** argv) {
         DestroyWindow(w);
     }
     Gdiplus::GdiplusShutdown(token);
-    puts("PASS small popups, automatic child/button picking, drawn cards, wheel, stale queries, manual selection, eight reversible handles, outside expansion, side effects, immediate hover, drag pixels, current style, solid rectangle colors and export, text selection, image-backed input, in-place edits, grouped undo/redo and toolbar routing at four DPIs");
+    puts("PASS small popups, automatic child/button picking, drawn cards, wheel, stale queries, manual selection, eight reversible handles, outside expansion, side effects, immediate hover, drag pixels, current style, solid rectangle colors and export, blur choice, privacy and export, text selection, image-backed input, in-place edits, grouped undo/redo and toolbar routing at four DPIs");
     return 0;
 }

@@ -528,6 +528,7 @@ enum class Icon {
     Arrow,
     Brush,
     Mosaic,
+    Drop,
     Text,
     // Media & Studio Controls
     Stop,
@@ -953,6 +954,17 @@ inline void drawIcon(Gdiplus::Graphics& g, Icon icon, const Gdiplus::RectF& boun
                 }
             }
         }
+        break;
+    }
+
+    case Icon::Drop: {
+        // Filled water drop in a circle, like the macOS blur tool
+        g.DrawEllipse(&pen, R(3.0f, 3.0f, 18.0f, 18.0f));
+        Gdiplus::GraphicsPath drop;
+        drop.AddArc(R(8.2f, 9.4f, 7.6f, 7.6f), -30.0f, 240.0f);
+        drop.AddLine(X(8.7f), Y(11.3f), X(12.0f), Y(6.0f));
+        drop.CloseFigure();
+        g.FillPath(&fill, &drop);
         break;
     }
 

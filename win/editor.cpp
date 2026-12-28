@@ -55,7 +55,7 @@ bool toolUsesColor(Command cmd) {
 }
 
 bool toolHasStyleBar(Command cmd) {
-    return toolUsesColor(cmd) || cmd == Command::Mosaic;
+    return toolUsesColor(cmd) || toolbarTool(cmd) == Command::Mosaic;
 }
 
 RECT span(POINT a, POINT b) {
@@ -88,7 +88,7 @@ struct Surface {
 #include "mark_renderer.h"
 
 struct StyleItem {
-    enum class Kind { Thickness, Slider, Color, Pen, Highlight, BoxMode, CustomColor };
+    enum class Kind { Thickness, Slider, Color, Tool, BoxMode, CustomColor };
     Kind kind;
     int value;
     RECT rect;
@@ -124,6 +124,7 @@ struct Editor {
 
     Phase phase = Phase::Ready;
     Command tool = Command::Select;
+    Command redaction = Command::Mosaic; // Last choice under the mosaic button.
     POINT origin{};
     POINT cursor{};
     bool hasCursor = false;
@@ -412,8 +413,12 @@ struct Editor {
             } else if (x > pad) x += px(7);
         };
         if (freehand(tool)) {
-            item(StyleItem::Kind::Pen, 0, 25);
-            item(StyleItem::Kind::Highlight, 0, 25);
+            item(StyleItem::Kind::Tool, int(Command::Brush), 25);
+            item(StyleItem::Kind::Tool, int(Command::Highlight), 25);
+        }
+        if (toolbarTool(tool) == Command::Mosaic) {
+            item(StyleItem::Kind::Tool, int(Command::Mosaic), 25);
+            item(StyleItem::Kind::Tool, int(Command::Blur), 25);
         }
         if (tool == Command::Box) {
             item(StyleItem::Kind::BoxMode, 0, 42);
@@ -894,7 +899,7 @@ struct Editor {
                                      ui::monoFontFamily(), false);
                 } else if (si.kind != StyleItem::Kind::Color) {
                     bool selected = si.kind == StyleItem::Kind::Thickness ? presetSize(si.value) == activeSize() :
-                                    si.kind == StyleItem::Kind::Pen ? tool == Command::Brush : tool == Command::Highlight;
+                                    tool == Command(si.value);
                     if (selected || hov) {
                         ui::fillRoundedRect(g, ir, pxf(5.5f), selected ? Gdiplus::Color(51, 71, 144, 255) : ui::colors::hudHover(34));
                     }
@@ -903,10 +908,12 @@ struct Editor {
                         float radius = pxf(si.value == 2 ? 2.f : si.value == 5 ? 3.5f : 5.f);
                         Gdiplus::SolidBrush dot(color);
                         g.FillEllipse(&dot, cx - radius, cy - radius, 2 * radius, 2 * radius);
-                    } else if (si.kind == StyleItem::Kind::Pen) {
-                        drawEditorIcon(g, ui::Icon::Brush, cx, cy, pxf(17), color);
-                    } else {
+                    } else if (si.value == int(Command::Highlight)) {
                         drawHighlighter(g, cx, cy, pxf(16), color);
+                    } else {
+                        auto icon = si.value == int(Command::Brush) ? ui::Icon::Brush :
+                                    si.value == int(Command::Mosaic) ? ui::Icon::Mosaic : ui::Icon::Drop;
+                        drawEditorIcon(g, icon, cx, cy, pxf(17), color);
                     }
                 } else {
                     COLORREF col = kPalette[si.value];
@@ -1151,6 +1158,7 @@ struct Editor {
             else {
                 tool = (tool == cmd) ? Command::Select : cmd;
                 if (tool == Command::Box) fillBox = false;
+                if (toolbarTool(tool) == Command::Mosaic) redaction = tool;
             }
             layoutStyleBar(barMonitor);
             break;
@@ -1568,10 +1576,10 @@ struct Editor {
                         break;
                     case StyleItem::Kind::CustomColor: chooseBoxColor(window); break;
                     case StyleItem::Kind::Color: activeColor() = kPalette[item.value]; break;
-                    case StyleItem::Kind::Pen:
-                    case StyleItem::Kind::Highlight:
+                    case StyleItem::Kind::Tool:
                         editingLast = false;
-                        tool = item.kind == StyleItem::Kind::Pen ? Command::Brush : Command::Highlight;
+                        tool = Command(item.value);
+                        if (toolbarTool(tool) == Command::Mosaic) redaction = tool;
                         InvalidateRect(window, &bar.frame, FALSE);
                         break;
                     }
@@ -1594,6 +1602,7 @@ struct Editor {
                 if (i >= 0) {
                     auto cmd = kToolbarItems[i].command;
                     if (cmd == Command::Record && GetKeyState(VK_MENU) < 0) cmd = Command::Gif;
+                    if (cmd == Command::Mosaic) cmd = redaction;
                     command(window, cmd);
                 }
                 return 0;
@@ -1728,6 +1737,11 @@ struct Editor {
                             InflateRect(&inner, -pad, -pad);
                             invalidateOutside(window, outer, inner);
                         }
+                    } else if (tool == Command::Blur) {
+                        // Pixels blurred before and after the move are the same.
+                        RECT before = span(points.front(), last), after = span(points.front(), points.back());
+                        invalidateOutside(window, before, after);
+                        invalidateOutside(window, after, before);
                     } else {
                         RECT dirty = span(last, points.back());
                         if (!freehand(tool)) {
