@@ -65,12 +65,18 @@ struct Index {
 };
 
 inline long long area(RECT r) { return 1LL*(r.right-r.left)*(r.bottom-r.top); }
+// Two scans of one soft border can land a pixel or two apart.
+inline bool nearlySame(RECT a, RECT b) {
+    RECT both{};
+    return IntersectRect(&both,&a,&b) && area(both)*100 > std::max(area(a),area(b))*90;
+}
 struct Detector {
     Pixels pixels;
     Candidate root{};
     HWND pane{};
     RECT manual{}, visual{};
-    std::vector<RECT> boxes, levels, controls;
+    std::vector<RECT> boxes, levels, controls, blocks;
+    UINT dpi = 96;
     std::shared_ptr<Query> pending;
 
     void clear() {
@@ -79,6 +85,7 @@ struct Detector {
         manual = {};
         visual = {};
         controls.clear();
+        blocks.clear();
         levels.clear();
     }
     void request(HWND owner, POINT p, RECT desktop) {
@@ -94,8 +101,13 @@ struct Detector {
         controls = std::move(result->boxes);
         return true;
     }
+    bool isBlock(RECT r) const {
+        const double scale = dpi / 96.0;
+        return bs_snap_is_block((r.right-r.left)/scale,(r.bottom-r.top)/scale,area(root.rect)/(scale*scale));
+    }
     // Keep only a chain of nested rectangles. A wheel choice sticks while the
     // pointer stays within that level, including when late UIA geometry arrives.
+    // Otherwise start on the smallest meaningful block. Fragments stay one step deeper.
     RECT choose(POINT p, int minimum) {
         levels.clear();
         std::sort(boxes.begin(),boxes.end(),[](RECT a, RECT b) { return area(a) < area(b); });
@@ -112,9 +124,11 @@ struct Detector {
         levels.push_back(root.rect);
         for (auto& level : levels) if (EqualRect(&manual,&level)) return manual;
         manual = {};
-        return levels.front();
+        for (auto& level : levels) if (isBlock(level)) return level;
+        return root.rect;
     }
-    RECT detect(const Index& index, POINT p, HDC source, RECT bounds, UINT dpi, int minimum) {
+    RECT detect(const Index& index, POINT p, HDC source, RECT bounds, UINT scale, int minimum) {
+        dpi = scale;
         auto candidate = index.at(p);
         if (IsRectEmpty(&candidate.rect)) { clear(); return {}; }
         if (candidate.window != root.window || !EqualRect(&candidate.rect,&root.rect)) clear();
@@ -126,6 +140,7 @@ struct Detector {
             visual = {};
         }
         pane = next;
+        blocks.erase(std::remove_if(blocks.begin(),blocks.end(),[p](RECT r) { return !PtInRect(&r,p); }),blocks.end());
         for (RECT box : controls) {
             if (IntersectRect(&box,&box,&root.rect) && PtInRect(&box,p)) boxes.push_back(box);
         }
@@ -135,11 +150,19 @@ struct Detector {
         // text obscures a scan line. Keep it as a level until the pointer exits.
         if (!PtInRect(&visual, p)) visual = {};
         RECT found = pixels.find(source,bounds,p,root.rect,dpi);
-        if (!IsRectEmpty(&found)) {
+        const bool known = nearlySame(found,visual) ||
+            std::any_of(blocks.begin(),blocks.end(),[&](RECT r) { return nearlySame(found,r); });
+        if (!IsRectEmpty(&found) && !known) {
             if (!IsRectEmpty(&visual) && area(found) > area(visual)) boxes.push_back(found);
             else visual = found;
         }
         if (!IsRectEmpty(&visual)) boxes.push_back(visual);
+        // A button drawn without an HWND says nothing about the card around it.
+        // Remember that card too, so crossing its text cannot drop the outline.
+        if (blocks.empty() && std::none_of(boxes.begin(),boxes.end(),[&](RECT r) {
+                return isBlock(r) && area(r)*100 < area(root.rect)*15; }))
+            pixels.enclosing(p,visual,root.rect,dpi,area(root.rect)*96.0*96/(double(dpi)*dpi),blocks);
+        boxes.insert(boxes.end(),blocks.begin(),blocks.end());
         return choose(p,minimum);
     }
     RECT step(RECT current, bool deeper) {

@@ -2947,7 +2947,7 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
     }
     _snapStack=bloodsnap_snap_stack(_snapIndex.array,pt,window);
     if (_manualTier && ![_snapStack containsObject:_manualTier]) _manualTier=nil;
-    _hoveredSnapRect=(_manualTier ?: _snapStack.firstObject).rectValue;
+    _hoveredSnapRect=(_manualTier ?: bloodsnap_snap_default(_snapStack)).rectValue;
     if (!NSPointInRect(pt, NSInsetRect(window, 5, 5))) return;
     if (_queryPending || !_backdropImage || _isDraggingSelection) return;
     _queryPending = YES;
@@ -2957,9 +2957,10 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
     BOOL prefetch = !_snapIndex.count;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         NSArray *index = bloodsnap_ax_index(pid, pt, origin, window, prefetch);
-        CGRect target = bloodsnap_snap_stack(index,pt,window).firstObject.rectValue;
+        CGRect target = bloodsnap_snap_default(bloodsnap_snap_stack(index,pt,window)).rectValue;
+        NSMutableArray<NSValue *> *blocks = [NSMutableArray array];
         if (CGRectIsEmpty(target) || target.size.width * target.size.height > window.size.width * window.size.height * 0.15) {
-            CGRect visual = bloodsnap_visual_target(image, scale, pt, CGRectIsEmpty(target) ? window : target);
+            CGRect visual = bloodsnap_visual_scan(image, scale, pt, CGRectIsEmpty(target) ? window : target, blocks);
             if (!CGRectIsEmpty(visual)) target = visual;
         }
         CGImageRelease(image);
@@ -2970,6 +2971,8 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
             if (captureSession.active != view || captureSession.snapDisabled || view->_hasSelection || view->_isDraggingSelection) return;
             if (NSEqualRects(window,view->_indexedWindow)) {
                 [view->_snapIndex addObjectsFromArray:index];
+                // Keep a card while the pointer crosses the text inside it.
+                for (NSValue *block in blocks) if (!bloodsnap_snap_known(view->_snapIndex,block.rectValue)) [view->_snapIndex addObject:block];
                 while (view->_snapIndex.count>256) [view->_snapIndex removeObjectAtIndex:0];
             }
             if (!NSEqualPoints(pt, view->_mousePt)) {
@@ -2977,9 +2980,9 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
                 return;
             }
             NSMutableOrderedSet *options = [view->_snapIndex mutableCopy];
-            if (!NSEqualRects(target,window)) [options addObject:[NSValue valueWithRect:target]];
+            if (!NSEqualRects(target,window) && !bloodsnap_snap_known(options,target)) [options addObject:[NSValue valueWithRect:target]];
             view->_snapStack=bloodsnap_snap_stack(options.array,pt,window);
-            view->_hoveredSnapRect=(view->_manualTier ?: view->_snapStack.firstObject).rectValue;
+            view->_hoveredSnapRect=(view->_manualTier ?: bloodsnap_snap_default(view->_snapStack)).rectValue;
             [view ensureSnapAnimationRunning];
             [view syncVeilLayers];
             [view syncSnapBorderLayer];

@@ -337,12 +337,25 @@ int main(int argc,const char **argv) { @autoreleasepool {
     CGContextSetRGBFillColor(context,0,1,0,1);
     CGContextFillRect(context,CGRectMake(100,200,130,140));
     CGImageRef image=CGBitmapContextCreateImage(context);
-    CGRect detected=bloodsnap_visual_target(image,2,NSMakePoint(76,210),NSMakeRect(0,0,550,360));
+    CGRect detected=bloodsnap_visual_scan(image,2,NSMakePoint(76,210),NSMakeRect(0,0,550,360),nil);
     assert(CGRectEqualToRect(detected,CGRectMake(50,190,65,70)));
     NSRect measured=[[BloodSnapCaliper layer] measure:image point:NSMakePoint(76,210) bounds:NSMakeRect(0,0,550,360)];
     assert(NSEqualRects(measured,detected));
     NSArray *stack=bloodsnap_snap_stack(@[[NSValue valueWithRect:NSInsetRect(measured,-12,-12)],[NSValue valueWithRect:measured]],NSMakePoint(76,210),bounds);
     assert(stack.count==3 && NSEqualRects([stack.firstObject rectValue],measured) && NSEqualRects([stack.lastObject rectValue],bounds));
+    // A button in a drawn card selects the card, with the button one step deeper.
+    CGContextSetRGBFillColor(context,.88,.91,.96,1); CGContextFillRect(context,CGRectMake(500,120,480,360));
+    CGContextSetRGBFillColor(context,1,1,1,1); CGContextFillRect(context,CGRectMake(640,150,140,50));
+    CGContextSetRGBFillColor(context,0,.4,.95,1); CGContextFillRect(context,CGRectMake(800,150,140,50));
+    CGImageRef drawn=CGBitmapContextCreateImage(context);
+    NSRect card=NSMakeRect(250,120,240,180), button=NSMakeRect(400,260,70,25), scope=NSMakeRect(0,0,550,360);
+    NSMutableArray<NSValue *> *blocks=[NSMutableArray array];
+    CGRect nearest=bloodsnap_visual_scan(drawn,2,NSMakePoint(435,272),scope,blocks);
+    assert(NSEqualRects(nearest,button) && blocks.count==1 && NSEqualRects(blocks[0].rectValue,card));
+    stack=bloodsnap_snap_stack(@[blocks[0],[NSValue valueWithRect:nearest]],NSMakePoint(435,272),scope);
+    assert(stack.count==3 && NSEqualRects(bloodsnap_snap_default(stack).rectValue,card));
+    CGImageRelease(drawn);
+    CGContextSetRGBFillColor(context,1,1,1,1); CGContextFillRect(context,CGRectMake(500,120,480,360));
     CGImageRef shadow=bloodsnap_shadow_window(image,1);
     NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithCGImage:shadow];
     assert([rep colorAtX:0 y:0].alphaComponent==0 && [rep colorAtX:39 y:100].alphaComponent>0 && [rep colorAtX:100 y:100].alphaComponent==1);

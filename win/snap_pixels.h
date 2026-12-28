@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <algorithm>
 #include <cstdlib>
+#include <vector>
+#include "../ui/snap_blocks.h"
 
 namespace windowSnap {
 // A bounded, reusable patch of the frozen screenshot. The desktop bitmap is
@@ -71,7 +73,7 @@ class Pixels {
             top += differs(t,t+stride) || differs(t,t+3*stride);
             bottom += differs(b,b-stride) || differs(b,b-3*stride);
         }
-        return left >= 4 && right >= 4 && top >= 4 && bottom >= 4;
+        return left >= 5 && right >= 5 && top >= 5 && bottom >= 5; // A row of buttons can cover half a side.
     }
 public:
     Pixels() = default;
@@ -103,6 +105,23 @@ public:
             if (PtInRect(&r,{column,row}) && supported(r)) return r;
         }
         return {};
+    }
+    // Rectangles around inner, or around the pointer when nothing was found.
+    // Stop at the first block. Uses the patch loaded by find.
+    void enclosing(POINT p, RECT inner, RECT scope, UINT dpi, double windowArea, std::vector<RECT>& blocks) const {
+        if (!data || !IntersectRect(&scope,&scope,&tile) || !PtInRect(&scope,p)) return;
+        const int gap = std::clamp(MulDiv(2,dpi,96),2,5);
+        const double scale = dpi / 96.0;
+        const int w = scope.right-scope.left, h = scope.bottom-scope.top;
+        if (IsRectEmpty(&inner)) inner = {p.x,p.y,p.x+1,p.y+1};
+        OffsetRect(&inner,-scope.left,-scope.top);
+        BSSnapBox box{int(inner.left),int(inner.top),int(inner.right),int(inner.bottom)};
+        for (int i = 0; i < 6; ++i) {
+            if (!bs_snap_enclose(pixel(scope.left,scope.top),stride,w,h,p.x-scope.left,p.y-scope.top,gap,box,&box)) return;
+            if (!bs_snap_is_block((box.right-box.left)/scale,(box.bottom-box.top)/scale,windowArea)) continue;
+            blocks.push_back({box.left+scope.left,box.top+scope.top,box.right+scope.left,box.bottom+scope.top});
+            return;
+        }
     }
 };
 } // namespace windowSnap

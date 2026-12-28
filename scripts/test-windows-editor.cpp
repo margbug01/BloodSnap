@@ -472,7 +472,7 @@ static void detectWindows(HWND w, Editor& e, UINT dpi) {
         send(WM_LBUTTONDOWN, p.x, p.y, MK_LBUTTON);
         send(WM_LBUTTONUP, p.x, p.y);
     };
-    auto first = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE, 40, 45, 480, 310, nullptr, nullptr, nullptr, nullptr);
+    auto first = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"", WS_POPUP | WS_VISIBLE, 40, 45, 480, 310, nullptr, nullptr, nullptr, nullptr);
     auto front = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"", WS_POPUP | WS_VISIBLE, 120, 85, 450, 240, nullptr, nullptr, nullptr, nullptr);
     auto child = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 30, 20, 150, 80, front, nullptr, nullptr, nullptr);
     auto small = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE, 16, 12, 52, 24, child, nullptr, nullptr, nullptr);
@@ -486,29 +486,37 @@ static void detectWindows(HWND w, Editor& e, UINT dpi) {
     send(WM_MOUSEMOVE, 76, 110);
     assert(EqualRect(&e.suggested, &back) && IsRectEmpty(&e.selection));
     RECT tiny{166,117,218,141}, floating{425,180,521,231};
+    // The button is a fragment. Its pane counts as a block unless scaling makes it one too.
+    const RECT usual = dpi <= 120 ? pane : top;
+    auto zoom = [&](int x, int y, int steps) {
+        for (int i = 0; i < std::abs(steps); ++i)
+            send(WM_MOUSEWHEEL, x, y, MAKEWPARAM(0, steps > 0 ? WHEEL_DELTA : -WHEEL_DELTA));
+    };
     // Crossing directly into a new window or child takes one input event.
     send(WM_MOUSEMOVE, 458, 200);
     assert(EqualRect(&e.suggested, &floating));
     checkFrame(w, e);
-    send(WM_MOUSEMOVE, 253, 167);
-    assert(EqualRect(&e.suggested, &pane));
-    send(WM_MOUSEMOVE, 185, 135);
-    assert(EqualRect(&e.suggested, &tiny));
-    // Moving back and forth across the last pixel must not flash the parent.
+    // Moving back and forth across the last pixel must not flash the window behind.
     for (int i = 0; i < 12; ++i) {
-        send(WM_MOUSEMOVE, 217 + i%2, 130);
+        send(WM_MOUSEMOVE, 520 + i%2, 200);
         advanceHover(w, 8);
-        assert(EqualRect(&e.suggested, &tiny));
+        assert(EqualRect(&e.suggested, &floating));
     }
-    // Continued motion within the parent cannot keep extending the deadline.
-    send(WM_MOUSEMOVE, 225, 132);
+    // Continued motion within the larger window cannot keep extending the deadline.
+    send(WM_MOUSEMOVE, 528, 200);
     advanceHover(w, 8);
-    send(WM_MOUSEMOVE, 230, 132);
+    send(WM_MOUSEMOVE, 533, 200);
     advanceHover(w, 8);
-    assert(EqualRect(&e.suggested, &pane));
-    send(WM_MOUSEMOVE, 217, 130);
-    assert(EqualRect(&e.suggested, &pane));
+    assert(EqualRect(&e.suggested, &top));
+    send(WM_MOUSEMOVE, 253, 167);
+    advanceHover(w, Editor::edgeDelay);
+    assert(EqualRect(&e.suggested, &usual));
+    // Crossing the button inside does not change the outline.
     send(WM_MOUSEMOVE, 185, 135);
+    advanceHover(w, Editor::edgeDelay);
+    assert(EqualRect(&e.suggested, &usual));
+    checkFrame(w, e);
+    zoom(185, 135, -2);
     assert(EqualRect(&e.suggested, &tiny));
     checkFrame(w, e);
     send(WM_MOUSEWHEEL, 185, 135, MAKEWPARAM(0, WHEEL_DELTA));
@@ -540,13 +548,18 @@ static void detectWindows(HWND w, Editor& e, UINT dpi) {
     capturePrefs.smartWindow = true;
     send(WM_MOUSEMOVE, 185, 135);
     advanceHover(w, Editor::probeDelay);
+    assert(EqualRect(&e.suggested, &usual));
+    zoom(185, 135, -2);
     result->point = {185,135};
     result->boxes = {virtualItem};
     e.detector.pending = result;
     assert(EqualRect(&e.suggested, &tiny));
     SendMessageW(w, windowSnap::readyMessage, 0, 0);
+    assert(EqualRect(&e.suggested, &tiny)); // Never jump to a smaller item on its own.
+    zoom(185, 135, -1);
     assert(EqualRect(&e.suggested, &virtualItem));
     send(WM_MOUSEMOVE, 253, 167);
+    advanceHover(w, Editor::edgeDelay);
     advanceHover(w, Editor::probeDelay);
     result->point = {253,167};
     result->target = child;
@@ -554,23 +567,23 @@ static void detectWindows(HWND w, Editor& e, UINT dpi) {
     result->done = false;
     e.detector.pending = result;
     advanceHover(w, 120);
-    assert(!e.hoverDue && EqualRect(&e.suggested, &pane));
+    assert(!e.hoverDue && EqualRect(&e.suggested, &usual));
     result->point = {244,170}; // Stale provider reply must not replace the pane.
     result->done = true;
     SendMessageW(w, windowSnap::readyMessage, 0, 0);
-    assert(EqualRect(&e.suggested, &pane));
+    assert(EqualRect(&e.suggested, &usual));
     send(WM_MOUSEMOVE, 185, 135);
     send(WM_MOUSELEAVE, 0, 0);
     advanceHover(w, 200);
     assert(IsRectEmpty(&e.suggested));
     send(WM_MOUSEMOVE, 458, 200);
-    send(WM_MOUSEMOVE, 167, 135);
+    send(WM_MOUSEMOVE, 151, 135);
     assert(EqualRect(&e.suggested, &floating));
-    send(WM_LBUTTONDOWN, 167, 135, MK_LBUTTON);
+    send(WM_LBUTTONDOWN, 151, 135, MK_LBUTTON);
     advanceHover(w, 200);
-    assert(!e.hoverDue && EqualRect(&e.selection, &tiny));
-    send(WM_LBUTTONUP, 168, 136);
-    assert(EqualRect(&e.selection, &tiny));
+    assert(!e.hoverDue && EqualRect(&e.selection, &usual));
+    send(WM_LBUTTONUP, 152, 136);
+    assert(EqualRect(&e.selection, &usual));
     click(center(e.pills.slot(2)));
     assert(EqualRect(&e.selection, &top));
     for (int i : {0, 1, 3}) {
@@ -613,8 +626,10 @@ static void detectWindows(HWND w, Editor& e, UINT dpi) {
     assert(EqualRect(&e.selection, &drag));
     e.selection = {}; e.bar = {}; e.pills = {};
     e.onSelect = CaptureAction::Record;
+    e.dpi = dpi; // Toolbar layout above may have adopted the monitor's scale.
+    e.detectorMonitor = e.bounds;
     click({185,135});
-    assert(e.phase == Phase::Done && e.action == CaptureAction::Record && EqualRect(&e.selection, &tiny));
+    assert(e.phase == Phase::Done && e.action == CaptureAction::Record && EqualRect(&e.selection, &usual));
     DestroyWindow(popup);
     DestroyWindow(front);
     DestroyWindow(first);
@@ -636,7 +651,7 @@ static void visualPanels(HDC display, UINT dpi) {
     assert(lens(-1).right < x && lens(-1).bottom < y);
     lens(-e.px(25));
     assert(!e.lensSide.left && !e.lensSide.above);
-    RECT card{120, 87, 344, 217}, tile{1640, 845, 1880, 950};
+    RECT card{120, 87, 120+e.px(224), 87+e.px(130)}, tile{1880-e.px(240), 950-e.px(105), 1880, 950};
     for (auto r : {card, tile}) {
         SetDCBrushColor(source.dc, RGB(37,49,64));
         FillRect(source.dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -657,6 +672,38 @@ static void visualPanels(HDC display, UINT dpi) {
         r = at(point);
         assert(EqualRect(&r, &bounds));
     }
+    // A custom-drawn card with a title, body lines and two buttons.
+    auto fill = [&](RECT r, COLORREF color) {
+        SetDCBrushColor(source.dc, color);
+        FillRect(source.dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    };
+    const int s = e.px(100);
+    auto box = [&](int x, int y, int w, int h) { return RECT{700+x*s/100, 300+y*s/100, 700+(x+w)*s/100, 300+(y+h)*s/100}; };
+    const RECT post = box(0,0,360,240), ok = box(250,190,90,30);
+    fill(post, RGB(226,234,246));
+    for (int i = 0; i < 12; ++i) fill(box(20+i*16,24,9,16), RGB(30,40,60));
+    for (int line = 0; line < 3; ++line)
+        for (int i = 0; i < 26; ++i) fill(box(20+i*11,70+line*28,6,10), RGB(70,80,100));
+    fill(box(150,190,90,30), RGB(255,255,255));
+    fill(ok, RGB(0,120,245));
+    windowSnap::Detector drawn; // The first one caches the frozen desktop.
+    auto look = [&](POINT p) { return drawn.detect(index, p, source.dc, bounds, dpi, 8); };
+    r = look(center(ok));
+    assert(EqualRect(&r, &post));
+    r = drawn.step(r, true);
+    assert(EqualRect(&r, &ok));
+    r = drawn.step(r, false);
+    assert(EqualRect(&r, &post));
+    // The outline holds while the pointer travels over text and gaps.
+    drawn.clear();
+    look(center(ok));
+    for (int y = 6; y < 236; y += 9) for (int x = 6; x < 356; x += 13) {
+        RECT spot = box(x,y,1,1);
+        r = look({spot.left, spot.top});
+        assert(EqualRect(&r, &post));
+    }
+    assert(!bs_snap_is_block(90,30,2e6) && !bs_snap_is_block(1200,40,2e6) && !bs_snap_is_block(130,70,2e6));
+    assert(bs_snap_is_block(300,180,2e6) && bs_snap_is_block(320,180,6e6) && bs_snap_is_block(150,80,1e5));
 }
 
 // Optional repeatable latency probe. No screen pixels or external HWNDs are sampled.

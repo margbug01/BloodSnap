@@ -1,5 +1,6 @@
 #pragma once
 #import <ApplicationServices/ApplicationServices.h>
+#include "../ui/snap_blocks.h"
 
 static id bloodsnap_ax_attribute(AXUIElementRef element, CFStringRef key) {
     CFTypeRef result = NULL;
@@ -85,6 +86,25 @@ static NSArray<NSValue *> *bloodsnap_snap_stack(NSArray<NSValue *> *index, NSPoi
     return stack;
 }
 
+// Start on the smallest meaningful block. Fragments stay one step deeper.
+static NSValue *bloodsnap_snap_default(NSArray<NSValue *> *stack) {
+    NSRect window = [stack.lastObject rectValue];
+    for (NSValue *item in stack) {
+        NSRect r = item.rectValue;
+        if (bs_snap_is_block(NSWidth(r),NSHeight(r),NSWidth(window)*NSHeight(window))) return item;
+    }
+    return stack.lastObject;
+}
+
+// Two scans of one soft border can land a point apart. Keep the first.
+static BOOL bloodsnap_snap_known(NSOrderedSet<NSValue *> *index, NSRect rect) {
+    for (NSValue *item in index) {
+        NSRect r = item.rectValue, both = NSIntersectionRect(r,rect);
+        if (NSWidth(both)*NSHeight(both) > .9*MAX(NSWidth(r)*NSHeight(r),NSWidth(rect)*NSHeight(rect))) return YES;
+    }
+    return NO;
+}
+
 // Require the same edge in neighboring scan lines so isolated text strokes do not become panels.
 static int bloodsnap_scan_edge(const uint8_t *center, int stride, int cross, int maxDistance) {
     for (int distance = 1; distance <= maxDistance; distance++) {
@@ -100,7 +120,10 @@ static int bloodsnap_scan_edge(const uint8_t *center, int stride, int cross, int
     return 0;
 }
 
-static CGRect bloodsnap_visual_target(CGImageRef image, CGFloat scale, CGPoint point, CGRect scope) {
+// Returns the nearest bounds. When given, blocks receives the first meaningful
+// block, which may be a card around the button under the pointer.
+static CGRect bloodsnap_visual_scan(CGImageRef image, CGFloat scale, CGPoint point, CGRect scope, NSMutableArray<NSValue *> *blocks) {
+    double area = scope.size.width * scope.size.height;
     CGRect sample = CGRectIntersection(CGRectMake(floor(point.x)-480, floor(point.y)-360, 960, 720), scope);
     int w = floor(sample.size.width), h = floor(sample.size.height);
     int x = floor(point.x - sample.origin.x), y = floor(point.y - sample.origin.y);
@@ -118,7 +141,15 @@ static CGRect bloodsnap_visual_target(CGImageRef image, CGFloat scale, CGPoint p
     const uint8_t *center = (const uint8_t *)CGBitmapContextGetData(ctx) + (y*w+x)*4;
     int left = bloodsnap_scan_edge(center,-4,w*4,x), right = bloodsnap_scan_edge(center,4,w*4,w-x-1);
     int top = bloodsnap_scan_edge(center,-w*4,4,y), bottom = bloodsnap_scan_edge(center,w*4,4,h-y-1);
+    BOOL found = left && right && top && bottom && left+right >= 25 && top+bottom >= 17;
+    BSSnapBox box = found ? (BSSnapBox){x-left+1,y-top+1,x+right,y+bottom} : (BSSnapBox){x,y,x+1,y+1};
+    CGRect nearest = found ? CGRectMake(sample.origin.x+box.left, sample.origin.y+box.top, left+right-1, top+bottom-1) : CGRectZero;
+    BOOL block = found && bs_snap_is_block(left+right-1,top+bottom-1,area);
+    for (int i = 0; blocks && !block && i < 6; i++) {
+        if (!bs_snap_enclose(CGBitmapContextGetData(ctx),w*4,w,h,x,y,2,box,&box)) break;
+        block = bs_snap_is_block(box.right-box.left,box.bottom-box.top,area);
+    }
     CGContextRelease(ctx);
-    if (!left || !right || !top || !bottom || left+right < 25 || top+bottom < 17) return CGRectZero;
-    return CGRectMake(sample.origin.x+x-left+1, sample.origin.y+y-top+1, left+right-1, top+bottom-1);
+    if (block) [blocks addObject:[NSValue valueWithRect:CGRectMake(sample.origin.x+box.left, sample.origin.y+box.top, box.right-box.left, box.bottom-box.top)]];
+    return nearest;
 }

@@ -97,6 +97,11 @@ static void checkSnap(BloodSnapOverlayView *view) {
                       [NSValue valueWithRect:NSMakeRect(-1345,-135,120,80)]];
     NSArray *stack=bloodsnap_snap_stack(bloodsnap_local_snaps(global,origin),NSMakePoint(100,110),window);
     assert(stack.count==3 && NSEqualRects([stack.firstObject rectValue],inner) && NSEqualRects([stack.lastObject rectValue],window));
+    // A 50-point icon is a fragment, the 300-point panel around it is the default.
+    assert(NSEqualRects(bloodsnap_snap_default(stack).rectValue,[stack[1] rectValue]));
+    assert(NSEqualRects(bloodsnap_snap_default(@[stack.firstObject,stack.lastObject]).rectValue,window));
+    NSOrderedSet *known=[NSOrderedSet orderedSetWithObject:stack[1]];
+    assert(bloodsnap_snap_known(known,NSInsetRect([stack[1] rectValue],1,1)) && !bloodsnap_snap_known(known,inner));
     [view setValue:@YES forKey:@"hasHoveredSnap"];
     [view setValue:@YES forKey:@"hasAnimatedSnap"];
     [view setValue:stack.firstObject forKey:@"hoveredSnapRect"];
