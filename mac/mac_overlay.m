@@ -1265,9 +1265,11 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
 
 /* ---- Floating annotation and capture toolbar ---- */
 #import "../ui/bloodui_layout.h"
-static const CGFloat kToolbarGripWidth = BSUI_GRIP;
-static const CGFloat kToolbarButtonSize = BSUI_BUTTON;
-static const CGFloat kToolbarPadding = BSUI_PAD;
+// Nineteen actions share this bar. Pack them tighter than the recording bar.
+static const CGFloat kToolbarGripWidth = 18;
+static const CGFloat kToolbarButtonSize = 32;
+static const CGFloat kToolbarPadding = 4;
+static const CGFloat kToolbarMenuWidth = 10; // Extra room for a tool's chevron.
 static const CGFloat kToolbarRadius = BSUI_RADIUS;
 
 typedef struct {
@@ -1368,7 +1370,7 @@ static BOOL bloodsnap_grouped(int aid) {
         _slots[i] = (bloodsnap_toolbar_slot_t){aid,NSZeroRect};
         if (_editingPin && aid!=BLOODSNAP_BAR_CANCEL && aid!=BLOODSNAP_BAR_COPY &&
             aid!=BLOODSNAP_BAR_UNDO && aid!=BLOODSNAP_BAR_REDO && aid>BloodSnapOverlayToolEraser) continue;
-        CGFloat w = kToolbarButtonSize + (bloodsnap_grouped(aid) ? 14 : 0);
+        CGFloat w = kToolbarButtonSize + (bloodsnap_grouped(aid) ? kToolbarMenuWidth : 0);
         if (x+w+kToolbarPadding > width && x>kToolbarGripWidth) {
             x = kToolbarGripWidth;
             y += kToolbarButtonSize+2;
@@ -1478,19 +1480,22 @@ static BOOL bloodsnap_grouped(int aid) {
         }
         NSPoint center = NSMakePoint(NSMidX(button),NSMidY(button));
         if (bloodsnap_grouped(aid)) {
-            center.x -= 7;
+            center.x -= kToolbarMenuWidth/2;
             bloodsnap_draw_ink(ctx,@"chevron.down",8,NSFontWeightBold,
-                NSMakePoint(NSMaxX(button)-10,center.y),active?ink:secondary);
+                NSMakePoint(NSMaxX(button)-8,center.y),active?ink:secondary);
         }
-        CGFloat size = 17;
+        CGFloat size = 18;
         switch (aid) {
             // SF Symbols of one point size differ a lot in ink. Even out the extremes.
-            case BLOODSNAP_BAR_TRANSLATE: size = 14; break;
-            case BLOODSNAP_BAR_CANCEL: case BLOODSNAP_BAR_SAVE_AS: size = 14.5; break;
-            case BLOODSNAP_BAR_PIN: size = 15.5; break;
+            case BLOODSNAP_BAR_TRANSLATE: size = 16; break;
+            case BLOODSNAP_BAR_FORMULA: size = 17; break;
+            case BLOODSNAP_BAR_CANCEL: case BLOODSNAP_BAR_SAVE_AS: size = 16; break;
+            case BLOODSNAP_BAR_PIN: size = 16; break;
             default: break;
         }
-        NSFontWeight weight = aid==BLOODSNAP_BAR_TOOL_ARROW || aid==BLOODSNAP_BAR_CANCEL ? NSFontWeightSemibold : NSFontWeightMedium;
+        // Medium strokes are thinner than a pixel on a 1x display and turn gray.
+        BOOL heavy = _scale < 1.5 || aid==BLOODSNAP_BAR_TOOL_ARROW || aid==BLOODSNAP_BAR_CANCEL;
+        NSFontWeight weight = heavy ? NSFontWeightSemibold : NSFontWeightMedium;
         bloodsnap_draw_ink(ctx,name,size,weight,center,disabled ? [ink colorWithAlphaComponent:.27] : ink);
         if (kBloodSnapToolbarSpecs[i].divider_after && NSMaxX(button)+9<NSWidth(b)) {
             CGContextSetFillColorWithColor(ctx,bloodsnap_fx_color(0x353539).CGColor);
