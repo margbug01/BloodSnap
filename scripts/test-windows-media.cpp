@@ -92,7 +92,7 @@ int main() {
         assert(thumb && GetObjectW(thumb,sizeof b,&b));
         assert(b.bmWidth>0 && b.bmWidth<=90 && b.bmHeight>0 && b.bmHeight<=70);
         DeleteObject(thumb);
-        assert(shot.canUndo() && shot.undo() && !shot.canUndo());
+        assert(shot.canUndo() && shot.undo() && shot.canUndo());
         assert(shot.width()==(horizontal?422:320) && shot.height()==(horizontal?192:294));
         image=shot.image(); assert(GetObjectW(image,sizeof b,&b));
         for(int y=0;y<b.bmHeight;y++) for(int x=0;x<b.bmWidth;x++)
@@ -100,6 +100,8 @@ int main() {
         DeleteObject(image);
         fill(horizontal?163:0,horizontal?0:163);
         assert(shot.add_frame(frame)==0); // Do not immediately reappend a rejected frame.
+        assert(shot.undo() && shot.undo() && !shot.undo() && !shot.canUndo());
+        assert(shot.length()==(horizontal?320:192) && shot.add_frame(frame)==0);
     }
     for(auto format:{MediaFormat::GIF,MediaFormat::MP4}) {
         RecordingSession session;
