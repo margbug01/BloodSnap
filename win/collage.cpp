@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "ui_theme.h"
+#include "../stitch/collage.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <commdlg.h>
@@ -35,7 +36,7 @@ struct CollageState {
     HWND win = nullptr;
     std::vector<std::unique_ptr<Picture>> items;
     int selected = 0;
-    int layoutMode = 0; // 0: 横向, 1: 纵向, 2: 2×2 网格, 3: 自适应
+    int layoutMode = 0; // Order of bs_collage_layout.
     int gapPx = 12;     // 0..64
     int padPx = 16;     // 0..64
     BgMode bgMode = BgMode::LightGray;
@@ -95,87 +96,29 @@ std::wstring fileBaseName(const wchar_t* path) {
 }
 
 struct CollageLayout {
-    int w = 0;
-    int h = 0;
-    std::vector<RECT> cells;
+    int w = 0, h = 0;       // Canvas the cells refer to.
+    int outW = 0, outH = 0; // Exported size, smaller only when the canvas is over the limit.
+    std::vector<int32_t> cells;
 
     CollageLayout() {
-        const int n = static_cast<int>(g.items.size());
-        if (n <= 0) return;
-
-        int cols = 1;
-        if (g.layoutMode == 0) cols = n;
-        else if (g.layoutMode == 1) cols = 1;
-        else if (g.layoutMode == 2) cols = (std::min)(2, n);
-        else cols = (std::max)(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n)))));
-
-        const int rows = (n + cols - 1) / cols;
-        const int gap = (std::max)(0, g.gapPx);
-        const int pad = (std::max)(0, g.padPx);
-
-        if (g.layoutMode == 0) {
-            // Horizontal single row, vertically centered
-            int maxH = 0;
-            int curX = pad;
-            for (int i = 0; i < n; ++i) maxH = (std::max)(maxH, g.items[i]->h);
-            for (int i = 0; i < n; ++i) {
-                int y = pad + (maxH - g.items[i]->h) / 2;
-                cells.push_back(RECT{curX, y, curX + g.items[i]->w, y + g.items[i]->h});
-                curX += g.items[i]->w + (i + 1 < n ? gap : 0);
-            }
-            w = curX + pad;
-            h = maxH + pad * 2;
-        } else if (g.layoutMode == 1) {
-            // Vertical single column, horizontally centered
-            int maxW = 0;
-            int curY = pad;
-            for (int i = 0; i < n; ++i) maxW = (std::max)(maxW, g.items[i]->w);
-            for (int i = 0; i < n; ++i) {
-                int x = pad + (maxW - g.items[i]->w) / 2;
-                cells.push_back(RECT{x, curY, x + g.items[i]->w, curY + g.items[i]->h});
-                curY += g.items[i]->h + (i + 1 < n ? gap : 0);
-            }
-            w = maxW + pad * 2;
-            h = curY + pad;
-        } else {
-            // Grid / Adaptive: align columns and rows cleanly, center image inside each cell
-            std::vector<int> colW(cols, 0);
-            std::vector<int> rowH(rows, 0);
-            for (int i = 0; i < n; ++i) {
-                int r = i / cols;
-                int c = i % cols;
-                colW[c] = (std::max)(colW[c], g.items[i]->w);
-                rowH[r] = (std::max)(rowH[r], g.items[i]->h);
-            }
-            std::vector<int> colX(cols, pad);
-            for (int c = 1; c < cols; ++c) colX[c] = colX[c - 1] + colW[c - 1] + gap;
-            std::vector<int> rowY(rows, pad);
-            for (int r = 1; r < rows; ++r) rowY[r] = rowY[r - 1] + rowH[r - 1] + gap;
-
-            for (int i = 0; i < n; ++i) {
-                int r = i / cols;
-                int c = i % cols;
-                int x = colX[c] + (colW[c] - g.items[i]->w) / 2;
-                int y = rowY[r] + (rowH[r] - g.items[i]->h) / 2;
-                cells.push_back(RECT{x, y, x + g.items[i]->w, y + g.items[i]->h});
-            }
-            w = colX.back() + colW.back() + pad;
-            h = rowY.back() + rowH.back() + pad;
-        }
+        std::vector<uint32_t> sizes;
+        for (const auto& item : g.items) { sizes.push_back(item->w); sizes.push_back(item->h); }
+        cells.resize(g.items.size() * 4);
+        if (sizes.empty()) return;
+        const auto size = bs_collage_layout(g.layoutMode, g.gapPx, g.padPx, sizes.data(), sizes.size(),
+                                            cells.data(), cells.size());
+        w = int(size.width); h = int(size.height);
+        outW = int(size.exportWidth); outH = int(size.exportHeight);
     }
 
-    bool validForExport() const {
-        return w > 0 && h > 0 && w <= kMaxDim && h <= kMaxDim && 1LL * w * h <= kMaxPixels;
-    }
-
-    void drawGdip(Gdiplus::Graphics& gr, float ox, float oy, float scale, bool forExport) const {
+    void drawGdip(Gdiplus::Graphics& gr, float ox, float oy, float scale) const {
         if (w <= 0 || h <= 0) return;
         Gdiplus::RectF canvasRect(ox, oy, w * scale, h * scale);
 
         // Background fill
-        if (g.bgMode != BgMode::Transparent || forExport) {
+        if (g.bgMode != BgMode::Transparent) {
             Gdiplus::Color fill(255, 242, 244, 247);
-            if (g.bgMode == BgMode::White || (g.bgMode == BgMode::Transparent && forExport)) {
+            if (g.bgMode == BgMode::White) {
                 fill = Gdiplus::Color(255, 255, 255, 255);
             } else if (g.bgMode == BgMode::Charcoal) {
                 fill = Gdiplus::Color(255, 27, 31, 42);
@@ -184,29 +127,28 @@ struct CollageLayout {
             gr.FillRectangle(&br, canvasRect);
         }
 
-        const bool roundCells = g.gapPx > 0;
-        for (size_t i = 0; i < g.items.size() && i < cells.size(); ++i) {
+        // Mirror the border while scaling, so edges do not blend with the background.
+        Gdiplus::ImageAttributes edges;
+        edges.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        for (size_t i = 0; i < g.items.size() && (i + 1) * 4 <= cells.size(); ++i) {
             const auto& p = g.items[i];
-            const RECT& c = cells[i];
-            Gdiplus::RectF dest(
-                ox + c.left * scale,
-                oy + c.top * scale,
-                (std::max)(1.0f, (c.right - c.left) * scale),
-                (std::max)(1.0f, (c.bottom - c.top) * scale));
+            const int32_t* c = &cells[i * 4];
+            const float fit = (std::min)(float(c[2]) / p->w, float(c[3]) / p->h);
+            const float dw = p->w * fit, dh = p->h * fit;
+            Gdiplus::RectF dest(ox + (c[0] + (c[2] - dw) / 2) * scale, oy + (c[1] + (c[3] - dh) / 2) * scale,
+                                (std::max)(1.0f, dw * scale), (std::max)(1.0f, dh * scale));
 
             Gdiplus::Bitmap bmp(p->image, nullptr);
             if (bmp.GetLastStatus() != Gdiplus::Ok) continue;
 
             Gdiplus::GraphicsState saved = gr.Save();
-            if (roundCells) {
-                float rad = (std::min)(12.0f * scale, (std::min)(dest.Width, dest.Height) * 0.12f);
-                if (rad >= 1.5f) {
-                    Gdiplus::GraphicsPath clip;
-                    ui::roundedRectPath(clip, dest, rad);
-                    gr.SetClip(&clip, Gdiplus::CombineModeIntersect);
-                }
+            const float rad = g.gapPx > 0 ? (std::min)(14.0f * scale, (std::min)(dest.Width, dest.Height) / 2) : 0;
+            if (rad >= 1.5f) {
+                Gdiplus::GraphicsPath clip;
+                ui::roundedRectPath(clip, dest, rad);
+                gr.SetClip(&clip, Gdiplus::CombineModeIntersect);
             }
-            gr.DrawImage(&bmp, dest);
+            gr.DrawImage(&bmp, dest, 0, 0, float(p->w), float(p->h), Gdiplus::UnitPixel, &edges);
             gr.Restore(saved);
         }
     }
@@ -349,28 +291,23 @@ void promptImport(HWND w) {
 
 bool exportImage() {
     CollageLayout layout;
-    if (!layout.validForExport()) return false;
-    HDC dc = GetDC(g.win);
-    HDC target = CreateCompatibleDC(dc);
-    HBITMAP output = CreateCompatibleBitmap(dc, layout.w, layout.h);
-    ReleaseDC(g.win, dc);
-    if (!target || !output) {
-        if (target) DeleteDC(target);
-        if (output) DeleteObject(output);
-        return false;
-    }
-    HGDIOBJ old = SelectObject(target, output);
+    if (layout.outW <= 0 || layout.outH <= 0) return false;
+    // Explicit masks tell the PNG writer that the alpha channel is real.
+    struct { BITMAPINFOHEADER header; DWORD masks[3]; } info{};
+    info.header = {sizeof(BITMAPINFOHEADER), layout.outW, -layout.outH, 1, 32, BI_BITFIELDS, 0, 0, 0, 0, 0};
+    info.masks[0] = 0xff0000; info.masks[1] = 0xff00; info.masks[2] = 0xff;
+    void* bits = nullptr;
+    HBITMAP output = CreateDIBSection(nullptr, reinterpret_cast<BITMAPINFO*>(&info), DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!output) return false;
     bool ok = false;
-    if (old) {
-        {
-            Gdiplus::Graphics gr(target);
-            ui::initGraphics(gr);
-            layout.drawGdip(gr, 0.0f, 0.0f, 1.0f, true);
-        }
-        ok = true;
-        SelectObject(target, old);
+    {
+        Gdiplus::Bitmap canvas(layout.outW, layout.outH, layout.outW * 4, PixelFormat32bppARGB, static_cast<BYTE*>(bits));
+        Gdiplus::Graphics gr(&canvas);
+        ui::initGraphics(gr);
+        layout.drawGdip(gr, 0.0f, 0.0f, float(layout.outW) / layout.w);
+        gr.Flush(Gdiplus::FlushIntentionSync);
+        ok = gr.GetLastStatus() == Gdiplus::Ok;
     }
-    DeleteDC(target);
     ok = ok && saveImage(g.win, output, true);
     DeleteObject(output);
     return ok;
@@ -489,9 +426,7 @@ void drawCenteredPrimaryButton(Gdiplus::Graphics& gr, HDC dc, const RECT& rc, UI
     ui::drawText(dc, tr, label, dpi, 13, FW_SEMIBOLD, clr::TextOnAccent);
 }
 
-void paint(HWND w) {
-    PAINTSTRUCT ps;
-    HDC paintDc = BeginPaint(w, &ps);
+void paint(HWND w, HDC paintDc) {
     RECT rc{};
     GetClientRect(w, &rc);
     const UINT dpi = ui::windowDpi(w);
@@ -530,7 +465,7 @@ void paint(HWND w) {
     }
 
     // 4-way segmented control
-    static const wchar_t* const kLayouts[4] = {L"横向", L"纵向", L"2×2 网格", L"自适应"};
+    static const wchar_t* const kLayouts[4] = {L"横向", L"纵向", L"网格", L"瀑布流"};
     ui::drawSegmented(gr, ui::toRectF(g.segRect), dpi, kLayouts, 4, g.layoutMode, g.hoverSeg);
 
     // Hairline divider 1
@@ -759,7 +694,7 @@ void paint(HWND w) {
             info = L"支持 PNG · JPEG · BMP";
         } else {
             CollageLayout layout;
-            info = std::to_wstring(layout.w) + L" × " + std::to_wstring(layout.h) + L" px · " +
+            info = std::to_wstring(layout.outW) + L" × " + std::to_wstring(layout.outH) + L" px · " +
                    std::to_wstring(g.items.size()) + L" 张";
         }
         int tw = ui::measureTextWidth(dc, info.c_str(), dpi, 12, FW_MEDIUM);
@@ -837,7 +772,7 @@ void paint(HWND w) {
             if (g.bgMode != BgMode::Transparent) {
                 ui::drawSoftShadow(gr, sheet, ui::pxf(4.0f, dpi), 2.5f, 22);
             }
-            layout.drawGdip(gr, ox, oy, scale, false);
+            layout.drawGdip(gr, ox, oy, scale);
             if (g.bgMode != BgMode::Transparent) {
                 ui::strokeRoundedRect(gr, sheet, 0.0f, Gdiplus::Color(32, 15, 23, 42), 1.0f);
             }
@@ -846,7 +781,6 @@ void paint(HWND w) {
     }
 
     buf.present();
-    EndPaint(w, &ps);
 }
 
 void updateSliderFromX(int sliderId, int mouseX, UINT dpi) {
@@ -1150,9 +1084,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         executeCommand(w, LOWORD(wp));
         return 0;
 
-    case WM_PAINT:
-        paint(w);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        paint(w, BeginPaint(w, &ps));
+        EndPaint(w, &ps);
         return 0;
+    }
 
     case WM_NCDESTROY:
         g.win = nullptr;

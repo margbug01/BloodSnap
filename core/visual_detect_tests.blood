@@ -97,3 +97,12 @@ test "watermark tiling and QR payload classification" {
     assert(classify_qr_payload("tel:+8613800138000") is .DialPhone)
     assert(classify_qr_payload("plain note") is .CopyText)
 }
+
+test "collage export stays within limits and keeps its proportions" {
+    assert collage_output_size(4000u32, 3000u32) == (4000u32, 3000u32)
+    let (w, h) = collage_output_size(40000u32, 1000u32)
+    assert w == 16384u32 && h == 409u32
+    let (bw, bh) = collage_output_size(10000u32, 10000u32)
+    assert bw == bh && bw.to_u64() * bh.to_u64() <= 32000000u64 && bw > 5600u32
+    assert collage_bounded_size(16384u32, 1u32) == (8192u32, 1u32)
+}

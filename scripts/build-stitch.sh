@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the Blood scrolling-capture stitcher as one MinGW object: scripts/build-stitch.sh OUT_DIR
+# Build the Blood code behind stitch/*.h as one MinGW object: scripts/build-stitch.sh OUT_DIR
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -20,8 +20,8 @@ hook=blood_restore_abnormal_exit
 "${prefix}ld" -r --defsym $hook=__blood_default_$hook --defsym ${hook}_async=__blood_default_${hook}_async \
     "$work"/stitch/ir/*.o -o "$work/stitch/all.o"
 # Hide the runtime and its unused main() from the C++ program.
-"${prefix}objcopy" --wildcard --keep-global-symbol='bs_stitch_*' -R .drectve "$work/stitch/all.o" "$work/stitch.o"
-exports() { grep -oE 'bs_stitch_[a-z_]+' | sort -u; }
-diff <(exports < stitch/session.h) <("${prefix}nm" -g --defined-only "$work/stitch.o" | exports)
+"${prefix}objcopy" --wildcard --keep-global-symbol='bs_*' -R .drectve "$work/stitch/all.o" "$work/stitch.o"
+exports() { grep -ohE '\bbs_[a-z]+_[a-z_]+' "$@" | sort -u; }
+diff <(exports stitch/*.h) <("${prefix}nm" -g --defined-only "$work/stitch.o" | exports)
 rm -rf "$work/stitch"
 echo 'PASS Blood stitcher exports'

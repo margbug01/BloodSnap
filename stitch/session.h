@@ -17,7 +17,7 @@ int32_t bs_stitch_can_undo(uint64_t session);
 int32_t bs_stitch_undo(uint64_t session);
 // Writes every step-th pixel. Both output sides are rounded up.
 int32_t bs_stitch_render(uint64_t session, uint32_t step, uint8_t *out, size_t size);
-// Zero when the linked runtime stitches, renders and undoes a small page correctly.
+// Zero when the linked runtime stitches a small page and lays out a collage correctly.
 uint8_t bs_stitch_check(void);
 
 #ifdef __cplusplus

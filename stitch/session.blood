@@ -64,6 +64,10 @@ pub fn check() -> u8 {
     if render(s, 1, mut out) != 1 { return 3u8 }
     for i in 0u64..out.len() { if out[i] != page[i] { return 4u8 } }
     if can_undo(s) != 1 || undo(s) != 1 || length(s) != 160 { return 5u8 }
+    // A small image next to a tall one grows to the same height.
+    let cells = [0i32; 8]
+    let size = collage_layout(0, 10, 5, [100u32, 200u32, 50u32, 50u32], mut cells)
+    if size.width != 320 || size.height != 210 || cells[4] != 115 || cells[6] != 200 || cells[7] != 200 { return 6u8 }
     0u8
 }
 

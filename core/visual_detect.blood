@@ -755,6 +755,34 @@ pub fn collage_export_scaled_size(width: u32, height: u32, scale: f64) -> (u32, 
     (w, h)
 }
 
+/// Layouts in the order both collage windows list them.
+pub fn collage_mode(index: i64) -> CollageLayoutMode {
+    if index == 1i64 { .Vertical } else if index == 2i64 { .Grid } else if index == 3i64 { .Masonry } else { .Horizontal }
+}
+
+/// A roughly square arrangement for windows without a column setting.
+pub fn collage_columns(count: u32) -> u32 {
+    if count <= 4u32 { 2u32 } else if count <= 9u32 { 3u32 } else { 4u32 }
+}
+
+/// Keeps extreme aspect ratios from overflowing the integer layout. Proportions stay the same.
+pub fn collage_bounded_size(width: u32, height: u32) -> (u32, u32) {
+    let longest = if width > height { width } else { height }
+    if longest <= 8192u32 { return (if width > 0 { width } else { 1u32 }, if height > 0 { height } else { 1u32 }) }
+    let ratio = 8192.0 / longest.to_f64()
+    (vd_max_i32(1i32, vd_round_i32(width.to_f64() * ratio)).to_u32(), vd_max_i32(1i32, vd_round_i32(height.to_f64() * ratio)).to_u32())
+}
+
+/// Shrinks a canvas to at most 16384 pixels a side and 32 million in all.
+pub fn collage_output_size(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 { return (0u32, 0u32) }
+    let longest = if width > height { width } else { height }
+    let by_side = COLLAGE_MAX_OUTPUT_SIDE.to_f64() / longest.to_f64()
+    let by_area = (32000000.0 / width.to_f64() / height.to_f64()).sqrt()
+    let scale = vd_min_f64(1.0, vd_min_f64(by_side, by_area))
+    (vd_max_i32(1i32, (width.to_f64() * scale).to_i32()).to_u32(), vd_max_i32(1i32, (height.to_f64() * scale).to_i32()).to_u32())
+}
+
 /// Computes exact cell rectangles and badge centers for a collage without allocating pixels.
 pub fn collage_compute_layout(sizes: [(u32, u32)], opts: CollageOptions) -> CollagePlacement {
     if sizes.is_empty() {

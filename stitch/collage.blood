@@ -1,0 +1,34 @@
+namespace bloodsnap_stitch
+
+@repr(C)
+pub struct CollageSize {
+    pub width: u32
+    pub height: u32
+    pub export_width: u32
+    pub export_height: u32
+}
+
+/// Places images given as width, height pairs. Writes x, y, width, height of every cell.
+@export("bs_collage_layout")
+pub fn collage_layout(mode: i32, gap: u32, pad: u32, sizes: [u32], mut cells: [i32]) -> CollageSize {
+    let none = CollageSize { width: 0, height: 0, export_width: 0, export_height: 0 }
+    let count = sizes.len() / 2u64
+    if count == 0 || count > 64u64 || sizes.len() % 2u64 != 0 || cells.len() != count * 4u64 { return none }
+    let images = Vec.with_capacity<(u32, u32)>(count)
+    for i in 0u64..count { images.push(bloodsnap_core.collage_bounded_size(sizes[i * 2u64], sizes[i * 2u64 + 1u64])) }
+    let opts = bloodsnap_core.collage_options_default()
+    opts.layout = bloodsnap_core.collage_mode(mode.to_i64())
+    opts.grid_columns = bloodsnap_core.collage_columns(count.to_u32())
+    opts.gap_px = gap
+    opts.pad_px = pad
+    let plan = bloodsnap_core.collage_compute_layout(images, opts)
+    for i in 0u64..count {
+        let cell = plan.cells[i]
+        cells[i * 4u64] = cell.x
+        cells[i * 4u64 + 1u64] = cell.y
+        cells[i * 4u64 + 2u64] = cell.w
+        cells[i * 4u64 + 3u64] = cell.h
+    }
+    let (export_width, export_height) = bloodsnap_core.collage_output_size(plan.canvas_w, plan.canvas_h)
+    CollageSize { width: plan.canvas_w, height: plan.canvas_h, export_width, export_height }
+}

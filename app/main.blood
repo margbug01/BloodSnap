@@ -964,18 +964,6 @@ priv fn open_translate_for_selection(mut rt: AppRuntime) needs { bloodsnap_mac.M
 
 // ---- Collage, Shelf, History, Settings & Updates ----
 
-priv fn collage_mode_from_segment(seg: i64) -> bloodsnap_core.CollageLayoutMode {
-    if seg == 1i64 {
-        .Vertical
-    } else if seg == 2i64 {
-        .Grid
-    } else if seg == 3i64 {
-        .Masonry
-    } else {
-        .Horizontal
-    }
-}
-
 // Only dimensions cross the event queue. Preview and export use this same plan.
 priv fn collage_layout(mode: i64, bytes: [u8], gap: i64, columns: i64) -> bloodsnap_core.CollagePlacement {
     let sizes: Vec<(u32, u32)> = []
@@ -986,7 +974,7 @@ priv fn collage_layout(mode: i64, bytes: [u8], gap: i64, columns: i64) -> bloods
         sizes.push((w, h))
     }
     let opts = bloodsnap_core.collage_options_default()
-    opts.layout = collage_mode_from_segment(mode)
+    opts.layout = bloodsnap_core.collage_mode(mode)
     if gap >= 0 && gap <= 120 {
         opts.gap_px = gap.to_u32()
         opts.pad_px = if gap == 0 { 0u32 } else { gap.to_u32()+8u32 }

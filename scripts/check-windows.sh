@@ -51,6 +51,10 @@ if [[ $OSTYPE == msys* ]]; then
     g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
         scripts/test-windows-editor.cpp "$work"/ink-*.o -lgdiplus -lgdi32 -lmsimg32 -lole32 -loleacc -loleaut32 -luuid -ldwmapi -lcomdlg32 -o "$work/test-editor.exe"
     "$work/test-editor.exe"
+    bash scripts/build-stitch.sh "$work"
+    g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
+        scripts/test-windows-collage.cpp "$work/stitch.o" -lgdiplus -lgdi32 -lcomdlg32 -lole32 -ldwmapi -lsynchronization -o "$work/test-collage.exe"
+    "$work/test-collage.exe"
     if [[ ${BLOODSNAP_BENCHMARK:-0} == 1 ]]; then
         "$work/test-editor.exe" --benchmark
     fi

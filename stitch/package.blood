@@ -1,4 +1,4 @@
-/// C interface to the core scrolling-capture session, for hosts outside Blood. No OS imports.
+/// C interface to the core scrolling capture and collage layout, for hosts outside Blood. No OS imports.
 Package {
     name: "bloodsnap_stitch"
     version: "0.1.4"
@@ -7,5 +7,5 @@ Package {
     deps: [
         Dep { name: "bloodsnap_core" }
     ]
-    ffi: Ffi { symbols: ["bs_stitch_*"] }
+    ffi: Ffi { symbols: ["bs_stitch_*", "bs_collage_*"] }
 }
