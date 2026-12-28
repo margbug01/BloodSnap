@@ -112,6 +112,43 @@ pub fn rect(x1: f64, y1: f64, x2: f64, y2: f64) -> Box {
     }
 }
 
+// Handles run clockwise from the upper left. Outside presses extend just the
+// axes they exceed. Both hosts use half-open bounds in top-down coordinates.
+@export("bs_annotation_handle")
+pub fn outside_handle(l: f64, t: f64, r: f64, b: f64, x: f64, y: f64) -> i32 {
+    if y < t { return if x < l { 0 } else if x >= r { 2 } else { 1 } }
+    if y >= b { return if x < l { 6 } else if x >= r { 4 } else { 5 } }
+    if x < l { return 7 }
+    if x >= r { return 3 }
+    8
+}
+
+priv fn bounded(value: f64, limit: f64) -> f64 {
+    if value < 0.0 { 0.0 } else if value > limit { limit } else { value }
+}
+
+// Keep the original opposite edge fixed even after multiple crossings.
+// At exact equality keep one unit on the side from which the drag began.
+priv fn moving_edge(value: f64, anchor: f64, limit: f64, low: bool) -> f64 {
+    let edge = bounded(value, limit)
+    if edge == anchor { return bounded(anchor + (if low { -1.0 } else { 1.0 }), limit) }
+    edge
+}
+
+@export("bs_annotation_resize")
+pub fn resize(handle: i32, l: f64, t: f64, r: f64, b: f64,
+              dx: f64, dy: f64, width: f64, height: f64) -> Box {
+    if handle == 8 {
+        return Box { x: bounded(l + dx, width - (r - l)), y: bounded(t + dy, height - (b - t)),
+                     w: r - l, h: b - t }
+    }
+    let left = if handle == 0 || handle >= 6 { moving_edge(l + dx, r, width, true) } else { l }
+    let right = if handle >= 2 && handle <= 4 { moving_edge(r + dx, l, width, false) } else { r }
+    let top = if handle <= 2 { moving_edge(t + dy, b, height, true) } else { t }
+    let bottom = if handle >= 4 && handle <= 6 { moving_edge(b + dy, t, height, false) } else { b }
+    rect(left, top, right, bottom)
+}
+
 @repr(C)
 pub struct Arrow { pub ax: f64, pub ay: f64, pub bx: f64, pub by: f64, pub nx: f64, pub ny: f64 }
 
@@ -146,6 +183,9 @@ pub fn check_geometry() -> u8 {
     if palette(2) != 0xffcc00u32 || dark_text(1.0, 1.0, 1.0) != 1 { return 6u8 }
     let drag = constrain(1, 2.0, -6.0)
     if drag.x != 6.0 || drag.y != -6.0 || keep(8, 0.0, 0.0) != 1 { return 7u8 }
+    let handle = outside_handle(1.0, 1.0, 5.0, 6.0, 7.0, 8.0)
+    let crossed = resize(handle, 1.0, 1.0, 5.0, 6.0, -8.0, -9.0, 10.0, 10.0)
+    if handle != 4 || crossed.x != 0.0 || crossed.w != 1.0 || crossed.h != 1.0 { return 8u8 }
     0u8
 }
 

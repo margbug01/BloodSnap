@@ -1332,6 +1332,7 @@ void bloodsnap_mac_settings_window_close(void) {
         BloodSnapSettingsWindowController *ctrl = g_settings_ctrl;
         g_settings_ctrl = nil;
         if (ctrl != nil) {
+            [ctrl stopRecording];
             ctrl.window.delegate = nil;
             [ctrl.window orderOut:nil];
             [ctrl.window close];

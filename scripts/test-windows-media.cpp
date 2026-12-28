@@ -3,6 +3,60 @@
 #include <gdiplus.h>
 #include <cstdio>
 using namespace bloodsnap::win;
+
+// Scroll a document inside a fixed sidebar, header and footer. Check every
+// output body pixel, including the part of the previous frame cut at the seam.
+static void testDocument(bool horizontal) {
+    constexpr int w=960, h=540, sidebar=200;
+    BITMAPINFO bi{};
+    bi.bmiHeader={sizeof(BITMAPINFOHEADER),horizontal?h:w,horizontal?-w:-h,1,32,BI_RGB,0,0,0,0,0};
+    void* bits=nullptr;
+    HBITMAP frame=CreateDIBSection(nullptr,&bi,DIB_RGB_COLORS,&bits,nullptr,0);
+    assert(frame);
+    auto content=[](int x,int y,int height) -> DWORD {
+        if (y<74 || y>=height-48) return 0xc0c4c8;
+        if (x<sidebar) return 0x253545+(y/29)*11445;
+        int line=y/23;
+        if (y%23<14 && x>218 && x<880-(line*131%217) && (x/6+line*3)%7<5)
+            return 0x171923+line*9341;
+        return 0xfafafa;
+    };
+    LongshotSession shot(horizontal);
+    auto add=[&](int offset,int variant=0) {
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+            DWORD c=(x<sidebar || y<74) ? content(x,y,h) : content(x,y+offset,h+offset);
+            if (variant) {
+                c+=0x010102;
+                if (x>800 && x<900 && y>=162 && y<270) c=0x5599aa+variant*371;
+            }
+            static_cast<DWORD*>(bits)[horizontal?x*h+y:y*w+x]=c;
+        }
+        return shot.add_frame(frame);
+    };
+    auto check=[&](int offset) {
+        HBITMAP out=shot.image();
+        BITMAP bm{};
+        assert(GetObjectW(out,sizeof bm,&bm));
+        int height=h+offset;
+        assert(bm.bmWidth==(horizontal?height:w) && bm.bmHeight==(horizontal?w:height));
+        for (int y=0;y<height;++y) for (int x=sidebar;x<w;++x) {
+            int index=horizontal?x*height+y:y*w+x;
+            assert((static_cast<DWORD*>(bm.bmBits)[index]&0xffffff)==content(x,y,height));
+        }
+        DeleteObject(out);
+    };
+    assert(shot.add_frame(nullptr)==-3);
+    assert(add(0)==h && add(103)==103 && add(227)==124 && add(369)==142);
+    assert(add(369)==0 && add(3400)==-1);
+    check(369);
+    assert(shot.undo() && add(369)==0);
+    check(227);
+    assert(add(490)==263);
+    check(490);
+    assert(add(593,1)==103 && add(593,2)==0 && add(717,3)==124);
+    DeleteObject(frame);
+}
+
 int main() {
     assert(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)));
     Gdiplus::GdiplusStartupInput input;
@@ -18,6 +72,7 @@ int main() {
             static_cast<DWORD*>(bits)[320*y+x]=((y+dy)<<12)+(x+dx);
     };
     for(bool horizontal:{false,true}) {
+        testDocument(horizontal);
         LongshotSession shot(horizontal);
         fill(0,0);
         assert(shot.add_frame(frame)==(horizontal?320:192));

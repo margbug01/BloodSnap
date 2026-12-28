@@ -18,14 +18,8 @@
 - (BOOL)applyPortable:(NSDictionary *)values {
     NSDictionary *schema=self.portableDefaults;
     if (![values isKindOfClass:NSDictionary.class] || values.count!=schema.count || ![values[@"version"] isEqual:@1]) return NO;
-    NSArray *keys=values[@"shortcuts"];
-    if (![keys isKindOfClass:NSArray.class] || keys.count!=self.keys.count) return NO;
-    for (NSNumber *n in keys) {
-        if (![n isKindOfClass:NSNumber.class] || n.doubleValue!=n.unsignedIntValue) return NO;
-        unsigned k=n.unsignedIntValue;
-        if ((k&~(255u|optionKey|shiftKey|cmdKey|controlKey)) || !(k&(cmdKey|controlKey|optionKey)) || !bloodsnap_key_name(k&255)) return NO;
-    }
-    if ([NSSet setWithArray:keys].count!=keys.count) return NO;
+    NSArray *keys=bloodsnap_normalized_keys(values[@"shortcuts"]);
+    if (!keys || keys.count!=self.keys.count) return NO;
     for (NSString *key in schema) {
         if ([key isEqual:@"version"] || [key isEqual:@"shortcuts"]) continue;
         NSNumber *number=values[key];
@@ -40,6 +34,7 @@
         if ([control isKindOfClass:NSPopUpButton.class]) [(NSPopUpButton *)control selectItemAtIndex:[values[key] integerValue]];
         else control.integerValue=[values[key] integerValue];
     }
+    [self stopRecording];
     for (NSUInteger i=0;i<keys.count;i++) self.keys[i].binding=[keys[i] unsignedIntValue];
     [self updateQuality:nil];
     return YES;

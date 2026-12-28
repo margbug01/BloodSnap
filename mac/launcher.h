@@ -71,6 +71,14 @@ static BloodSnapLauncher *bloodsnapLauncher;
     });
 }
 @end
+static void bloodsnap_launcher_sync_keys(BloodSnapLauncher *owner, NSArray<NSNumber *> *keys) {
+    for (NSView *view in owner.panel.contentView.subviews) {
+        if (![view isKindOfClass:BloodSnapActionTile.class]) continue;
+        BloodSnapActionTile *tile=(BloodSnapActionTile *)view;
+        tile.shortcut=bloodsnap_shortcut_title(keys[tile.tag-1].unsignedIntValue);
+        tile.needsDisplay=YES;
+    }
+}
 static BloodSnapLauncher *bloodsnap_launcher_build(id target) {
     BloodSnapLauncher *owner=[BloodSnapLauncher new];
     owner.target=target;
@@ -98,16 +106,16 @@ static BloodSnapLauncher *bloodsnap_launcher_build(id target) {
     NSArray *actions=@[@"onCaptureArea:",@"onCaptureFull:",@"onLongShot:",@"onCaptureOcr:",@"onTranslateImage:",@"onPinClipboard:",@"onRecordMp4:",@"onRecordGif:",@"onCollage:",@"onHistory:",@"onShelf:",@"onSettings:"];
     NSArray *symbols=@[@"viewfinder",@"macwindow",@"scroll",@"text.viewfinder",@"character.bubble",@"pin.fill",@"video.fill",@"film",@"square.grid.2x2.fill",@"clock.arrow.circlepath",@"tray.full.fill",@"gearshape.fill"];
     NSArray *palette=@[NSColor.systemBlueColor,NSColor.systemTealColor,NSColor.systemIndigoColor,NSColor.systemOrangeColor];
-    NSArray<NSNumber *> *keys=bloodsnap_saved_keys();
-    const int hotkey[]={1,2,3,5,10,4,6,0,0,0,8,0};
+    const int hotkey[]={1,2,3,5,10,4,6,12,13,14,8,15};
     for (NSUInteger i=0;i<sizeof(launcherTiles)/sizeof(*launcherTiles);i++) {
         BloodSnapActionTile *b=[[BloodSnapActionTile alloc] initWithFrame:launcherTiles[i]];
         b.title=titles[i]; b.accessibilityLabel=b.title;
         b.identifier=actions[i]; b.symbol=symbols[i]; b.accent=palette[i/3];
-        b.shortcut=hotkey[i] ? bloodsnap_shortcut_title(keys[hotkey[i]-1].unsignedIntValue) : @"";
+        b.tag=hotkey[i];
         b.bordered=NO; b.target=owner; b.action=@selector(run:);
         [root addSubview:b];
     }
+    bloodsnap_launcher_sync_keys(owner,bloodsnap_saved_keys());
     return owner;
 }
 static inline void bloodsnap_launcher_show(id target) {

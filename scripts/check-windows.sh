@@ -43,6 +43,12 @@ if [[ $OSTYPE == msys* ]]; then
         scripts/test-windows-ui.cpp "$work"/ink-*.o -lgdiplus -lgdi32 -o "$work/test-ui.exe"
     "$work/test-ui.exe"
     g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
+        scripts/test-windows-clipboard.cpp -lgdiplus -lgdi32 -lole32 -o "$work/test-clipboard.exe"
+    "$work/test-clipboard.exe"
+    g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
+        scripts/test-windows-shortcuts.cpp -limm32 -lgdiplus -lgdi32 -ldwmapi -o "$work/test-shortcuts.exe"
+    "$work/test-shortcuts.exe"
+    g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
         scripts/test-windows-editor.cpp "$work"/ink-*.o -lgdiplus -lgdi32 -lmsimg32 -lole32 -loleacc -loleaut32 -luuid -ldwmapi -lcomdlg32 -o "$work/test-editor.exe"
     "$work/test-editor.exe"
     if [[ ${BLOODSNAP_BENCHMARK:-0} == 1 ]]; then

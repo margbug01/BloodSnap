@@ -6,6 +6,7 @@
 #include "capture_effects.h"
 #include "../ui/annotation_geometry.h"
 #include <windowsx.h>
+#include <commdlg.h>
 #include <wtsapi32.h>
 #include <algorithm>
 #include <array>
@@ -22,11 +23,12 @@ namespace {
 
 enum class Phase { Ready, Selecting, Drawing, Done };
 const auto kPalette = [] {
-    std::array<COLORREF, 6> colors{};
-    for (int i = 0; i < static_cast<int>(colors.size()); ++i) {
+    std::array<COLORREF, 7> colors{};
+    for (int i = 0; i < static_cast<int>(colors.size()) - 1; ++i) {
         auto rgb = bs_annotation_palette(i);
         colors[i] = RGB(rgb >> 16, rgb >> 8, rgb);
     }
+    colors.back() = RGB(0,0,0);
     return colors;
 }();
 
@@ -86,7 +88,7 @@ struct Surface {
 #include "mark_renderer.h"
 
 struct StyleItem {
-    enum class Kind { Thickness, Slider, Color, Pen, Highlight };
+    enum class Kind { Thickness, Slider, Color, Pen, Highlight, BoxMode, CustomColor };
     Kind kind;
     int value;
     RECT rect;
@@ -127,57 +129,65 @@ struct Editor {
     bool hasCursor = false;
     bool trackingLeave = false;
     std::vector<Mark> marks;
-    // A completed mark stays selected until the next drawing or tool change.
-    // History stores just the old style for edits, never a copy of a stroke's points.
-    struct Style { int width, font; COLORREF color; };
-    std::vector<std::optional<Style>> undo;
-    std::vector<std::variant<Mark, Style>> redo;
+    // Edits keep the original layer index. Only store displaced marks, never
+    // copy the canvas or the points of unrelated strokes.
+    struct Style { int width, font; COLORREF color; bool filled; };
+    struct Change {
+        size_t index;
+        std::optional<Mark> saved;
+        bool replace = false;
+    };
+    using History = std::vector<std::variant<Style, Change>>;
+    History undo, redo;
     bool editingLast = false, sliderCheckpoint = false;
 
     void committed() {
-        undo.emplace_back(std::nullopt);
+        undo.emplace_back(Change{marks.size()-1, std::nullopt});
         redo.clear();
         editingLast = true;
     }
 
-    static Style styleOf(const Mark& m) { return {m.thickness, m.fontSize, m.color}; }
-    void applyStyle(Style style) {
-        Mark& m = marks.back();
-        m.thickness = style.width;
-        m.fontSize = style.font;
-        m.color = style.color;
-        if (m.tool == tool) {
+    static Style styleOf(const Mark& m) { return {m.thickness, m.fontSize, m.color, m.filled}; }
+    void restore(HWND window, bool forward) {
+        History& from = forward ? redo : undo;
+        History& to = forward ? undo : redo;
+        if (from.empty()) return;
+        if (auto style = std::get_if<Style>(&from.back())) {
+            Mark& m = marks.back();
+            std::swap(m.thickness, style->width);
+            std::swap(m.fontSize, style->font);
+            m.textSize = {};
+            std::swap(m.color, style->color);
+            std::swap(m.filled, style->filled);
+            editingLast = m.tool == tool;
+        } else {
+            auto& change = std::get<Change>(from.back());
+            auto it = marks.begin() + change.index;
+            if (change.replace) {
+                std::swap(*it, *change.saved);
+            } else if (change.saved) {
+                marks.insert(it, std::move(*change.saved));
+                change.saved.reset();
+            } else {
+                change.saved.emplace(std::move(*it));
+                marks.erase(it);
+            }
+            if (change.replace || change.index + 1 < marks.size() || (change.saved && change.index < marks.size()))
+                InvalidateRect(window, &selection, FALSE);
+            editingLast = (change.replace || !change.saved) && change.index+1 == marks.size() && marks.back().tool == tool;
+        }
+        if (editingLast) {
+            const auto& m = marks.back();
             if (tool == Command::Label) fontSize = int(std::lround(m.fontSize / m.scale));
             else thickness = m.thickness;
+            if (tool == Command::Box && fillBox != m.filled) {
+                fillBox = m.filled;
+                layoutStyleBar(barMonitor);
+            }
             activeColor() = m.color;
         }
-    }
-    void restore(bool forward) {
-        if (forward) {
-            if (redo.empty()) return;
-            if (auto style = std::get_if<Style>(&redo.back())) {
-                undo.emplace_back(styleOf(marks.back()));
-                applyStyle(*style);
-            } else {
-                undo.emplace_back(std::nullopt);
-                marks.push_back(std::move(std::get<Mark>(redo.back())));
-                applyStyle(styleOf(marks.back()));
-            }
-            redo.pop_back();
-            editingLast = marks.back().tool == tool;
-        } else {
-            if (undo.empty()) return;
-            if (undo.back()) {
-                redo.emplace_back(styleOf(marks.back()));
-                applyStyle(*undo.back());
-                editingLast = marks.back().tool == tool;
-            } else {
-                redo.emplace_back(std::move(marks.back()));
-                marks.pop_back();
-                editingLast = false;
-            }
-            undo.pop_back();
-        }
+        to.push_back(std::move(from.back()));
+        from.pop_back();
     }
     // Conservative bounds for repainting only. Export always renders every mark,
     // including redactions. Wrapped text can extend to the bottom of the crop.
@@ -204,12 +214,12 @@ struct Editor {
         InvalidateRect(window, &r, FALSE);
     }
     void updateStyle(HWND window) {
-        if (input) resizeLabel(window);
+        if (input) { resizeLabel(window); SetFocus(input); }
         if (editingLast && !input && !marks.empty() && marks.back().tool == tool) {
             auto& m = marks.back();
             int width = tool == Command::Label ? m.thickness : thickness;
             int font = tool == Command::Label ? int(std::lround(fontSize * m.scale)) : m.fontSize;
-            if (m.color != activeColor() || width != m.thickness || font != m.fontSize) {
+            if (m.color != activeColor() || width != m.thickness || font != m.fontSize || m.filled != solidBox()) {
                 if (!draggingSize || !sliderCheckpoint) {
                     undo.emplace_back(styleOf(m));
                     redo.clear();
@@ -217,8 +227,10 @@ struct Editor {
                 }
                 invalidateLast(window);
                 m.color = activeColor();
+                m.filled = solidBox();
                 m.thickness = width;
                 m.fontSize = font;
+                m.textSize = {};
                 invalidateLast(window);
                 InvalidateRect(window, &bar.frame, FALSE);
             }
@@ -240,7 +252,25 @@ struct Editor {
     int fontSize = std::clamp(capturePrefs.fontSize, 12, 64);
     COLORREF inkColor = kPalette[0];
     COLORREF highlightColor = kPalette[2];
-    COLORREF& activeColor() { return tool == Command::Highlight ? highlightColor : inkColor; }
+    bool fillBox = false;
+    COLORREF fillColor = RGB(0,0,0);
+    COLORREF customColors[16]{};
+    bool solidBox() const { return tool == Command::Box && fillBox; }
+    COLORREF& activeColor() {
+        if (solidBox()) return fillColor;
+        return tool == Command::Highlight ? highlightColor : inkColor;
+    }
+    void chooseBoxColor(HWND window) {
+        CHOOSECOLORW choice{};
+        choice.lStructSize = sizeof choice;
+        choice.hwndOwner = window;
+        choice.rgbResult = activeColor();
+        choice.lpCustColors = customColors;
+        choice.Flags = CC_FULLOPEN | CC_RGBINIT | CC_SOLIDCOLOR;
+        inDialog = true;
+        if (ChooseColorW(&choice)) activeColor() = choice.rgbResult;
+        inDialog = false;
+    }
     int activeSize() const { return tool == Command::Label ? fontSize : thickness; }
     int presetSize(int width) const { return tool == Command::Label ? bs_annotation_font_size(width) : width; }
     void setSize(int value) {
@@ -260,6 +290,8 @@ struct Editor {
     HBRUSH inputBrush = nullptr;
     WNDPROC editProc = nullptr;
     bool composing = false;
+    std::optional<size_t> editingLabel;
+    float editScale = 1.f;
     int editContentWidth = 0;
     int editFontSize = 0;
 
@@ -274,7 +306,6 @@ struct Editor {
     }
 
     Editor(HDC dc, RECT area, bool fullScreen = false) : source(dc), bounds(area) {
-        inputBrush = CreateSolidBrush(RGB(26, 30, 39));
         int w = area.right - area.left;
         int h = area.bottom - area.top;
         if (w > 0 && h > 0) {
@@ -384,15 +415,23 @@ struct Editor {
             item(StyleItem::Kind::Pen, 0, 25);
             item(StyleItem::Kind::Highlight, 0, 25);
         }
-        group(3 * (px(17) + gapX) + px(86));
-        for (int width : kThicknessPresets) {
-            item(StyleItem::Kind::Thickness, width, 17);
+        if (tool == Command::Box) {
+            item(StyleItem::Kind::BoxMode, 0, 42);
+            item(StyleItem::Kind::BoxMode, 1, 42);
         }
-        item(StyleItem::Kind::Slider, 0, 86);
-        if (hasColor) {
-            group(6 * (px(18) + gapX) - gapX);
-            for (int i = 0; i < 6; ++i) item(StyleItem::Kind::Color, i, 18);
+        auto palette = [&](int count) {
+            group(count * (px(18) + gapX) - gapX + (tool == Command::Box ? px(25) + gapX : 0));
+            for (int i = 0; i < count; ++i) item(StyleItem::Kind::Color, i, 18);
+            if (tool == Command::Box) item(StyleItem::Kind::CustomColor, 0, 25);
+        };
+        if (tool == Command::Box) palette(int(kPalette.size()));
+        slider = {};
+        if (!solidBox()) {
+            group(3 * (px(17) + gapX) + px(86));
+            for (int width : kThicknessPresets) item(StyleItem::Kind::Thickness, width, 17);
+            item(StyleItem::Kind::Slider, 0, 86);
         }
+        if (hasColor && tool != Command::Box) palette(6);
         int totalH = row + h;
 
         // Anchor centered beneath the active tool button.
@@ -403,7 +442,9 @@ struct Editor {
                 break;
             }
         }
-        int sx = std::clamp<int>(anchorCenter - totalW / 2, mon.left + px(8), std::max(mon.left + px(8), mon.right - totalW - px(8)));
+        // Keep the rectangle mode switch still as the width controls appear or disappear.
+        int left = tool == Command::Box ? bar.frame.left : anchorCenter - totalW / 2;
+        int sx = std::clamp<int>(left, mon.left + px(8), std::max(mon.left + px(8), mon.right - totalW - px(8)));
         int gap = px(6);
         int sy = bar.frame.bottom + gap;
         bool toolbarAboveSelection = bar.frame.bottom <= selection.top;
@@ -448,6 +489,30 @@ struct Editor {
     // through our modal loop. Keep Return/Escape available to the IME until it ends.
     static LRESULT CALLBACK labelProc(HWND edit, UINT msg, WPARAM key, LPARAM data) {
         auto* self = reinterpret_cast<Editor*>(GetWindowLongPtrW(edit, GWLP_USERDATA));
+        if (msg == WM_PAINT && !key) {
+            // Repaint text and the image together, including when a selection
+            // shrinks and the native control invalidates only the old highlight.
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(edit, &paint);
+            RECT client{};
+            GetClientRect(edit, &client);
+            if (dc && !IsRectEmpty(&client)) {
+                ui::DoubleBuffer buffer(dc, client);
+                SendMessageW(edit, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(buffer.dc()), PRF_CLIENT);
+            }
+            EndPaint(edit, &paint);
+            return 0;
+        }
+        if (msg == WM_ERASEBKGND || msg == WM_PRINTCLIENT) {
+            RECT client{};
+            GetClientRect(edit, &client);
+            FillRect(reinterpret_cast<HDC>(key), &client, self->inputBrush ? self->inputBrush : GetSysColorBrush(COLOR_WINDOW));
+            if (msg == WM_ERASEBKGND) return TRUE;
+        }
+        if (msg == WM_CHAR && key == 1 && !self->composing) { // Ctrl+A in a multiline EDIT
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            return 0;
+        }
         if (msg == WM_IME_STARTCOMPOSITION) self->composing = true;
         if (msg == WM_IME_ENDCOMPOSITION) self->composing = false;
         return CallWindowProcW(self->editProc, edit, msg, key, data);
@@ -460,25 +525,59 @@ struct Editor {
         return text;
     }
 
+    std::optional<size_t> labelAt(POINT p) const {
+        if (!PtInRect(&selection,p) || (tool != Command::Label && tool != Command::Select)) return {};
+        for (size_t i = marks.size(); i-- > 0;) {
+            const auto& m = marks[i];
+            if (m.tool != Command::Label || m.points.empty() || i == editingLabel) continue;
+            POINT a = m.points.front();
+            if (p.y < a.y || p.x < a.x || (m.points.back().x > a.x && p.x >= m.points.back().x + px(2))) continue;
+            int width = m.points.back().x > a.x ? m.points.back().x-a.x : bounds.right-a.x;
+            // Hover and cursor requests can fire hundreds of times a second.
+            if (!m.textSize.cy) m.textSize = measureMarkLabel(source, m.label, m.fontSize, width);
+            SIZE text = m.textSize;
+            if (p.x < a.x+text.cx+px(2) && p.y < a.y+text.cy) return i;
+        }
+        return {};
+    }
+
+    // Classic EDIT uses a background brush to erase text, including the old
+    // selection after a drag. Cache the pixels under this field, without the
+    // label being edited. Rebuild only when the control changes size.
+    void refreshLabelBrush(int w, int h) {
+        Surface under(source, w, h);
+        if (!under.previous || !BitBlt(under.dc, 0, 0, w, h, source, origin.x, origin.y, SRCCOPY)) return;
+        if (!render(under.dc, origin.x, origin.y, true)) return;
+        under.detach();
+        HBRUSH brush = CreatePatternBrush(under.bitmap);
+        if (brush) {
+            if (inputBrush) DeleteObject(inputBrush);
+            inputBrush = brush;
+        }
+    }
+
     void resizeLabel(HWND window) {
         if (!input) return;
-        if (editFontSize != px(fontSize)) {
-            HFONT font = markLabelFont(px(fontSize));
+        int height = int(std::lround(fontSize * editScale));
+        if (editFontSize != height) {
+            HFONT font = markLabelFont(height);
             if (font) {
-                editFontSize = px(fontSize);
+                editFontSize = height;
                 SendMessageW(input, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
                 if (inputFont) DeleteObject(inputFont);
                 inputFont = font;
             }
         }
         SIZE measured = measureMarkLabel(source, labelText(), editFontSize, editContentWidth);
+        int w = std::min<int>(editContentWidth, std::max<int>({px(48), editFontSize + px(8), int(measured.cx) + px(10)}));
         int h = std::min<int>(selection.bottom - origin.y, std::max<int>(editFontSize * 3 / 2, measured.cy + px(6)));
         RECT old = inputBox;
-        inputBox = {origin.x, origin.y, origin.x + editContentWidth, origin.y + h};
-        InflateRect(&inputBox, px(8), px(5));
+        inputBox = {origin.x, origin.y, origin.x + w, origin.y + h};
+        InflateRect(&inputBox, px(4), px(3));
         if (!EqualRect(&old, &inputBox)) {
-            SetWindowPos(input, nullptr, origin.x, origin.y, editContentWidth, h, SWP_NOZORDER | SWP_NOACTIVATE);
-            RECT format{0, 0, editContentWidth, h};
+            refreshLabelBrush(w,h);
+            SetWindowPos(input, nullptr, origin.x, origin.y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            RECT format{0, 0, w, h};
             SendMessageW(input, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&format));
             SendMessageW(input, EM_SCROLLCARET, 0, 0);
             InvalidateRect(window, &old, FALSE);
@@ -487,15 +586,35 @@ struct Editor {
         InvalidateRect(input, nullptr, TRUE);
     }
 
-    void beginLabel(HWND window, POINT p) {
-        int minWidth = std::min<int>(px(100), selection.right - selection.left);
-        origin.x = std::min<LONG>(p.x, selection.right - minWidth);
-        origin.y = std::max<LONG>(selection.top, std::min<LONG>(p.y, selection.bottom - px(fontSize * 3 / 2)));
-        editContentWidth = std::min<int>(px(340), selection.right - origin.x);
-        input = CreateWindowExW(0, L"EDIT", nullptr, WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+    void beginLabel(HWND window, POINT p, std::optional<size_t> index = {}) {
+        const Mark* existing = index ? &marks[*index] : nullptr;
+        if (existing) {
+            origin = existing->points.front();
+            editContentWidth = existing->points.back().x - origin.x;
+            if (editContentWidth <= 0) editContentWidth = selection.right - origin.x;
+        } else {
+            int minWidth = std::min<int>(px(100), selection.right - selection.left);
+            origin.x = std::min<LONG>(p.x, selection.right - minWidth);
+            origin.y = std::max<LONG>(selection.top, std::min<LONG>(p.y, selection.bottom - px(fontSize * 3 / 2)));
+            editContentWidth = std::min<int>(px(340), selection.right - origin.x);
+        }
+        input = CreateWindowExW(0, L"EDIT", existing ? existing->label.c_str() : nullptr,
+                                WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                                 origin.x, origin.y, editContentWidth, px(fontSize * 2),
                                 window, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!input) return;
+        editingLabel = index;
+        editingLast = false;
+        editScale = existing ? existing->scale : dpi / 96.f;
+        if (existing) {
+            invalidateChrome(window);
+            tool = Command::Label;
+            fontSize = int(std::lround(existing->fontSize / editScale));
+            inkColor = existing->color;
+            layoutStyleBar(barMonitor);
+            invalidateChrome(window);
+            InvalidateRect(window, &selection, FALSE);
+        }
         SetWindowLongPtrW(input, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         editProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(input, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(labelProc)));
         SendMessageW(input, EM_SETLIMITTEXT, 4096, 0);
@@ -503,27 +622,47 @@ struct Editor {
         resizeLabel(window);
         ShowWindow(input, SW_SHOW);
         SetFocus(input);
+        if (existing) {
+            // Give the first press to EDIT so the same gesture can select a range.
+            SendMessageW(input, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(p.x-origin.x,p.y-origin.y));
+        }
     }
 
     void endLabel(HWND window, bool accept) {
         if (!input) return;
         std::wstring value = labelText();
-        if (accept && !value.empty()) {
+        if (editingLabel) {
+            size_t i = *editingLabel;
+            auto& m = marks[i];
+            if (accept && (value != m.label || m.color != inkColor || m.fontSize != editFontSize)) {
+                undo.emplace_back(Change{i, m, !value.empty()});
+                redo.clear();
+                if (value.empty()) marks.erase(marks.begin()+i);
+                else {
+                    m.label = std::move(value);
+                    m.color = inkColor;
+                    m.fontSize = editFontSize;
+                    m.textSize = {};
+                    editingLast = i+1 == marks.size();
+                }
+            }
+            editingLabel.reset();
+        } else if (accept && !value.empty()) {
             POINT limit{origin.x + editContentWidth, origin.y};
-            marks.push_back({Command::Label, {origin, limit}, std::move(value), thickness, inkColor, editFontSize, 1, dpi / 96.f});
+            marks.push_back({Command::Label, {origin, limit}, std::move(value), thickness, inkColor, editFontSize, 1, editScale});
             committed();
         }
         DestroyWindow(input);
         input = nullptr;
         composing = false;
         editFontSize = 0;
+        InvalidateRect(window, &inputBox, FALSE);
         inputBox = {};
-        if (inputFont) {
-            DeleteObject(inputFont);
-            inputFont = nullptr;
-        }
+        if (inputBrush) { DeleteObject(inputBrush); inputBrush = nullptr; }
+        if (inputFont) { DeleteObject(inputFont); inputFont = nullptr; }
         SetFocus(window);
-        InvalidateRect(window, nullptr, FALSE);
+        InvalidateRect(window, &selection, FALSE);
+        invalidateChrome(window);
     }
 
     bool render(HDC dc, int ox, int oy, bool previewOnly = false) const {
@@ -534,7 +673,9 @@ struct Editor {
         bool ok = true;
         for (const auto& mark : marks) {
             if (previewOnly) {
+                if (editingLabel && &mark == &marks[*editingLabel]) continue;
                 RECT r = markBounds(mark);
+                OffsetRect(&r, -ox, -oy);
                 if (!RectVisible(dc, &r)) continue;
             }
             if (!mark.paint(dc, source, ox, oy, bounds)) {
@@ -718,7 +859,25 @@ struct Editor {
                 float cy = ir.Y + ir.Height * 0.5f;
                 bool hov = (i == styleHover);
 
-                if (si.kind == StyleItem::Kind::Slider) {
+                if (si.kind == StyleItem::Kind::BoxMode) {
+                    bool selected = fillBox == bool(si.value);
+                    if (selected || hov) ui::fillRoundedRect(g, ir, pxf(5), selected ? Gdiplus::Color(0xff1679ec) : ui::colors::hudHover(34));
+                    ui::drawTextGdip(g, ir, si.value ? L"填充" : L"描边", dpi, 12.f, selected, white,
+                                     Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter, ui::uiFontFamily(), false);
+                } else if (si.kind == StyleItem::Kind::CustomColor) {
+                    COLORREF current = fillBox ? fillColor : inkColor;
+                    bool custom = std::find(kPalette.begin(), kPalette.end(), current) == kPalette.end();
+                    if (hov || custom) ui::fillRoundedRect(g, ir, pxf(5), ui::colors::hudHover(42));
+                    float r = pxf(7);
+                    Gdiplus::SolidBrush brush(custom ? ui::gpColor(current) : Gdiplus::Color(0xff44464e));
+                    g.FillEllipse(&brush, cx-r, cy-r, 2*r, 2*r);
+                    Gdiplus::Pen rim(custom ? blue : white, pxf(1.25f));
+                    g.DrawEllipse(&rim, cx-r, cy-r, 2*r, 2*r);
+                    Gdiplus::Pen plus(custom && GetRValue(current)*3 + GetGValue(current)*6 + GetBValue(current) > 1450
+                                       ? Gdiplus::Color(0xff111111) : white, pxf(1.4f));
+                    g.DrawLine(&plus, cx-r/2, cy, cx+r/2, cy);
+                    g.DrawLine(&plus, cx, cy-r/2, cx, cy+r/2);
+                } else if (si.kind == StyleItem::Kind::Slider) {
                     float t = tool == Command::Label ? (fontSize - 12) / 52.f : (thickness - 1) / 17.f;
                     float w = float(slider.right - slider.left);
                     float thumb = slider.left + t * w;
@@ -751,7 +910,7 @@ struct Editor {
                     }
                 } else {
                     COLORREF col = kPalette[si.value];
-                    bool sel = col == (tool == Command::Highlight ? highlightColor : inkColor);
+                    bool sel = col == (solidBox() ? fillColor : tool == Command::Highlight ? highlightColor : inkColor);
                     float dotR = pxf(hov && !sel ? 6.5f : 5.8f);
                     Gdiplus::SolidBrush cb(ui::gpColor(col));
                     g.FillEllipse(&cb, cx - dotR, cy - dotR, dotR * 2.0f, dotR * 2.0f);
@@ -873,19 +1032,9 @@ struct Editor {
                     }
                 }
 
-                // Clean rounded dashed frame behind inline text label editor.
                 if (input && !IsRectEmpty(&inputBox)) {
-                    Gdiplus::RectF ib = ui::toRectF(inputBox);
-                    float irad = pxf(8.0f);
-                    ui::drawSoftShadow(g, ib, irad, pxf(2.0f), 45);
-                    ui::fillRoundedRect(g, ib, irad, Gdiplus::Color(232, 26, 30, 39));
-                    Gdiplus::GraphicsPath dp;
-                    Gdiplus::RectF inset = ib;
-                    inset.Inflate(-1.0f, -1.0f);
-                    ui::roundedRectPath(dp, inset, std::max(1.0f, irad - 1.0f));
-                    Gdiplus::Pen dashPen(Gdiplus::Color(230, 56, 143, 250), pxf(1.5f));
-                    dashPen.SetDashStyle(Gdiplus::DashStyleDash);
-                    g.DrawPath(&dashPen, &dp);
+                    ui::strokeRoundedRect(g, ui::toRectF(inputBox), pxf(4),
+                                          Gdiplus::Color(185, 51, 136, 255), pxf(1));
                 }
 
                 drawSizePill(g, window, visible);
@@ -956,6 +1105,7 @@ struct Editor {
             return;
         }
         if (phase != Phase::Ready || IsRectEmpty(&selection) || inDialog) return;
+        endLabel(window, true);
         std::wstring destination;
         invalidateChrome(window, false);
         bool history = cmd == Command::Undo || cmd == Command::Redo;
@@ -977,8 +1127,15 @@ struct Editor {
             inDialog = false;
             hover = styleHover = -1;
             break;
-        case Command::Undo: restore(false); break;
-        case Command::Redo: restore(true); break;
+        case Command::Undo: restore(window, false); break;
+        case Command::Redo: restore(window, true); break;
+        case Command::BlackFill:
+            editingLast = false;
+            tool = Command::Box;
+            fillBox = true;
+            fillColor = RGB(0,0,0);
+            layoutStyleBar(barMonitor);
+            break;
         case Command::Select:
             editingLast = false;
             tool = Command::Select;
@@ -987,7 +1144,11 @@ struct Editor {
             break;
         default:
             editingLast = false;
-            tool = (tool == cmd) ? Command::Select : cmd;
+            if (cmd == Command::Box && solidBox()) fillBox = false;
+            else {
+                tool = (tool == cmd) ? Command::Select : cmd;
+                if (tool == Command::Box) fillBox = false;
+            }
             layoutStyleBar(barMonitor);
             break;
         }
@@ -1005,7 +1166,7 @@ struct Editor {
                 action = CaptureAction::None;
             }
             inDialog = false;
-        } else if (action == CaptureAction::Save || action == CaptureAction::SaveAs) {
+        } else if (action == CaptureAction::Save || action == CaptureAction::SaveAs || action == CaptureAction::Copy) {
             inDialog = true;
             if (!snapshot(window, action, destination)) action = CaptureAction::None;
             inDialog = false;
@@ -1021,22 +1182,11 @@ struct Editor {
         p.x = std::clamp(p.x, 0L, bounds.right - 1);
         p.y = std::clamp(p.y, 0L, bounds.bottom - 1);
         if (phase == Phase::Selecting && handleIndex >= 0) {
-            // Preserve ce03f0e delta-based handle resize so grabbing off-center never jumps the edge.
-            LONG dx = p.x - origin.x;
-            LONG dy = p.y - origin.y;
-            selection = original;
-            if (handleIndex == 0 || handleIndex >= 6) {
-                selection.left = std::clamp(original.left + dx, 0L, original.right - 1);
-            }
-            if (handleIndex >= 2 && handleIndex <= 4) {
-                selection.right = std::clamp(original.right + dx, original.left + 1, bounds.right);
-            }
-            if (handleIndex <= 2) {
-                selection.top = std::clamp(original.top + dy, 0L, original.bottom - 1);
-            }
-            if (handleIndex >= 4 && handleIndex <= 6) {
-                selection.bottom = std::clamp(original.bottom + dy, original.top + 1, bounds.bottom);
-            }
+            // Always measure from the initial grab, including its offset from the handle.
+            auto [l,t,r,b] = original;
+            auto box = bs_annotation_resize(handleIndex, l,t,r,b, p.x-origin.x, p.y-origin.y,
+                                            bounds.right, bounds.bottom);
+            selection = {LONG(box.x), LONG(box.y), LONG(box.x+box.w), LONG(box.y+box.h)};
         } else if (phase == Phase::Selecting) {
             if (std::abs(p.x - origin.x) >= px(4) || std::abs(p.y - origin.y) >= px(4)) pendingClick = {};
             selection = IsRectEmpty(&pendingClick) ? span(origin, p) : pendingClick;
@@ -1056,18 +1206,27 @@ struct Editor {
     }
 
     void setPointer(POINT p) const {
+        const LPCWSTR cursors[] = {IDC_SIZENWSE, IDC_SIZENS, IDC_SIZENESW, IDC_SIZEWE};
         LPCWSTR shape = tool == Command::Select ? IDC_ARROW : IDC_CROSS;
         if (draggingBar) shape = IDC_SIZEALL;
         else if (draggingSize) shape = IDC_SIZEWE;
-        else if (phase == Phase::Ready && !IsRectEmpty(&selection)) {
+        else if (phase == Phase::Selecting && handleIndex >= 0) {
+            if (handleIndex == 8) shape = IDC_SIZEALL;
+            else if (handleIndex % 2) shape = cursors[handleIndex % 4];
+            else {
+                bool left = selection.right == (handleIndex == 0 || handleIndex == 6 ? original.right : original.left);
+                bool top = selection.bottom == (handleIndex <= 2 ? original.bottom : original.top);
+                shape = left == top ? IDC_SIZENWSE : IDC_SIZENESW;
+            }
+        } else if (phase == Phase::Ready && !IsRectEmpty(&selection)) {
             if (pills.hit(p) >= 0) shape = IDC_HAND;
             else if (bar.grip(p)) shape = IDC_SIZEALL;
             else if (bar.hit(p, !undo.empty(), !redo.empty()) >= 0 || hitStyleBar(p) >= 0) shape = IDC_HAND;
             else if (PtInRect(&bar.frame, p) || PtInRect(&stylebar, p)) shape = IDC_ARROW;
             else if (int edge = handleAt(p); edge >= 0) {
-                const LPCWSTR cursors[] = {IDC_SIZENWSE, IDC_SIZENS, IDC_SIZENESW, IDC_SIZEWE};
                 shape = cursors[edge % 4];
-            } else if (tool == Command::Label && PtInRect(&selection, p)) shape = IDC_IBEAM;
+            } else if ((tool == Command::Label && PtInRect(&selection, p)) || labelAt(p)) shape = IDC_IBEAM;
+            else if (tool == Command::Select && PtInRect(&selection, p)) shape = IDC_SIZEALL;
         }
         SetCursor(LoadCursorW(nullptr, shape));
     }
@@ -1309,8 +1468,9 @@ struct Editor {
         case WM_CTLCOLOREDIT: {
             HDC edc = reinterpret_cast<HDC>(key);
             SetTextColor(edc, inkColor);
-            SetBkColor(edc, RGB(26, 30, 39));
-            return reinterpret_cast<LRESULT>(inputBrush);
+            SetBkMode(edc, TRANSPARENT);
+            SetBrushOrgEx(edc, 0, 0, nullptr);
+            return reinterpret_cast<LRESULT>(inputBrush ? inputBrush : GetSysColorBrush(COLOR_WINDOW));
         }
         case WM_ACTIVATE:
             if (LOWORD(key) == WA_INACTIVE && !inDialog && phase != Phase::Done) {
@@ -1366,7 +1526,7 @@ struct Editor {
                     if (i < 2 && delta) usePill(window, i, .05 * delta / WHEEL_DELTA);
                     return 0;
                 }
-                if (effects.panelSlot(window) >= 0) return 0;
+                if (effects.panelSlot(window) >= 0 || solidBox()) return 0;
                 setSize(activeSize() + (delta > 0 ? 1 : -1));
                 updateStyle(window);
             }
@@ -1377,12 +1537,18 @@ struct Editor {
             hasCursor = true;
             updateHover(window, p, true);
             if (input && PtInRect(&inputBox, p)) return 0;
-            if (int i = pills.hit(p); i >= 0) { usePill(window, i); return 0; }
-            if (effects.dismiss(window) && !PtInRect(&bar.frame, p) && !PtInRect(&stylebar, p)) return 0;
-            if (!IsRectEmpty(&stylebar) && PtInRect(&stylebar, p)) {
+            // A wrapped toolbar can overlap the vertical effect pills at high DPI.
+            // Keep toolbar and style controls reachable when their rectangles meet.
+            const bool onBar = PtInRect(&bar.frame, p);
+            const bool onStyleBar = !IsRectEmpty(&stylebar) && PtInRect(&stylebar, p);
+            if (!onBar && !onStyleBar) {
+                if (int i = pills.hit(p); i >= 0) { usePill(window, i); return 0; }
+            }
+            if (effects.dismiss(window) && !onBar && !onStyleBar) return 0;
+            if (onStyleBar) {
                 int si = hitStyleBar(p);
                 if (si >= 0) {
-                    const auto& item = styleItems[static_cast<size_t>(si)];
+                    const auto item = styleItems[static_cast<size_t>(si)];
                     switch (item.kind) {
                     case StyleItem::Kind::Thickness: setSize(presetSize(item.value)); break;
                     case StyleItem::Kind::Slider:
@@ -1391,6 +1557,13 @@ struct Editor {
                         SetCapture(window);
                         slide(p.x);
                         break;
+                    case StyleItem::Kind::BoxMode:
+                        invalidateChrome(window, false);
+                        fillBox = item.value != 0;
+                        layoutStyleBar(barMonitor);
+                        invalidateChrome(window, false);
+                        break;
+                    case StyleItem::Kind::CustomColor: chooseBoxColor(window); break;
                     case StyleItem::Kind::Color: activeColor() = kPalette[item.value]; break;
                     case StyleItem::Kind::Pen:
                     case StyleItem::Kind::Highlight:
@@ -1425,12 +1598,26 @@ struct Editor {
 
             RECT previous = IsRectEmpty(&selection) ? suggested : selection;
             handleIndex = handleAt(p);
-            if (handleIndex >= 0) {
+            if (handleIndex < 0) {
+                if (auto index = labelAt(p)) {
+                    beginLabel(window, p, index);
+                    return 0;
+                }
+            }
+            if (!IsRectEmpty(&selection) && (handleIndex >= 0 || tool == Command::Select || !PtInRect(&selection, p))) {
                 invalidateChrome(window);
+                if (handleIndex < 0) {
+                    auto [l,t,r,b] = selection;
+                    handleIndex = bs_annotation_handle(l,t,r,b,p.x,p.y);
+                    // Include the clicked pixel. A subsequent drag keeps the far edge fixed.
+                    RECT pixel = span(p,p);
+                    UnionRect(&selection, &selection, &pixel);
+                }
                 original = selection;
                 origin = p;
                 phase = Phase::Selecting;
-            } else if (tool == Command::Select || IsRectEmpty(&selection)) {
+                setPointer(p);
+            } else if (IsRectEmpty(&selection)) {
                 invalidateChrome(window);
                 if (!marks.empty()) InvalidateRect(window, &selection, FALSE);
                 editingLast = false;
@@ -1441,7 +1628,7 @@ struct Editor {
                 styleItems.clear();
                 origin = p;
                 pendingClick = {};
-                if (IsRectEmpty(&selection) && capturePrefs.smartWindow) {
+                if (capturePrefs.smartWindow) {
                     // During a gap or edge crossing, click the actual point even
                     // if the previous outline is still on screen.
                     bool settled = !hoverDue && wasInside && previousCursor.x == p.x && previousCursor.y == p.y;
@@ -1454,8 +1641,6 @@ struct Editor {
                 hover = styleHover = -1;
                 selection = IsRectEmpty(&pendingClick) ? span(p, p) : pendingClick;
                 phase = Phase::Selecting;
-            } else if (!PtInRect(&selection, p)) {
-                return 0;
             } else if (tool == Command::Label) {
                 editingLast = false;
                 beginLabel(window, p);
@@ -1464,7 +1649,7 @@ struct Editor {
                 editingLast = false;
                 invalidateChrome(window);
                 int number = tool == Command::Step ? nextStep() : 1;
-                marks.push_back({tool, {p}, {}, thickness, activeColor(), px(fontSize), number, dpi / 96.f});
+                marks.push_back({tool, {p}, {}, thickness, activeColor(), px(fontSize), number, dpi / 96.f, solidBox()});
                 if (!freehand(tool)) marks.back().points.push_back(p);
                 phase = Phase::Drawing;
             }
@@ -1532,7 +1717,7 @@ struct Editor {
                     const auto& points = marks.back().points;
                     POINT last = points.back();
                     drag(p, (key & MK_SHIFT) != 0);
-                    if (tool == Command::Box) {
+                    if (tool == Command::Box && !marks.back().filled) {
                         int pad = px(marks.back().thickness + 3);
                         for (POINT end : {last, points.back()}) {
                             RECT outer = span(points.front(), end), inner = outer;
@@ -1553,8 +1738,10 @@ struct Editor {
                     if (msg == WM_LBUTTONUP) {
                         invalidateChrome(window);
                         // A click without a drawable shape must not consume an undo or discard redo.
-                        if (!bs_annotation_keep(int(tool), points.back().x - points.front().x,
-                                                points.back().y - points.front().y)) {
+                        LONG dx = points.back().x - points.front().x;
+                        LONG dy = points.back().y - points.front().y;
+                        // A filled redaction can be a single pixel wide or high.
+                        if (marks.back().filled ? (!dx && !dy) : !bs_annotation_keep(int(tool), dx, dy)) {
                             marks.pop_back();
                         } else {
                             committed();
@@ -1568,6 +1755,7 @@ struct Editor {
                 } else {
                     RECT previous = selection;
                     drag(p);
+                    if (handleIndex >= 0) setPointer(p);
                     invalidateSelection(window, previous, selection, previousCursor);
                     if (msg == WM_LBUTTONUP) {
                         invalidateChrome(window);
@@ -1835,7 +2023,8 @@ CaptureAction editCapture(HINSTANCE instance, HBITMAP desktop, RECT virtualBound
     if (liveAction(result)) {
         region = editor.selection;
         OffsetRect(&region, virtualBounds.left, virtualBounds.top);
-    } else if (result != CaptureAction::None && result != CaptureAction::Save && result != CaptureAction::SaveAs) {
+    } else if (result != CaptureAction::None && result != CaptureAction::Copy &&
+               result != CaptureAction::Save && result != CaptureAction::SaveAs) {
         if (!editor.snapshot(window, result)) failed = true;
     }
     DestroyWindow(window);

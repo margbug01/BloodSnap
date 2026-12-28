@@ -21,7 +21,7 @@ bool export_image(HBITMAP bitmap, const wchar_t* path, int jpeg_quality = 92);
 class LongshotSession {
 public:
     explicit LongshotSession(bool horizontal=false): horizontal_(horizontal) {}
-    // Added pixels, zero for duplicates, -1 for lost overlap, -2 for size limit.
+    // Added pixels, zero for duplicates, -1 for lost overlap, -2 for size limit, -3 for invalid input.
     int add_frame(HBITMAP frame);
     HBITMAP image(int maxWidth=0, int maxHeight=0) const;
     int length() const { return width_ ? int(pixels_.size()/width_) : 0; }
@@ -32,7 +32,9 @@ public:
 private:
     bool horizontal_;
     int width_=0, height_=0, lastShift_=0;
-    std::vector<DWORD> pixels_, overwritten_, rejected_;
+    // Keep raw viewports separate from the composite, which loses sticky bars at seams.
+    // After undo, alternate_ holds the rejected viewport until the next scroll.
+    std::vector<DWORD> pixels_, overwritten_, reference_, alternate_;
 };
 enum class MediaFormat { MP4, GIF };
 struct RecordingConfig { RECT bounds{}; UINT fps = 30; MediaFormat format = MediaFormat::MP4; bool audio=false; };

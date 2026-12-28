@@ -114,7 +114,11 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
 
 @implementation BloodSnapSettingsWindowController
 #include "preferences_transfer.h"
+- (void)stopRecording {
+    for (BloodSnapKeyButton *button in self.keys) if (button.monitor) [button endRecording];
+}
 - (void)selectPage:(NSInteger)index {
+    [self stopRecording];
     for (NSUInteger i=0; i<self.pages.count; ++i) {
         BOOL selected = i == (NSUInteger)index;
         self.pages[i].hidden = !selected;
@@ -176,6 +180,7 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
 }
 - (void)resetKeys:(id)sender {
     (void)sender;
+    [self stopRecording];
     NSArray<NSNumber *> *defaults=bloodsnap_default_keys();
     for (NSUInteger i=0;i<_keys.count;i++) _keys[i].binding=defaults[i].unsignedIntValue;
 }
@@ -199,6 +204,7 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
     [alert beginSheetModalForWindow:self.window completionHandler:nil];
 }
 - (void)onSave:(id)sender {
+    [self stopRecording];
     (void)sender;
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     NSString *url=self.endpoint.stringValue, *feed=self.feed.stringValue;
@@ -218,18 +224,20 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
         NSInteger conflict=bloodsnap_conflict(keys);
         if (conflict<0) {
             conflict=bloodsnap_install_keys(keys);
-            if (conflict>=0) bloodsnap_restore_keys(old);
+            if (conflict>=0) bloodsnap_install_keys(old);
         }
         if (conflict>=0) {
             [self selectPage:3];
-            [self warn:[bloodsnap_ui(@"快捷键冲突 ",@"快速鍵衝突 ",@"Shortcut conflict · ") stringByAppendingString:self.keys[conflict].title]]; return;
+            BloodSnapKeyButton *button=self.keys[conflict];
+            [button scrollRectToVisible:button.bounds];
+            [self warn:[NSString stringWithFormat:@"%@ · %@ · %@",bloodsnap_ui(@"快捷键冲突",@"快速鍵衝突",@"Shortcut conflict"),button.accessibilityLabel,button.title]]; return;
         }
     }
     if (self.password.stringValue.length) {
         NSData *account=[bloodsnap_model_account(url) dataUsingEncoding:NSUTF8StringEncoding];
         NSData *key=[self.password.stringValue dataUsingEncoding:NSUTF8StringEncoding];
         if (key.length>4096 || [self.password.stringValue rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location!=NSNotFound || bloodsnap_mac_keychain_set((const uint8_t *)"myss",4,account.bytes,account.length,key.bytes,key.length)!=BLOODSNAP_MAC_OK) {
-            if (changed) bloodsnap_restore_keys(old);
+            if (changed) bloodsnap_install_keys(old);
             [self warn:bloodsnap_ui(@"钥匙串写入失败",@"鑰匙圈寫入失敗",@"Could not save to Keychain")]; return;
         }
         self.password.stringValue=@"";
@@ -268,11 +276,11 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
-    for (BloodSnapKeyButton *button in self.keys) if (button.monitor) [button endRecording];
+    [self stopRecording];
 }
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
-    for (BloodSnapKeyButton *button in self.keys) [button endRecording];
+    [self stopRecording];
     if (self == g_settings_ctrl) bloodsnap_mac_event_push(BLOODSNAP_EVENT_SETTINGS_CLOSED, 0, 0, 0, 0, 0, 0);
 }
 @end
@@ -328,7 +336,8 @@ static BloodSnapSettingsWindowController *win_build_settings_controller(NSString
         [side addSubview:b];
         [nav addObject:b];
         NSView *page = [[NSView alloc] initWithFrame:NSMakeRect(190,62,550,430)];
-        settings_label(page,names[i],NSMakeRect(31,356,470,34),24,NSFontWeightBold,NSColor.labelColor);
+        NSString *title=i==3 ? [NSString stringWithFormat:@"%@ (%lu)",names[i],(unsigned long)bloodsnap_default_keys().count] : names[i];
+        settings_label(page,title,NSMakeRect(31,356,470,34),24,NSFontWeightBold,NSColor.labelColor);
         [w.contentView addSubview:page];
         [pages addObject:page];
     }
@@ -373,23 +382,36 @@ static BloodSnapSettingsWindowController *win_build_settings_controller(NSString
     c.targetLanguage = settings_popup(@[ST("自动","自動","Automatic"),@"简体中文",@"繁體中文",@"English",@"日本語"],[prefs[@"translation_target"] integerValue]);
     settings_row(g,0,ST("目标语言","目標語言","Translate into"),ST("自动模式在中文和英文间切换","自動模式在中文和英文間切換","Automatic switches between Chinese and English"),c.targetLanguage,134);
 
-    NSArray *actions = @[ST("区域截图","區域截圖","Capture area"),ST("全屏截图","全螢幕截圖","Capture screen"),ST("长截图","長截圖","Scrolling capture"),ST("剪贴板贴图","剪貼簿貼圖","Pin clipboard"),ST("截图识字","截圖辨識","Recognize text"),ST("录制 MP4","錄製 MP4","Record MP4"),ST("划词翻译","劃詞翻譯","Translate selection"),ST("暂存架","暫存架","Shelf"),ST("延时截图","延時截圖","Delayed capture"),ST("截图翻译","截圖翻譯","Translate image"),ST("原地替换","原地替換","Replace selection")];
+    NSArray *actions = @[ST("区域截图","區域截圖","Capture area"),ST("全屏截图","全螢幕截圖","Capture screen"),ST("长截图","長截圖","Scrolling capture"),ST("剪贴板贴图","剪貼簿貼圖","Pin clipboard"),ST("截图识字","截圖辨識","Recognize text"),ST("录制 MP4","錄製 MP4","Record MP4"),ST("划词翻译","劃詞翻譯","Translate selection"),ST("暂存架","暫存架","Shelf"),ST("延时截图","延時截圖","Delayed capture"),ST("截图翻译","截圖翻譯","Translate image"),ST("原地替换","原地替換","Replace selection"),
+                         ST("录制 GIF","錄製 GIF","Record GIF"),ST("拼图工作室","拼圖工作室","Collage Studio"),ST("截图历史","截圖記錄","Capture history"),ST("设置","設定","Settings")];
     NSArray<NSNumber *> *keys=bloodsnap_saved_keys();
     NSMutableArray *buttons=[NSMutableArray array];
-    g = settings_box(pages[3],NSMakeRect(30,12,490,328),12,NSColor.controlBackgroundColor).contentView;
+    NSString *hint=ST("点按录入 ⌃ / ⌥ / ⌘ 组合或 F1–F20，Esc 取消，Delete 清除。","點按錄入 ⌃ / ⌥ / ⌘ 組合或 F1–F20，Esc 取消，Delete 清除。","Click to record ⌃ / ⌥ / ⌘ + key or F1–F20. Esc cancels. Delete clears.");
+    settings_label(pages[3],hint,NSMakeRect(34,328,484,20),12,NSFontWeightRegular,NSColor.secondaryLabelColor);
+    g=settings_box(pages[3],NSMakeRect(30,12,490,308),12,NSColor.controlBackgroundColor).contentView;
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSInsetRect(g.bounds,4,5)];
+    scroll.hasVerticalScroller=YES;
+    scroll.drawsBackground=NO;
+    [g addSubview:scroll];
+    NSView *list=[[NSView alloc] initWithFrame:NSMakeRect(0,0,scroll.contentSize.width,actions.count*37)];
+    scroll.documentView=list;
     for (NSUInteger i=0; i<actions.count; i++) {
-        CGFloat y = 295-29*i;
-        settings_label(g,actions[i],NSMakeRect(16,y+5,300,19),13,NSFontWeightRegular,NSColor.labelColor);
-        BloodSnapKeyButton *key=[[BloodSnapKeyButton alloc] initWithFrame:NSMakeRect(342,y,136,27)];
+        CGFloat y=NSHeight(list.bounds)-37*(i+1)+5;
+        settings_label(list,actions[i],NSMakeRect(12,y+5,210,19),13,NSFontWeightRegular,NSColor.labelColor);
+        BloodSnapKeyButton *key=[[BloodSnapKeyButton alloc] initWithFrame:NSMakeRect(226,y,158,27)];
         key.bezelStyle=NSBezelStyleRounded;
-        key.binding=keys[i].unsignedIntValue;
         key.target=key; key.action=@selector(record:);
-        key.accessibilityLabel=actions[i];
-        [g addSubview:key]; [buttons addObject:key];
-        if (i) settings_box(g,NSMakeRect(16,y+29,316,0.5),0,NSColor.separatorColor);
+        key.accessibilityLabel=actions[i]; key.accessibilityHelp=hint;
+        NSString *clear=ST("清除","清除","Clear");
+        NSButton *remove=win_make_button(clear,[NSString stringWithFormat:@"%@ %@",clear,actions[i]],@selector(clearBinding:),key,NSMakeRect(388,y,68,27));
+        key.clearButton=remove;
+        key.binding=keys[i].unsignedIntValue;
+        [list addSubview:key]; [list addSubview:remove]; [buttons addObject:key];
+        if (i) settings_box(list,NSMakeRect(12,y+32,440,0.5),0,NSColor.separatorColor);
     }
+    [list scrollPoint:NSMakePoint(0,NSHeight(list.bounds)-scroll.contentSize.height)];
     c.keys=buttons;
-    [pages[3] addSubview:win_make_button(ST("恢复默认","回復預設","Reset"),@"Reset shortcuts",@selector(resetKeys:),c,NSMakeRect(402,358,118,28))];
+    [pages[3] addSubview:win_make_button(ST("恢复默认","回復預設","Reset"),ST("恢复默认快捷键","回復預設快速鍵","Reset shortcuts"),@selector(resetKeys:),c,NSMakeRect(402,358,118,28))];
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     c.folder=[d stringForKey:@"BloodSnapSaveDirectory"] ?: [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject.path;
     NSButton *folder=win_make_button(c.folder.lastPathComponent,@"Folder",@selector(chooseFolder:),c,NSMakeRect(0,0,140,26));

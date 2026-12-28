@@ -9,6 +9,9 @@ static POINT center(RECT r) { return {(r.left + r.right) / 2, (r.top + r.bottom)
 
 int main() {
     Command cmd{};
+    static_assert(kToolbarCount==20);
+    assert(editorShortcut('K', false, false, cmd) && cmd == Command::BlackFill);
+    for (const auto& item : kToolbarItems) assert(item.command != Command::BlackFill);
     assert(editorShortcut('F', false, false, cmd) && cmd == Command::Longshot);
     assert(editorShortcut('T', false, true, cmd) && cmd == Command::Formula);
     assert(editorShortcut('T', false, false, cmd) && cmd == Command::Label);

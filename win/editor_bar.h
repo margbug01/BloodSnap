@@ -15,7 +15,7 @@ enum class Command {
     Arrow = BSInkArrowTool, Line = BSInkLine, Brush = BSInkPen,
     Mosaic = BSInkMosaic, Step = BSInkStep, Label = BSInkText,
     Highlight = BSInkHighlight,
-    Cover,
+    BlackFill,
     Undo,
     Redo,
     Longshot, Record, Gif, Formula, More, SaveAs,
@@ -36,7 +36,7 @@ struct ToolButton {
 };
 
 constexpr ToolButton kToolbarItems[] = {
-    {Command::Box,       L"矩形 (R / 1)",                  ui::Icon::Rect,      'R',       false},
+    {Command::Box,       L"矩形 · 描边 / 填充 (R / 1)",                  ui::Icon::Rect,      'R',       false},
     {Command::Oval,      L"椭圆 (E / Shift+R / 2)",        ui::Icon::Oval,      'E',       false},
     {Command::Line,      L"直线 (L / 4)",                  ui::Icon::Line,      'L',       false},
     {Command::Brush,     L"画笔 (B / D / 5) · 荧光笔 (Shift+D / 6)", ui::Icon::Brush, 'B', false},
@@ -44,7 +44,6 @@ constexpr ToolButton kToolbarItems[] = {
     {Command::Label,     L"文字 (T / W / 0) · Shift+回车换行", ui::Icon::Text,      'T',       false},
     {Command::Step,      L"步骤序号 (N / 7) · 拖出箭头",   ui::Icon::None,      'N',       false},
     {Command::Mosaic,    L"马赛克 (M / 8)",                    ui::Icon::Mosaic,    'M',       false},
-    {Command::Cover,     L"纯黑遮挡 (K)",                  ui::Icon::Cover,     'K',       false},
     {Command::Undo,      L"撤销 (Ctrl+Z)",                 ui::Icon::Undo,      'Z',       true},
     {Command::Redo,      L"重做 (Ctrl+Shift+Z / Ctrl+Y)",  ui::Icon::Undo,      'Y',       true},
     {Command::Longshot,  L"滚动长截图 (F)",                ui::Icon::Longshot,  'F',       false},
@@ -62,6 +61,7 @@ constexpr ToolButton kToolbarItems[] = {
 bool editorShortcut(int key, bool ctrl, bool shift, Command& cmd) {
     if (key == VK_RETURN) cmd = Command::Copy;
     else if (key == VK_ESCAPE) cmd = Command::Cancel;
+    else if (!ctrl && key == 'K') cmd = Command::BlackFill;
     else if (!ctrl && shift && key == 'T') cmd = Command::Formula;
     else if (ctrl && key == 'S') cmd = Command::SaveAs;
     else if (ctrl && shift && key == 'Z') cmd = Command::Redo;
@@ -95,23 +95,35 @@ constexpr int kToolbarCount = static_cast<int>(std::size(kToolbarItems));
 
 static_assert(std::size(kToolbarItems) == std::size(bsui::editorSlots));
 
-// Use the shared Windows vectors with their transparent margins trimmed to the
-// toolbar's 19 logical pixel ink box. T and the two speech bubbles are custom.
+// Render at device resolution. Align filled strokes and mosaic cells to pixel
+// boundaries, leaving curved and diagonal paths antialiased.
 void drawEditorIcon(Gdiplus::Graphics& g, ui::Icon icon, float cx, float cy, float size, Gdiplus::Color color) {
     using namespace Gdiplus;
-    if (icon != ui::Icon::Translate && icon != ui::Icon::Text) {
-        float side = size * (24.0f / 19.0f);
-        ui::drawIcon(g, icon, RectF(cx - side / 2, cy - side / 2, side, side), color);
+    if (icon == ui::Icon::Text || icon == ui::Icon::Mosaic) {
+        SolidBrush ink(color);
+        if (icon == ui::Icon::Text) {
+            int w = std::lround(size * .78f), h = std::lround(size * .86f);
+            int stroke = std::lround(size * .15f), y = std::lround(cy - h / 2.f);
+            g.FillRectangle(&ink, int(std::lround(cx - w / 2.f)), y, w, stroke);
+            g.FillRectangle(&ink, int(std::lround(cx - stroke / 2.f)), y + stroke, stroke, h - stroke);
+        } else {
+            SolidBrush shade(Color(color.GetAlpha() / 3, color.GetR(), color.GetG(), color.GetB()));
+            int cell = std::lround(size * .24f);
+            int x = std::lround(cx - 1.5f * cell), y = std::lround(cy - 1.5f * cell);
+            for (int i = 0; i < 9; ++i)
+                g.FillRectangle(i % 2 ? &shade : &ink, x + i % 3 * cell, y + i / 3 * cell, cell, cell);
+        }
+        return;
+    }
+    if (icon != ui::Icon::Translate) {
+        float side = std::round(size * (24.f / 19.f));
+        ui::drawIcon(g, icon, RectF(std::round(cx - side / 2), std::round(cy - side / 2), side, side), color);
         return;
     }
     GraphicsState saved = g.Save();
     g.TranslateTransform(cx - size / 2, cy - size / 2);
     g.ScaleTransform(size / 20, size / 20);
-    if (icon == ui::Icon::Text) {
-        SolidBrush ink(color);
-        g.FillRectangle(&ink, 2.5f, 1.5f, 15.f, 2.7f);
-        g.FillRectangle(&ink, 8.5f, 4.f, 3.f, 14.5f);
-    } else {
+    {
         Pen pen(color, 1.55f);
         pen.SetLineJoin(LineJoinRound);
         pen.SetStartCap(LineCapRound);
@@ -221,35 +233,37 @@ struct EditorBar {
                 highlight.Inflate(-scale, -scale);
                 ui::fillRoundedRect(g, highlight, 6 * scale, Color(active ? 0xff1679ec : 0xff39393f));
             }
+            const float iconSize = std::round(17.5f * scale);
+            const float unit = iconSize / 19.f;
             Color color(disabled ? 0xff555557 : 0xfff6f6f8);
             if (item.command == Command::More) {
                 SolidBrush dot(color);
                 for (int i : {-1, 0, 1})
-                    g.FillEllipse(&dot, cx + (i * 6.f - 1.7f) * scale, cy - 1.7f * scale, 3.4f * scale, 3.4f * scale);
+                    g.FillEllipse(&dot, cx + (i * 6.f - 1.7f) * unit, cy - 1.7f * unit, 3.4f * unit, 3.4f * unit);
             } else if (item.command == Command::Formula) {
-                Pen pen(color, 1.9f * scale);
+                Pen pen(color, 1.9f * unit);
                 pen.SetStartCap(LineCapRound);
                 pen.SetEndCap(LineCapRound);
-                g.DrawBezier(&pen, cx + 6 * scale, cy - 8 * scale, cx - 3 * scale, cy - 12 * scale,
-                             cx + 3 * scale, cy + 12 * scale, cx - 6 * scale, cy + 8 * scale);
-                g.DrawLine(&pen, cx - 4 * scale, cy - 2 * scale, cx + 5 * scale, cy - 2 * scale);
+                g.DrawBezier(&pen, cx + 6 * unit, cy - 8 * unit, cx - 3 * unit, cy - 12 * unit,
+                             cx + 3 * unit, cy + 12 * unit, cx - 6 * unit, cy + 8 * unit);
+                g.DrawLine(&pen, cx - 4 * unit, cy - 2 * unit, cx + 5 * unit, cy - 2 * unit);
             } else if (item.command == Command::Step) {
-                Pen pen(color, 1.8f * scale);
-                float radius = 9 * scale;
+                Pen pen(color, 1.8f * unit);
+                float radius = 9 * unit;
                 g.DrawEllipse(&pen, cx - radius, cy - radius, radius * 2, radius * 2);
                 std::wstring number = std::to_wstring(nextStep);
-                ui::drawTextGdip(g, ui::toRectF(r), number.c_str(), dpi, nextStep < 10 ? 12.f : 9.f, true, color,
+                ui::drawTextGdip(g, ui::toRectF(r), number.c_str(), dpi, nextStep < 10 ? 11.f : 9.f, true, color,
                                  StringAlignmentCenter, StringAlignmentCenter, ui::uiFontFamily(), false);
             } else if (item.command == Command::Redo) {
                 GraphicsState saved = g.Save();
                 g.TranslateTransform(2 * cx, 0.f);
                 g.ScaleTransform(-1.f, 1.f);
-                drawEditorIcon(g, item.icon, cx, cy, 19 * scale, color);
+                drawEditorIcon(g, item.icon, cx, cy, iconSize, color);
                 g.Restore(saved);
             } else if (active && tool == Command::Highlight) {
-                drawHighlighter(g, cx, cy, 19 * scale, color);
+                drawHighlighter(g, cx, cy, iconSize, color);
             } else {
-                drawEditorIcon(g, item.icon, cx, cy, 19 * scale, color);
+                drawEditorIcon(g, item.icon, cx, cy, iconSize, color);
             }
             if (i + 1 < kToolbarCount && slots[i + 1].top == r.top && slots[i + 1].left > r.right) {
                 int x = (r.right + slots[i + 1].left - px(1)) / 2;

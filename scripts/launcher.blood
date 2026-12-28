@@ -26,13 +26,13 @@ priv fn emit_slots(mut out: std.bytes.Bytes, name: str, tree: LayoutTree,
 
 // Negative widths are non-interactive spacers between groups. Let the flex
 // engine measure the intrinsic width, including grip and trailing inset.
-priv fn toolbar(mut out: std.bytes.Bytes, name: str, widths: Vec<f32>) fails { LayoutError } {
+priv fn toolbar(mut out: std.bytes.Bytes, name: str, height: f32, widths: Vec<f32>) fails { LayoutError } {
     let tree = LayoutTree.new()
     let slots = Vec.new<LayoutId>()
     let children = Vec.new<LayoutId>()
     for width in widths {
         let w = if width < 0.0 { -width } else { width }
-        let child = tree.add_leaf(LayoutStyle { box_size: size<Length>(.Px(w), .Px(BAR_BUTTON)) })
+        let child = tree.add_leaf(LayoutStyle { box_size: size<Length>(.Px(w), .Px(height)) })
         children.push(child)
         if width > 0.0 { slots.push(child) }
     }
@@ -151,18 +151,19 @@ priv fn launcher_grid() -> str fails { LayoutError } {
     output.push_str("enum { BSUI_GRIP = ${BAR_GRIP.to_i32()}, BSUI_BUTTON = ${BAR_BUTTON.to_i32()}, BSUI_PAD = ${BAR_PAD.to_i32()}, BSUI_RADIUS = ${BAR_RADIUS.to_i32()} };\n")
     output.push_str("#ifdef __cplusplus\nnamespace bsui {\nstruct Rect { int x, y, w, h; };\n")
     emit_slots(mut output, "launcher", tree, bounds, actions)?
-    let btn = BAR_BUTTON
+    let cell = 33.0f32
     // Annotation tools | history | scroll, record, OCR, formula, translate | pin, save, close, copy, more
-    let editor: Vec<f32> = [btn, btn, btn, btn, btn, btn, btn, btn, btn, -9.0,
-                            btn, btn, -9.0, btn, btn, btn, btn, btn, -9.0,
-                            btn, btn, btn, btn, btn]
+    let editor: Vec<f32> = [cell, cell, cell, cell, cell, cell, cell, cell, -6.0,
+                            cell, cell, -6.0, cell, cell, cell, cell, cell, -6.0,
+                            cell, cell, cell, cell, cell]
+    let btn = BAR_BUTTON
     let recording: Vec<f32> = [76.0, 68.0, btn, btn, btn, btn, 22.0, -11.0,
                                btn, btn, btn, btn, btn, btn, btn, btn, btn, btn, btn, -11.0,
                                btn, btn, btn, btn]
     sections(mut output, "pills", 42.0, 180.0, 0.0, 0.0, false, [42.0,-4.0,42.0,-4.0,42.0,-4.0,42.0])?
     longshot_layout(mut output)?
-    toolbar(mut output, "editor", editor)?
-    toolbar(mut output, "recording", recording)?
+    toolbar(mut output, "editor", cell, editor)?
+    toolbar(mut output, "recording", btn, recording)?
     sections(mut output, "workspace", 760.0, 540.0, 24.0, 16.0, false, [40.0,-12.0,180.0,-12.0,40.0,-12.0,160.0,-12.0,32.0])?
     settings_layout(mut output)?
     sections(mut output, "history", 700.0, 540.0, 16.0, 12.0, false, [38.0,-10.0,36.0,-14.0,0.0])?

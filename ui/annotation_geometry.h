@@ -26,6 +26,10 @@ double bs_annotation_midpoint(double a, double b);
 int32_t bs_annotation_steps(double dx, double dy);
 double bs_annotation_sample(double start, double end, int32_t i, int32_t count);
 BSInkBox bs_annotation_rect(double x1, double y1, double x2, double y2);
+// Clockwise from top left (0..7), or the selection body (8).
+int32_t bs_annotation_handle(double l, double t, double r, double b, double x, double y);
+BSInkBox bs_annotation_resize(int32_t handle, double l, double t, double r, double b,
+                              double dx, double dy, double width, double height);
 BSInkArrow bs_annotation_arrow(double cx, double cy, double tx, double ty, double width);
 uint8_t bs_annotation_check(void);
 

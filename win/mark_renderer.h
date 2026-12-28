@@ -41,6 +41,9 @@ struct Mark {
     int number = 1;
     float scale = 1.f; // Capture-time pixels per logical point, also used on export.
 
+    bool filled = false;
+    mutable SIZE textSize{}; // Hit bounds, invalidated when the text or its font changes.
+
     bool paint(HDC out, HDC source, int ox, int oy, const RECT& sourceBounds) const {
         if (points.empty()) return true;
         POINT a = points.front();
@@ -68,10 +71,13 @@ struct Mark {
             SetStretchBltMode(out, COLORONCOLOR);
             return StretchBlt(out, clamped.left - ox, clamped.top - oy, w, h, pixels.dc, 0, 0, sw, sh, SRCCOPY) != FALSE;
         }
-        if (tool == Command::Cover) {
+        if (tool == Command::Box && filled) {
             RECT dst = span(a, b);
             OffsetRect(&dst, -ox, -oy);
-            return FillRect(out, &dst, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH))) != 0;
+            COLORREF previous = SetDCBrushColor(out, color);
+            bool ok = FillRect(out, &dst, static_cast<HBRUSH>(GetStockObject(DC_BRUSH))) != 0;
+            SetDCBrushColor(out, previous);
+            return ok;
         }
         if (tool == Command::Label) {
             // A second point preserves the input's wrap edge across crops.

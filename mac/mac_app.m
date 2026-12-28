@@ -616,9 +616,10 @@ void bloodsnap_sync_menu_keys(void) {
     NSArray<NSNumber *> *keys=bloodsnap_saved_keys();
     for (NSUInteger i=0;i<g_shortcuts.count;i++) {
         unsigned key=keys[i].unsignedIntValue;
-        g_shortcuts[i].keyEquivalent=bloodsnap_key_name(key&255).lowercaseString;
+        g_shortcuts[i].keyEquivalent=bloodsnap_menu_key(key);
         g_shortcuts[i].keyEquivalentModifierMask=bloodsnap_modifiers(key);
     }
+    bloodsnap_launcher_sync_keys(bloodsnapLauncher,keys);
 }
 static BloodSnapStatusMenuTarget *g_menu_target = nil;
 
@@ -663,24 +664,21 @@ static void bloodsnap_init_app_on_main(void) {
 
         NSMenuItem *itArea = [[NSMenuItem alloc] initWithTitle:@"区域截图"
                                                         action:@selector(onCaptureArea:)
-                                                 keyEquivalent:@"a"];
-        itArea.keyEquivalentModifierMask = NSEventModifierFlagOption;
+                                                 keyEquivalent:@""];
         itArea.image = [NSImage imageWithSystemSymbolName:@"viewfinder" accessibilityDescription:nil];
         itArea.target = g_menu_target;
         [menu addItem:itArea];
 
         NSMenuItem *itFull = [[NSMenuItem alloc] initWithTitle:@"截取当前全屏"
                                                         action:@selector(onCaptureFull:)
-                                                 keyEquivalent:@"a"];
-        itFull.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagShift;
+                                                 keyEquivalent:@""];
         itFull.image = [NSImage imageWithSystemSymbolName:@"rectangle.dashed" accessibilityDescription:nil];
         itFull.target = g_menu_target;
         [menu addItem:itFull];
 
         NSMenuItem *itLong = [[NSMenuItem alloc] initWithTitle:@"滚动长截图"
                                                         action:@selector(onLongShot:)
-                                                 keyEquivalent:@"l"];
-        itLong.keyEquivalentModifierMask = NSEventModifierFlagOption;
+                                                 keyEquivalent:@""];
         itLong.image = [NSImage imageWithSystemSymbolName:@"scroll" accessibilityDescription:nil];
         itLong.target = g_menu_target;
         [menu addItem:itLong];
@@ -689,8 +687,7 @@ static void bloodsnap_init_app_on_main(void) {
         NSMenu *presets = [NSMenu new];
         for (NSNumber *seconds in @[@3, @5, @10]) {
             NSString *title = [NSString stringWithFormat:@"%@ 秒后冻结截屏", seconds];
-            NSMenuItem *item = [presets addItemWithTitle:title action:@selector(onDelay:) keyEquivalent:seconds.intValue == 3 ? @"w" : @""];
-            item.keyEquivalentModifierMask = NSEventModifierFlagOption;
+            NSMenuItem *item = [presets addItemWithTitle:title action:@selector(onDelay:) keyEquivalent:@""];
             item.target = g_menu_target;
             item.tag = seconds.integerValue;
         }
@@ -776,7 +773,7 @@ static void bloodsnap_init_app_on_main(void) {
 
         NSMenuItem *itSettings = [[NSMenuItem alloc] initWithTitle:@"设置…"
                                                             action:@selector(onSettings:)
-                                                     keyEquivalent:@","];
+                                                     keyEquivalent:@""];
         itSettings.target = g_menu_target;
         [menu addItem:itSettings];
 
@@ -795,12 +792,12 @@ static void bloodsnap_init_app_on_main(void) {
         [menu addItem:itQuit];
 
         g_status_item.menu = menu;
-        g_shortcuts=@[itArea,itFull,itLong,itPin,itOcr,itRecMp4,itTrans,itShelf,[presets itemAtIndex:0],translateImage,replace];
+        g_shortcuts=@[itArea,itFull,itLong,itPin,itOcr,itRecMp4,itTrans,itShelf,[presets itemAtIndex:0],translateImage,replace,itRecGif,itCollage,itHistory,itSettings];
         bloodsnap_sync_menu_keys();
         NSArray<NSNumber *> *keys=bloodsnap_saved_keys();
         for (unsigned i=0;i<keys.count;i++) {
             unsigned key=keys[i].unsignedIntValue;
-            if (bloodsnap_mac_register_hotkey(i+1,key&255,key&~255u)!=BLOODSNAP_MAC_OK)
+            if (key && bloodsnap_mac_register_hotkey(i+1,key&255,key&~255u)!=BLOODSNAP_MAC_OK)
                 bloodsnap_notice([bloodsnap_ui(@"快捷键已占用 ",@"快速鍵已佔用 ",@"Shortcut unavailable · ") stringByAppendingString:bloodsnap_shortcut_title(key)]);
         }
     }
@@ -918,13 +915,15 @@ static OSStatus bloodsnap_carbon_hotkey_cb(
     if (st != noErr || hk_id.signature != BLOODSNAP_HOTKEY_SIG) {
         return eventNotHandledErr;
     }
-    if (hk_id.id == 11) {
-        [g_menu_target onReplaceSelection:nil];
-        return noErr;
-    }
-    if (hk_id.id == 9) {
-        [g_menu_target onDelay:nil];
-        return noErr;
+    // Delay and replace have native handlers. Additional bindings reuse the
+    // menu events already handled by Blood, preserving the original IDs.
+    switch (hk_id.id) {
+        case 9: [g_menu_target onDelay:nil]; return noErr;
+        case 11: [g_menu_target onReplaceSelection:nil]; return noErr;
+        case 12: [g_menu_target onRecordGif:nil]; return noErr;
+        case 13: [g_menu_target onCollage:nil]; return noErr;
+        case 14: [g_menu_target onHistory:nil]; return noErr;
+        case 15: [g_menu_target onSettings:nil]; return noErr;
     }
     if (hk_id.id == 1 || hk_id.id == 2 || hk_id.id == 5) [g_menu_target.countdown cancel];
     (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_HOTKEY, (int64_t)hk_id.id, 0, 0, 0, 0u, 0u);
@@ -984,7 +983,7 @@ static int32_t bloodsnap_register_hotkey_on_main(uint32_t hk_id, uint32_t keycod
         modifiers,
         eid,
         GetApplicationEventTarget(),
-        0u,
+        kEventHotKeyExclusive,
         &ref
     );
     if (st != noErr || ref == NULL) {

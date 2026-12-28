@@ -145,7 +145,7 @@ static void checkSettings(void) {
     assert(sc.language.indexOfSelectedItem==2 && sc.quality.enabled && sc.quality.integerValue==78);
     assert(sc.presentation.indexOfSelectedItem==2 && sc.targetLanguage.indexOfSelectedItem==4);
     assert(!sc.autoCopy.state && !sc.preview.state && !sc.markdown.state);
-    assert(sc.pages.count==6 && sc.keys.count==11);
+    assert(sc.pages.count==6 && sc.keys.count==15);
     NSDictionary *portable=sc.portableValues;
     assert(!portable[@"endpoint"] && !portable[@"password"] && !portable[@"folder"]);
     [sc resetPortable:nil];
@@ -155,7 +155,7 @@ static void checkSettings(void) {
     assert(![sc applyPortable:bad] && sc.quality.integerValue==90);
     assert([sc applyPortable:portable] && [sc.portableValues isEqual:portable] && sc.quality.enabled);
     assert([sc.keys[2].title hasSuffix:bloodsnap_key_name(kVK_ANSI_F)] && [sc.keys[4].title hasSuffix:bloodsnap_key_name(kVK_ANSI_E)]);
-    assert(!bloodsnap_key_name(kVK_Tab) && !bloodsnap_key_name(kVK_Return) && !bloodsnap_key_name(kVK_Space));
+    assert(bloodsnap_key_name(kVK_Tab) && bloodsnap_key_name(kVK_Return) && bloodsnap_key_name(kVK_Space));
     NSMutableArray *keys=bloodsnap_default_keys().mutableCopy;
     keys[3]=keys[0];
     assert(bloodsnap_conflict(keys)>=0);
@@ -395,6 +395,20 @@ int main(int argc,const char **argv) { @autoreleasepool {
         [view mouseDragged:mouse(NSEventTypeLeftMouseDragged,x1,y1)];
         [view mouseUp:mouse(NSEventTypeLeftMouseUp,x1,y1)];
     };
+    [view mouseDown:mouse(NSEventTypeLeftMouseDown,860,200)];
+    [view mouseUp:mouse(NSEventTypeLeftMouseUp,860,200)];
+    NSRect expanded=[[view valueForKey:@"selectionRect"] rectValue];
+    assert(NSMaxX(expanded)>=860 && NSMinX(expanded)==40 && NSMinY(expanded)==60 && NSMaxY(expanded)==460);
+    [view mouseDown:mouse(NSEventTypeLeftMouseDown,42,62)];
+    [view mouseDragged:mouse(NSEventTypeLeftMouseDragged,990,570)];
+    NSRect flipped=[[view valueForKey:@"selectionRect"] rectValue];
+    assert(NSMinX(flipped)==NSMaxX(expanded) && NSMaxX(flipped)==988 && NSMinY(flipped)==460 && NSMaxY(flipped)==568);
+    [view mouseDragged:mouse(NSEventTypeLeftMouseDragged,42,62)];
+    [view mouseUp:mouse(NSEventTypeLeftMouseUp,42,62)];
+    assert(NSEqualRects([[view valueForKey:@"selectionRect"] rectValue],expanded));
+    [view setValue:[NSValue valueWithRect:region] forKey:@"selectionRect"];
+    [view syncSelectionChrome];
+    puts("Outside click, offset handle crossing and reversing passed");
     NSArray<BloodSnapOverlayAnnotation *> *items=[view valueForKey:@"annotations"];
     BloodSnapOverlayAnnotationsView *ink=[view valueForKey:@"annotationsView"];
     for (int tool=1;tool<BloodSnapOverlayToolEraser;tool++) {

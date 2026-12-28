@@ -528,7 +528,6 @@ enum class Icon {
     Arrow,
     Brush,
     Mosaic,
-    Cover,
     Text,
     // Media & Studio Controls
     Stop,
@@ -954,13 +953,6 @@ inline void drawIcon(Gdiplus::Graphics& g, Icon icon, const Gdiplus::RectF& boun
                 }
             }
         }
-        break;
-    }
-
-    case Icon::Cover: {
-        Gdiplus::GraphicsPath p;
-        roundedRectPath(p, R(4.0f, 6.4f, 16.0f, 11.2f), 2.4f * u);
-        g.FillPath(&fill, &p);
         break;
     }
 

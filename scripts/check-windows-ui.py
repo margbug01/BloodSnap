@@ -22,7 +22,8 @@ with tempfile.TemporaryDirectory(prefix='bloodsnap-render-') as folder:
         layout = name.split('-')[0]
         if layout == 'selection':
             width, height = 992, 520
-            slots = [(884, 84+46*i, 42, 42) for i in range(4)] + [(18, 405, 854, 48)]
+            bar_w, bar_h = map(int, re.search(r'editorWidth = (\d+), editorHeight = (\d+)', header).groups())
+            slots = [(884, 84+46*i, 42, 42) for i in range(4)] + [(872-bar_w, 405, bar_w, bar_h)]
         elif layout == 'nested':
             width, height = 992, 520
             slots = [(575, 210, 165, 42), (575, 266, 176, 35)]
@@ -36,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix='bloodsnap-render-') as folder:
             width, height = map(int, re.search(rf'{layout}Width = (\d+), {layout}Height = (\d+)', header).groups())
             body = re.search(rf'{layout}Slots\[\] = \{{(.*?)\}};', header, re.S).group(1)
             slots = [tuple(map(int, row)) for row in re.findall(r'\{(\d+), (\d+), (\d+), (\d+)\}', body)]
-            assert len(slots) == {'launcher': 12, 'editor': 21, 'recording': 22, 'longshot': 10, 'workspace': 5, 'settings': 3}[layout]
+            assert len(slots) == {'launcher': 12, 'editor': 20, 'recording': 22, 'longshot': 10, 'workspace': 5, 'settings': 3}[layout]
         if layout == 'recording':
             # Apply the same conditional visibility as the live bar and check
             # the resulting visible rectangles, including shifted neighbours.

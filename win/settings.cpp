@@ -41,7 +41,7 @@ enum Page { General, Capture, Recognition, Shortcuts, Services, Appearance, Page
 enum {
     Language = 11, Startup, Thumbnail, Permissions, Magnifier, Coordinates, SmartWindow,
     PenWidth, FontSize, OpenServices, Preferences, Nav, Shortcut = Nav + PageCount,
-    ShortcutCount = 9, FontChoice = Shortcut + ShortcutCount, ControlCount
+    ShortcutCount = shortcutPageSize, FontChoice = Shortcut + ShortcutCount, PrimaryKeys, ExtraKeys, ControlCount
 };
 constexpr const wchar_t* languages[] = {L"简体中文", L"繁體中文", L"English"};
 constexpr COLORREF sidebar = RGB(216, 226, 240), footer = RGB(201, 215, 235);
@@ -256,8 +256,10 @@ struct Layout {
             tr(L"翻译时会将待译文本发送到所选服务", L"翻譯時會將待譯文字傳送到所選服務",
                L"The selected service receives text for translation"));
 
-        group(Shortcuts, 103, ShortcutCount, tr(L"点击修改快捷键，变更立即生效，取消不会撤销。",
-              L"點選修改快速鍵，變更立即生效，取消不會復原。", L"Click to edit. Changes apply immediately, even if you cancel."), 35);
+        add(PrimaryKeys, Shortcuts, rect(content, 318, 39, 100, 28), tr(L"常用操作", L"常用操作", L"Common"));
+        add(ExtraKeys, Shortcuts, rect(content, 418, 39, 100, 28), tr(L"更多操作", L"更多操作", L"More"));
+        group(Shortcuts, 103, ShortcutCount, tr(L"点击一项，按下新快捷键。应用后立即生效。",
+              L"點選一項，按下新快速鍵。套用後立即生效。", L"Select an action and press a shortcut. Apply to save immediately."), 35);
         for (int i = 0; i < ShortcutCount; ++i)
             add(Shortcut + i, Shortcuts, rect(content, 39, y + i * 35 + 2, 472, 31), L"");
 
@@ -296,6 +298,7 @@ struct SettingsState {
     Layout layout{};
     bool originalStartup = false;
     int hover = 0;
+    bool extraKeys = false;
     theme::FontGuard editFont;
     WNDPROC buttonProc = nullptr, editProc = nullptr;
 };
@@ -337,12 +340,21 @@ void drawControl(HDC dc, const Layout& layout, Page page, Draft& draft, int id, 
     const auto dpi = layout.dpi;
     Gdiplus::Graphics gr(dc);
     theme::initGraphics(gr, true);
-    gr.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
     auto text = [&](RECT area, const wchar_t* label, int size, int weight, COLORREF color, UINT align = DT_LEFT) {
-        theme::drawTextGdip(gr, theme::toRectF(area), label, dpi, float(size), weight >= FW_SEMIBOLD,
-                            theme::gpColor(color), align == DT_CENTER ? Gdiplus::StringAlignmentCenter
-                                                                    : Gdiplus::StringAlignmentNear,
-                            Gdiplus::StringAlignmentCenter, theme::uiFontFamily(draft.capture.fontChoice));
+        // Draw opaque settings text at the monitor's integer pixel size, with
+        // the same Windows hinting and face selection as the native controls.
+        HDC target = gr.GetHDC();
+        if (!target) return;
+        auto face = theme::uiFontFamily(draft.capture.fontChoice);
+        if (weight == FW_MEDIUM && !wcscmp(face, L"MiSans")) {
+            // Medium is a separate family. Asking GDI for weight 500 on the
+            // regular family can synthesize bold strokes on small Chinese text.
+            if (theme::fontInstalled(2)) face = theme::fontFamilies[2];
+            weight = FW_NORMAL;
+        }
+        theme::drawText(target, area, label, dpi, size, weight, color,
+                        align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, face);
+        gr.ReleaseHDC(target);
     };
     auto rounded = [&](RECT area, float radius, COLORREF fill) {
         theme::fillRoundedRect(gr, theme::toRectF(area), theme::pxf(radius, dpi), theme::gpColor(fill));
@@ -372,16 +384,20 @@ void drawControl(HDC dc, const Layout& layout, Page page, Draft& draft, int id, 
         } else {
             text(r, item.title.c_str(), 13, save ? FW_BOLD : FW_MEDIUM, save ? clr::TextOnAccent : clr::TextPrimary, DT_CENTER);
         }
+    } else if (id == PrimaryKeys || id == ExtraKeys) {
+        bool active = (id == ExtraKeys) == g.extraKeys;
+        rounded(r, 6, active ? accent : hover || pressed ? clr::CardHover : clr::CardBg);
+        text(r, item.title.c_str(), 12, FW_SEMIBOLD, active ? clr::TextOnAccent : secondary, DT_CENTER);
     } else if (id >= Shortcut && id < Shortcut + ShortcutCount) {
         if (hover || pressed) rounded(r, 6, pressed ? clr::CardPressed : clr::CardHover);
         const auto split = item.title.find(L'\t');
-        text(layout.rect(r, 9, 0, 230, 31), item.title.substr(0, split).c_str(), 13, FW_MEDIUM, clr::TextPrimary);
+        text(layout.rect(r, 9, 0, 195, 31), item.title.substr(0, split).c_str(), 13, FW_MEDIUM, clr::TextPrimary);
         if (split != std::wstring::npos) {
             auto label = item.title.substr(split + 1);
             const bool unavailable = label.find(L'·') != std::wstring::npos;
-            RECT key = layout.rect(r, 258, 4, 179, 23);
+            RECT key = layout.rect(r, 208, 4, 229, 23);
             rounded(key, 5, unavailable ? RGB(255, 241, 215) : RGB(240, 244, 249));
-            text(key, label.c_str(), 12, FW_MEDIUM, unavailable ? RGB(156, 78, 0) : secondary, DT_CENTER);
+            text(key, label.c_str(), 13, FW_MEDIUM, unavailable ? RGB(156, 78, 0) : secondary, DT_CENTER);
         }
         arrow(r);
     } else {
@@ -455,13 +471,10 @@ bool drawSettings(HDC dc, const Layout& layout, Page page, Draft& draft, HWND wi
         DestroyIcon(icon);
     }
     {
-        Gdiplus::Graphics gr(dc);
-        theme::initGraphics(gr, true);
-        gr.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
         const auto* family = theme::uiFontFamily(draft.capture.fontChoice);
-        auto caption = [&](RECT area, const wchar_t* value, float size, bool bold, COLORREF color) {
-            theme::drawTextGdip(gr, theme::toRectF(area), value, dpi, size, bold, theme::gpColor(color),
-                                Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentCenter, family);
+        auto caption = [&](RECT area, const wchar_t* value, int size, bool bold, COLORREF color) {
+            theme::drawText(dc, area, value, dpi, size, bold ? FW_BOLD : FW_NORMAL, color,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, family);
         };
         caption(layout.rect(side, 68, 47, 117, 25), L"BloodSnap", 18, true, clr::TextPrimary);
         caption(layout.rect(side, 69, 72, 112, 17), layout.brand, 11, false, secondary);
@@ -487,7 +500,7 @@ bool drawSettings(HDC dc, const Layout& layout, Page page, Draft& draft, HWND wi
 void refreshShortcuts(HWND w) {
     for (int i = 0; i < ShortcutCount; ++i) {
         auto& title = g.layout.controls[Shortcut + i].title;
-        title = shortcutDescription(i);
+        title = shortcutDescription(i + (g.extraKeys ? ShortcutCount : 0));
         SetDlgItemTextW(w, Shortcut + i, title.c_str());
         InvalidateRect(GetDlgItem(w, Shortcut + i), nullptr, FALSE);
     }
@@ -696,9 +709,14 @@ void saveSettings(HWND w) {
 
 void clicked(HWND w, int id) {
     if (id >= Nav && id < Shortcut) selectPage(w, Page(id - Nav));
-    else if (id >= Shortcut && id < Shortcut + ShortcutCount) {
-        manageShortcuts(w, GetDlgItem(w, id), id - Shortcut);
+    else if (id == PrimaryKeys || id == ExtraKeys) {
+        g.extraKeys = id == ExtraKeys;
         refreshShortcuts(w);
+        InvalidateRect(GetDlgItem(w, PrimaryKeys), nullptr, FALSE);
+        InvalidateRect(GetDlgItem(w, ExtraKeys), nullptr, FALSE);
+    } else if (id >= Shortcut && id < Shortcut + ShortcutCount) {
+        manageShortcuts(w, GetDlgItem(w, id), id - Shortcut + (g.extraKeys ? ShortcutCount : 0));
+        if (IsWindow(w)) refreshShortcuts(w);
     } else if (auto checked = g.draft.toggle(id)) {
         CheckDlgButton(w, id, *checked ? BST_UNCHECKED : BST_CHECKED);
     } else if (id == Language || id == PenWidth || id == FontSize || id == FontChoice || id == Preferences) {
@@ -837,4 +855,9 @@ void showSettings(HWND owner) {
     if (!g.win) return;
     ShowWindow(g.win, SW_SHOWNORMAL);
     SetForegroundWindow(g.win);
+}
+
+void showShortcutSettings(HWND owner) {
+    showSettings(owner);
+    if (g.win) selectPage(g.win, Shortcuts);
 }

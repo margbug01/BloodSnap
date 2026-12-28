@@ -1,10 +1,10 @@
 #define NOMINMAX
 #include "ui_theme.h"
-#include "launcher_hotkey.h"
+#include "shortcut_recorder.h"
 #include "editor_actions.h"
 #include "preferences.h"
 #include "media.h"
-#include "capture_effects_image.h"
+#include "image_clipboard.h"
 #include "../ui/annotation_geometry.h"
 #include <windowsx.h>
 #include <shellapi.h>
@@ -123,10 +123,13 @@ constexpr int kHomeClientH = bsui::launcherHeight - kCaptionInset;
 using bloodsnap::launcher::Hotkey;
 constexpr int manageHotkeys = 101;
 Hotkey hotkeys[] = {
-    {Region, 'A', MOD_ALT}, {Screen, 'A', MOD_ALT | MOD_SHIFT}, {Longshot, 'F', MOD_ALT},
-    {Ocr, 'E', MOD_ALT}, {TranslateImage, 'D', MOD_ALT}, {PinClipboard, 'P', MOD_ALT},
-    {Record, 'R', MOD_ALT}, {Shelf, 'Q', MOD_ALT}, {Delayed, 'W', MOD_ALT},
+    {Region, {'A', MOD_ALT}}, {Screen, {'A', MOD_ALT | MOD_SHIFT}}, {Longshot, {'F', MOD_ALT}},
+    {Ocr, {'E', MOD_ALT}}, {TranslateImage, {'D', MOD_ALT}}, {PinClipboard, {'P', MOD_ALT}},
+    {Record, {'R', MOD_ALT}}, {Shelf, {'Q', MOD_ALT}}, {Delayed, {'W', MOD_ALT}},
+    {Gif, {}}, {QuickCopy, {}}, {History, {}}, {Collage, {}}, {Translation, {}},
+    {ClosePins, {}}, {Settings, {}}, {Open, {}}, {Diagnostics, {}}
 };
+static_assert(std::size(hotkeys) == 2 * shortcutPageSize);
 
 const Hotkey* binding(int action) {
     for (const auto& hk : hotkeys) if (hk.action == action) return &hk;
@@ -135,7 +138,7 @@ const Hotkey* binding(int action) {
 
 int unavailableCount() {
     return static_cast<int>(std::count_if(std::begin(hotkeys), std::end(hotkeys),
-                                         [](const Hotkey& hk) { return !hk.registered; }));
+                                         [](const Hotkey& hk) { return hk.unavailable(); }));
 }
 
 struct TileSpec {
@@ -211,7 +214,7 @@ void diagnostics() {
         L"Windows %lu.%lu（构建 %lu）\nDPI %u\n托盘 %ls\n全局快捷键 %d / %d 已注册\n截图编辑器 已连接\nWindows OCR 已连接\n翻译工作区 已连接\n历史记录 默认关闭",
         os.dwMajorVersion, os.dwMinorVersion, os.dwBuildNumber, dpi,
         tray.hWnd ? L"可用" : L"不可用",
-        regCount, static_cast<int>(std::size(hotkeys)));
+        regCount, regCount + unavailableCount());
     MessageBoxW(home, version, L"BloodSnap 诊断", MB_ICONINFORMATION | MB_OK);
 }
 
@@ -269,13 +272,10 @@ Image duplicate(HBITMAP bitmap) {
     return Image(static_cast<HBITMAP>(CopyImage(bitmap, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION)));
 }
 
+void previewCopy(HBITMAP image);
+
 bool copyToClipboard(HBITMAP bitmap) {
-    Image copy = duplicate(bitmap);
-    if (!copy || !OpenClipboard(home)) return false;
-    bool ok = EmptyClipboard() && SetClipboardData(CF_BITMAP, copy.get());
-    if (ok) copy.release();
-    CloseClipboard();
-    return ok;
+    return bloodsnap::win::imageClipboard::write(home,bitmap);
 }
 
 // ============================================================================
@@ -406,7 +406,8 @@ void runPinAction(HWND window, PinState* state, int action) {
     if (!state || !state->bitmap) return;
     switch (action) {
     case PinActCopy:
-        if (!copyToClipboard(state->bitmap)) error(L"复制失败，请稍后重试。");
+        if (copyToClipboard(state->bitmap)) previewCopy(state->bitmap);
+        else error(L"复制失败，请稍后重试。");
         break;
     case PinActOcr:
         showOcr(home, state->bitmap, false);
@@ -796,21 +797,24 @@ void showHome() {
 HWND thumbnail = nullptr;
 
 LRESULT CALLBACK thumbnailProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_NCCREATE) {
-        auto cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        SetWindowLongPtrW(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-    } else if (msg == WM_PAINT) {
+    if (msg == WM_PAINT) {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(w, &ps);
         RECT r{};
         GetClientRect(w, &r);
-        {
-            auto bmp = reinterpret_cast<HBITMAP>(GetWindowLongPtrW(w, GWLP_USERDATA));
-            Gdiplus::Bitmap image(bmp, nullptr);
-            Gdiplus::Graphics g(dc);
-            g.DrawImage(&image, 0, 0, int(r.right), int(r.bottom));
+        if (auto bmp = reinterpret_cast<HBITMAP>(GetWindowLongPtrW(w, GWLP_USERDATA))) {
+            {
+                Gdiplus::Bitmap image(bmp, nullptr);
+                Gdiplus::Graphics g(dc);
+                g.DrawImage(&image, 0, 0, int(r.right), int(r.bottom));
+            }
+            FrameRect(dc, &r, GetSysColorBrush(COLOR_WINDOWFRAME));
+        } else {
+            SetDCBrushColor(dc, RGB(31,36,46));
+            FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            ui::drawText(dc, r, ui::hasChineseFont() ? L"已复制到剪贴板" : L"Image copied",
+                         ui::windowDpi(w), 13, FW_SEMIBOLD, RGB(255,255,255), DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         }
-        FrameRect(dc, &r, GetSysColorBrush(COLOR_WINDOWFRAME));
         EndPaint(w, &ps);
         return 0;
     } else if (msg == WM_TIMER || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
@@ -825,30 +829,43 @@ LRESULT CALLBACK thumbnailProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
 void previewCopy(HBITMAP image) {
     if (thumbnail) DestroyWindow(thumbnail);
-    if (!capturePrefs.thumbnail) return;
-    BITMAP b{};
-    RECT work{};
-    if (!GetObjectW(image, sizeof b, &b) || b.bmWidth <= 0 || b.bmHeight <= 0 ||
-        !SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) return;
+    POINT point{};
+    GetCursorPos(&point);
+    HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof info;
+    if (!GetMonitorInfoW(monitor,&info)) return;
+    RECT work = info.rcWork;
     WNDCLASSW wc{};
     wc.hInstance = instance;
     wc.lpfnWndProc = thumbnailProc;
     wc.lpszClassName = L"BloodSnap.Thumbnail";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
-    const UINT dpi = GetDpiForSystem();
-    const double scale = std::min({1., double(ui::px(220, dpi)) / b.bmWidth,
-                                  double(ui::px(144, dpi)) / b.bmHeight});
-    const int width = std::max(1, int(b.bmWidth * scale)), height = std::max(1, int(b.bmHeight * scale));
-    Image copy(static_cast<HBITMAP>(CopyImage(image, IMAGE_BITMAP, width, height, LR_CREATEDIBSECTION)));
-    if (!copy) return;
-    int inset = ui::px(20, dpi);
-    thumbnail = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName,
-        L"", WS_POPUP, work.right - width - inset, work.bottom - height - inset,
-        width, height, home, nullptr, instance, copy.get());
+    thumbnail = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+        wc.lpszClassName, L"", WS_POPUP, work.left, work.top, 1, 1, home, nullptr, instance, nullptr);
     if (!thumbnail) return;
-    copy.release();
-    if (!SetTimer(thumbnail, 1, 2500, nullptr)) DestroyWindow(thumbnail);
+    const UINT dpi = ui::windowDpi(thumbnail);
+    int width = ui::px(156,dpi), height = ui::px(36,dpi);
+    BITMAP b{};
+    Image copy;
+    if (capturePrefs.thumbnail && GetObjectW(image,sizeof b,&b) && b.bmWidth>0 && b.bmHeight>0) {
+        double scale = std::min({1., double(ui::px(220, dpi)) / b.bmWidth,
+                                double(ui::px(144, dpi)) / b.bmHeight});
+        int w = std::max(1, int(b.bmWidth * scale)), h = std::max(1, int(b.bmHeight * scale));
+        copy.reset(static_cast<HBITMAP>(CopyImage(image, IMAGE_BITMAP, w, h, LR_CREATEDIBSECTION)));
+        if (copy) { width = w; height = h; }
+    }
+    UINT timeout = copy ? 2500 : 1250;
+    if (copy) SetWindowLongPtrW(thumbnail, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(copy.release()));
+    else {
+        int radius = ui::px(16,dpi);
+        HRGN shape = CreateRoundRectRgn(0,0,width+1,height+1,radius,radius);
+        if (shape && !SetWindowRgn(thumbnail,shape,FALSE)) DeleteObject(shape);
+    }
+    int inset = ui::px(20, dpi);
+    SetWindowPos(thumbnail,nullptr,work.right-width-inset,work.bottom-height-inset,width,height,SWP_NOACTIVATE|SWP_NOZORDER);
+    if (!SetTimer(thumbnail, 1, timeout, nullptr)) DestroyWindow(thumbnail);
     else ShowWindow(thumbnail, SW_SHOWNOACTIVATE);
 }
 
@@ -942,24 +959,29 @@ void startCapture() {
     if (!tray.hWnd) showHome();
 }
 
+const wchar_t* shortcutName(int action) {
+    if (const auto* tile = findTile(action)) return tile->label;
+    for (const auto& item : kTrayCommands) if (item.action == action) return item.label;
+    if (action == Open) return L"打开 BloodSnap";
+    if (action == Translation) return L"翻译工作区";
+    return L"诊断信息";
+}
+
 void trayMenu() {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, Open, L"打开 BloodSnap");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    for (const auto& c : kTrayCommands) {
-        std::wstring title = c.label;
-        if (const auto* hk = binding(c.action)) {
-            title += L"\t" + hk->label();
-            if (!hk->registered) title += L"（不可用）";
+    auto append = [&](int action, const wchar_t* label) {
+        std::wstring title = label;
+        if (const auto* hk = binding(action); hk && hk->binding.key) {
+            title += L"\t" + hk->binding.label();
+            if (hk->unavailable()) title += L"（不可用）";
         }
-        AppendMenuW(menu, MF_STRING, c.action, title.c_str());
-    }
+        AppendMenuW(menu, MF_STRING, action, title.c_str());
+    };
+    append(Open, shortcutName(Open));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, History, L"识字历史");
-    AppendMenuW(menu, MF_STRING, Translation, L"翻译工作区");
-    AppendMenuW(menu, MF_STRING, Diagnostics, L"诊断信息");
-    AppendMenuW(menu, MF_STRING, Collage, L"拼图工作室");
-    AppendMenuW(menu, MF_STRING, Settings, L"设置");
+    for (const auto& c : kTrayCommands) append(c.action, c.label);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    for (auto action : {History, Translation, Diagnostics, Collage, Settings}) append(action, shortcutName(action));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Quit, L"退出 BloodSnap");
     POINT pt;
@@ -1029,62 +1051,11 @@ void refreshShortcuts(HWND window) {
     for (const auto& tile : kLauncherTiles) {
         const auto* hk = binding(tile.action);
         if (!hk) continue;
-        std::wstring text = std::wstring(tile.label) + L"  " + hk->label();
-        if (!hk->registered) text += L" 不可用";
+        std::wstring text = std::wstring(tile.label) + L"  " + hk->binding.label();
+        if (hk->unavailable()) text += L" 不可用";
         SetDlgItemTextW(window, tile.action, text.c_str());
     }
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
-}
-
-void showShortcutMenu(HWND window, HWND button, int only = -1) {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    if (only < 0 && unavailableCount()) {
-        AppendMenuW(menu, MF_STRING, 1, L"重试不可用的快捷键");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    }
-    constexpr int options = std::size(Hotkey::choices);
-    for (size_t i = 0; i < std::size(hotkeys); ++i) {
-        if (only >= 0 && int(i) != only) continue;
-        const auto& hk = hotkeys[i];
-        HMENU choices = only < 0 ? CreatePopupMenu() : menu;
-        if (!choices) continue;
-        for (int j = 0; j < options; ++j) {
-            UINT mods = Hotkey::choices[j];
-            std::wstring name = hk.label(mods);
-            if (mods == hk.original) name += L"  默认";
-            if (mods == hk.mods && !hk.registered) name += L"（重试）";
-            const bool used = std::any_of(std::begin(hotkeys), std::end(hotkeys), [&](const Hotkey& other) {
-                return other.action != hk.action && other.key == hk.key && other.mods == mods;
-            });
-            AppendMenuW(choices, MF_STRING | (used ? MF_GRAYED : 0) | (hk.mods == mods ? MF_CHECKED : 0),
-                        2 + i * options + j, name.c_str());
-        }
-        if (only >= 0) break;
-        const auto* tile = findTile(hk.action);
-        std::wstring label = tile ? tile->label : L"延时截图";
-        label += L"\t" + hk.label();
-        if (!hk.registered) label += L"  不可用";
-        if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(choices), label.c_str())) DestroyMenu(choices);
-    }
-    RECT anchor{};
-    GetWindowRect(button, &anchor);
-    int selection = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
-                                   anchor.right, anchor.bottom, 0, window, nullptr);
-    DestroyMenu(menu);
-    if (!selection || !IsWindow(window) || !IsWindow(home)) return;
-    if (selection == 1) {
-        for (auto& hk : hotkeys) hk.retry(home);
-        if (unavailableCount()) error(L"部分组合仍然不可用。请在快捷键菜单中为相应操作选择其他组合。");
-    } else {
-        const int index = selection - 2;
-        if (index < 0 || index / options >= int(std::size(hotkeys))) return;
-        auto& hk = hotkeys[index / options];
-        auto result = hk.change(home, Hotkey::choices[index % options]);
-        if (result == Hotkey::Result::Unavailable) error(L"此组合不可用，请选择其他快捷键。原设置未改变。");
-        if (result == Hotkey::Result::SaveFailed) error(L"无法保存快捷键，已保留原设置。");
-    }
-    refreshShortcuts(home);
 }
 
 static_assert(std::size(kLauncherTiles) == std::size(bsui::launcherSlots));
@@ -1183,12 +1154,14 @@ void drawActionTile(HDC target, const RECT& inParent, UINT dpi, UINT state, cons
         ui::strokeRoundedRect(g, card, 14, ui::gpColor(highlight ? tile.iconColor : RGB(222, 228, 235)),
                               focused ? 1.6f : 1.f);
         ui::drawIconBadge(g, Gdiplus::RectF(14, 11, 31, 31), 9, tile.badgeBg, tile.icon, tile.iconColor, 0.69f);
-        if (shortcut) {
+        if (shortcut && shortcut->binding.key) {
             const bool available = shortcut->registered;
-            const float w = (shortcut->mods == MOD_ALT ? 46.f : 83.f);
+            const auto label = shortcut->binding.label();
+            const float w = std::clamp(14.f + 6.6f * label.size(), 46.f, width - 62.f);
+            const float size = std::clamp((w - 6.f) * 1.8f / label.size(), 9.f, 12.f);
             Gdiplus::RectF pill(width - w - 13, 15, w, 22);
             ui::fillRoundedRect(g, pill, 6, available ? Gdiplus::Color(13, 51, 74, 110) : Gdiplus::Color(255, 240, 217));
-            ui::drawTextGdip(g, pill, shortcut->label().c_str(), 96, 12, false,
+            ui::drawTextGdip(g, pill, label.c_str(), 96, size, false,
                              available ? Gdiplus::Color(82, 97, 119) : Gdiplus::Color(150, 79, 6),
                              Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter, ui::latinFontFamily());
         }
@@ -1228,7 +1201,7 @@ bool renderHomePreview(HDC dc, int dpi) {
         if (r.left < 0 || r.top < 0 || r.right > client.right || r.bottom > client.bottom) return false;
         const auto& tile = kLauncherTiles[i];
         const auto* hk = binding(tile.action);
-        Hotkey sample = hk ? *hk : Hotkey{0, 0, 0};
+        Hotkey sample = hk ? *hk : Hotkey{0, {}};
         sample.registered = !conflicts || (tile.action != Region && tile.action != Record);
         drawActionTile(dc, r, dpi, 0, tile, hk ? &sample : nullptr, true);
     }
@@ -1314,13 +1287,14 @@ LRESULT CALLBACK homeProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_HOTKEY:
         for (const auto& hk : hotkeys) {
-            if (hk.registered && hk.id(hk.mods) == static_cast<int>(wp)) { invoke(hk.action); break; }
+            if (hk.registered && hk.binding.id() == static_cast<int>(wp) &&
+                hk.binding.key == HIWORD(lp) && hk.binding.mods == LOWORD(lp)) { invoke(hk.action); break; }
         }
         return 0;
 
     case WM_COMMAND:
         if (LOWORD(wp) == IDCANCEL) SendMessageW(window, WM_CLOSE, 0, 0);
-        else if (LOWORD(wp) == manageHotkeys && phase == Phase::Ready) showShortcutMenu(window, GetDlgItem(window, manageHotkeys));
+        else if (LOWORD(wp) == manageHotkeys && phase == Phase::Ready) showShortcutSettings(window);
         else if (LOWORD(wp) >= Region && LOWORD(wp) <= Settings) invoke(LOWORD(wp));
         return 0;
 
@@ -1355,16 +1329,19 @@ LRESULT CALLBACK homeProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
 std::wstring shortcutDescription(int index, bool preview) {
     if (index < 0 || index >= int(std::size(hotkeys))) return {};
     const auto& hk = hotkeys[index];
-    const auto* tile = findTile(hk.action);
-    std::wstring result = tile ? tile->label : L"延时截图";
-    result += L"\t" + hk.label();
-    if (preview ? (hk.action == Region || hk.action == Record) : !hk.registered) result += L"  ·  不可用";
+    std::wstring result = shortcutName(hk.action);
+    result += L"\t";
+    result += hk.binding.key ? hk.binding.label() : L"未设置";
+    if (preview ? (hk.action == Region || hk.action == Record) : hk.unavailable()) result += L"  ·  不可用";
     return result;
 }
 
 void manageShortcuts(HWND window, HWND button, int index) {
-    if (index >= 0 && index < int(std::size(hotkeys)) && phase == Phase::Ready)
-        showShortcutMenu(window, button, index);
+    if (index < 0 || index >= int(std::size(hotkeys)) || phase != Phase::Ready) return;
+    bloodsnap::launcher::ShortcutRecorder recorder{window,home,hotkeys[index],hotkeys,std::size(hotkeys),shortcutName};
+    recorder.run();
+    if (IsWindow(button)) SetFocus(button);
+    if (IsWindow(home)) refreshShortcuts(home);
 }
 
 bool saveSelection(HWND owner, HBITMAP bitmap, const std::wstring& folder, bool ask) {
@@ -1398,7 +1375,10 @@ bool deliver(HWND owner, HBITMAP cropped, CaptureAction action) {
     if (!cropped) return false;
     switch (action) {
     case CaptureAction::Copy:
-        if (!copyToClipboard(cropped)) return false;
+        if (!copyToClipboard(cropped)) {
+            MessageBoxW(owner,L"无法写入剪贴板，请重试或另存为 PNG。",L"BloodSnap",MB_ICONWARNING);
+            return false;
+        }
         rememberImage(cropped);
         previewCopy(cropped);
         return true;
@@ -1412,7 +1392,6 @@ bool deliver(HWND owner, HBITMAP cropped, CaptureAction action) {
         showFormula(home, cropped);
         return true;
     default:
-        (void)owner;
         return false;
     }
 }

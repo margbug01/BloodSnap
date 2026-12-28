@@ -64,7 +64,8 @@ struct LongshotPanel {
         const wchar_t* status = shot.length() ? dimensions : zh ? L"滚动以拼接" : L"Scroll to stitch";
         if (obstructed) status = zh ? L"请将预览拖到选区外" : L"Move preview outside selection";
         else if (lastAdded == -2) status = zh ? L"已达限制，请保存" : L"Limit reached. Save now.";
-        else if (lastAdded < 0) status = zh ? L"重叠不足，请回滚" : L"Scroll back to restore overlap";
+        else if (lastAdded == -3) status = zh ? L"画面读取失败，正在重试" : L"Retrying frame capture";
+        else if (lastAdded < 0) status = zh ? L"未能对齐，请稍微回滚" : L"Scroll back a little to realign";
         text(box(0), status, 14, obstructed || lastAdded < 0 ? RGB(205,99,0) : ui::colors::TextPrimary, true);
         const wchar_t* hint = (hover == Horizontal || hover == Vertical) ?
             (zh ? L"切换方向会重新开始拼接" : L"Changing direction restarts capture") :

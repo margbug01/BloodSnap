@@ -1,6 +1,7 @@
 // Exercise the production editor with a synthetic desktop. Inspect the back buffer
 // synchronously after each input so a one-event repaint delay fails the test.
 #include "ui_theme.h"
+#include <commdlg.h>
 #include <cassert>
 #include <cstdio>
 #include <chrono>
@@ -39,6 +40,13 @@ static int choose(HMENU menu, UINT flags, int, int, HWND, TPMPARAMS*) {
 }
 // Drive the hover timer deterministically without sleeping in the paint tests.
 static ULONGLONG testTick = 10000;
+static bool acceptColor = false;
+static BOOL chooseColor(CHOOSECOLORW* color) {
+    assert(color->hwndOwner==target && color->lpCustColors && (color->Flags & CC_RGBINIT));
+    color->rgbResult = RGB(21,59,107);
+    return acceptColor;
+}
+#define ChooseColorW chooseColor
 #define GetTickCount64() testTick
 #define TrackPopupMenuEx choose
 #define InvalidateRect invalidate
@@ -50,6 +58,7 @@ static ULONGLONG testTick = 10000;
 #undef UpdateWindow
 #undef TrackPopupMenuEx
 #undef GetTickCount64
+#undef ChooseColorW
 
 static void advanceHover(HWND w, UINT ms) {
     testTick += ms;
@@ -74,7 +83,11 @@ static BOOL present(HWND w) {
 CapturePrefs capturePrefs;
 bool saveCapturePrefs(const CapturePrefs&) { return true; }
 bool saveSelection(HWND, HBITMAP, const std::wstring&, bool) { return false; }
-bool deliver(HWND, HBITMAP, CaptureAction) { return false; }
+static int copyAttempts = 0;
+bool deliver(HWND, HBITMAP bitmap, CaptureAction action) {
+    assert(bitmap && action == CaptureAction::Copy);
+    return ++copyAttempts == 2;
+}
 
 static POINT center(RECT r) { return {(r.left + r.right) / 2, (r.top + r.bottom) / 2}; }
 
@@ -99,6 +112,65 @@ static void checkFrame(HWND w, Editor& e) {
         std::abort();
     }
 }
+static void adjustSelection(HWND w, Editor& e, UINT dpi) {
+    const RECT initial{200,160,540,340};
+    auto reset = [&] {
+        e.dpi = dpi;
+        e.phase = Phase::Ready;
+        e.action = CaptureAction::None;
+        e.tool = Command::Select;
+        e.selection = initial;
+        e.pills = {}; e.bar = {}; e.stylebar = {};
+        invalidate(w, nullptr, FALSE);
+    };
+    auto send = [&](UINT msg, POINT pt) {
+        SendMessageW(w, msg, msg == WM_LBUTTONUP ? 0 : MK_LBUTTON, MAKELPARAM(pt.x,pt.y));
+        assert(IsRectEmpty(&pending));
+    };
+    for (int i=0; i<8; ++i) {
+        reset();
+        auto pts = e.handles();
+        POINT start{pts[i].x+2,pts[i].y+2}, anchor = pts[(i+4)%8];
+        send(WM_LBUTTONDOWN,start);
+        assert(e.handleIndex==i && EqualRect(&e.selection,&initial));
+        send(WM_MOUSEMOVE,{anchor.x+2,anchor.y+2});
+        assert(!IsRectEmpty(&e.selection));
+        checkFrame(w,e);
+        const LONG x = pts[i].x<anchor.x ? 640 : 100, y = pts[i].y<anchor.y ? 440 : 60;
+        send(WM_MOUSEMOVE,{x+2,start.y});
+        assert(e.selection.top==initial.top && e.selection.bottom==initial.bottom);
+        send(WM_MOUSEMOVE,{x+2,y+2});
+        RECT want = initial;
+        if (pts[i].x!=anchor.x) { want.left=std::min(anchor.x,x); want.right=std::max(anchor.x,x); }
+        if (pts[i].y!=anchor.y) { want.top=std::min(anchor.y,y); want.bottom=std::max(anchor.y,y); }
+        assert(EqualRect(&e.selection,&want));
+        checkFrame(w,e);
+        send(WM_MOUSEMOVE,start);
+        assert(EqualRect(&e.selection,&initial));
+        send(WM_LBUTTONUP,start);
+        assert(e.phase==Phase::Ready && e.handleIndex==-1);
+        checkFrame(w,e);
+    }
+    for (LONG x : {100,370,720}) for (LONG y : {40,250,500}) {
+        reset();
+        send(WM_LBUTTONDOWN,{x,y});
+        RECT want{std::min(x,200L),std::min(y,160L),std::max(x+1,540L),std::max(y+1,340L)};
+        assert(EqualRect(&e.selection,&want));
+        send(WM_LBUTTONUP,{x,y});
+        assert(EqualRect(&e.selection,&want));
+        checkFrame(w,e);
+    }
+    reset();
+    send(WM_LBUTTONDOWN,{720,250});
+    send(WM_LBUTTONUP,{100,200});
+    assert(e.selection.left==101 && e.selection.right==200 && e.selection.top==160 && e.selection.bottom==340);
+    reset();
+    send(WM_LBUTTONDOWN,{370,250});
+    send(WM_LBUTTONUP,{0,639});
+    assert(e.selection.left==0 && e.selection.right==340 && e.selection.top==460 && e.selection.bottom==640);
+    invalidate(w, nullptr, FALSE);
+}
+
 static void exercise(HWND w, Editor& e, UINT dpi) {
     e.dpi = dpi;
     e.barMonitor = e.bounds;
@@ -177,12 +249,26 @@ static void exercise(HWND w, Editor& e, UINT dpi) {
     assert(e.marks.back().thickness == 3 && pixel(367, 190) == RGB(255, 255, 255));
     click(center(e.bar.slots[slot(Command::Undo)]));
     assert(pixel(360, 190) == kPalette[0]);
+    auto savedUndo = e.undo.size(), savedRedo = e.redo.size();
+    click({800,190});
+    assert(e.selection.left==60 && e.selection.right==801 && e.tool==Command::Box);
+    assert(e.undo.size()==savedUndo && e.redo.size()==savedRedo && e.marks.size()==1);
+    checkFrame(w,e);
     click(center(e.bar.slots[slot(Command::Redo)]));
     assert(pixel(360, 190) == kPalette[4]);
     click(center(e.bar.slots[slot(Command::Redo)]));
     assert(e.marks.back().thickness == 18);
     SendMessageW(w, WM_KEYDOWN, 'S', 0); // Synthetic save returns false, as on cancellation.
     assert(e.phase == Phase::Ready && e.marks.size() == 1);
+    copyAttempts = 0;
+    auto selection = e.selection;
+    click(center(e.bar.slots[slot(Command::Copy)]));
+    assert(copyAttempts == 1 && e.phase == Phase::Ready && e.action == CaptureAction::None);
+    assert(e.marks.size() == 1 && EqualRect(&selection, &e.selection));
+    SendMessageW(w, WM_KEYDOWN, VK_RETURN, 0);
+    assert(copyAttempts == 2 && e.phase == Phase::Done && e.action == CaptureAction::Copy);
+    e.phase = Phase::Ready;
+    e.action = CaptureAction::None;
     for (int n = 0; n < 3; ++n) click(center(e.bar.slots[slot(Command::Undo)]));
     assert(e.marks.empty());
     click(center(e.bar.slots[slot(Command::Brush)]));
@@ -208,6 +294,171 @@ static void exercise(HWND w, Editor& e, UINT dpi) {
         click(center(e.bar.slots[slot(cmd)]));
         assert(e.phase == Phase::Done && e.action == out);
     }
+}
+
+static void fillRectangles(HWND w, Editor& e, UINT dpi) {
+    e.phase = Phase::Ready;
+    e.action = CaptureAction::None;
+    e.dpi = dpi;
+    e.tool = Command::Select;
+    e.selection = {40,40,900,350};
+    e.barMonitor = e.bounds;
+    e.bar.layout(dpi, 940);
+    e.bar.move(10,370,e.bounds);
+    e.marks.clear(); e.undo.clear(); e.redo.clear();
+    e.inkColor = kPalette[0];
+    invalidate(w,nullptr,FALSE);
+    auto send = [&](UINT msg, int x, int y) {
+        SendMessageW(w,msg,msg==WM_LBUTTONUP?0:MK_LBUTTON,MAKELPARAM(x,y));
+    };
+    auto clickStyle = [&](StyleItem::Kind kind, int value) {
+        for (auto item : e.styleItems) {
+            if (item.kind!=kind || item.value!=value) continue;
+            POINT p=center(item.rect);
+            send(WM_LBUTTONDOWN,p.x,p.y);
+            send(WM_LBUTTONUP,p.x,p.y);
+            checkFrame(w,e);
+            return;
+        }
+        std::abort();
+    };
+    auto pixel = [&](int x,int y) { return GetPixel(e.backbuf->dc,x,y); };
+    SendMessageW(w,WM_KEYDOWN,'R',0);
+    assert(e.tool==Command::Box && !e.fillBox);
+    clickStyle(StyleItem::Kind::BoxMode,1);
+    assert(e.solidBox() && IsRectEmpty(&e.slider));
+    send(WM_LBUTTONDOWN,420,260);
+    send(WM_MOUSEMOVE,120,130);
+    assert(pixel(121,131)==RGB(0,0,0));
+    send(WM_MOUSEMOVE,180,160);
+    assert(pixel(121,131)==RGB(255,255,255));
+    checkFrame(w,e);
+    send(WM_LBUTTONUP,180,160);
+    assert(e.marks.back().filled && pixel(420,260)==RGB(0,0,0));
+    clickStyle(StyleItem::Kind::Color,4);
+    assert(pixel(300,210)==kPalette[4] && e.inkColor==kPalette[0]);
+    acceptColor=false;
+    clickStyle(StyleItem::Kind::CustomColor,0);
+    assert(e.undo.size()==2 && pixel(300,210)==kPalette[4]);
+    acceptColor=true;
+    clickStyle(StyleItem::Kind::CustomColor,0);
+    assert(pixel(300,210)==RGB(21,59,107));
+    clickStyle(StyleItem::Kind::BoxMode,0);
+    assert(!e.solidBox() && pixel(300,210)==RGB(255,255,255));
+    assert(pixel(300,160)==kPalette[0]);
+    e.command(w,Command::Undo);
+    assert(e.solidBox() && e.marks[0].color==RGB(21,59,107));
+    e.command(w,Command::Redo);
+    assert(!e.solidBox() && e.marks[0].color==kPalette[0]);
+    clickStyle(StyleItem::Kind::BoxMode,1);
+    SendMessageW(w,WM_KEYDOWN,'K',0);
+    assert(e.solidBox() && e.activeColor()==RGB(0,0,0));
+    send(WM_LBUTTONDOWN,525,190);
+    send(WM_LBUTTONUP,575,240);
+    auto crop=e.flatten(); assert(crop);
+    Surface result(e.source,0,0,crop->bitmap);
+    for(int y=159;y<=261;++y) for(int x=179;x<=421;++x) {
+        bool inside=x>=180 && x<=420 && y>=160 && y<=260;
+        assert(GetPixel(result.dc,x-40,y-40)==(inside ? RGB(21,59,107) : RGB(255,255,255)));
+    }
+    assert(GetPixel(result.dc,525-40,190-40)==RGB(0,0,0));
+    assert(GetPixel(result.dc,575-40,240-40)==RGB(0,0,0));
+    SendMessageW(w,WM_KEYDOWN,'R',0);
+    assert(e.tool==Command::Box && !e.solidBox());
+}
+
+static void editText(HWND w, Editor& e, UINT dpi) {
+    e.phase = Phase::Ready;
+    e.action = CaptureAction::None;
+    e.dpi = dpi;
+    e.tool = Command::Label;
+    e.selection = {40,40,900,420};
+    e.barMonitor = e.bounds;
+    e.bar.layout(dpi, 940);
+    e.bar.move(10, 450, e.bounds);
+    e.layoutStyleBar(e.bounds);
+    e.fontSize = 19;
+    e.inkColor = kPalette[0];
+    e.marks.clear(); e.undo.clear(); e.redo.clear();
+    invalidate(w,nullptr,FALSE);
+    const POINT start{128,105};
+    auto press = [&](int x, int y) {
+        SendMessageW(w,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(x,y));
+        assert(e.input && GetFocus()==e.input);
+    };
+    auto replace = [&](const wchar_t* value) {
+        SendMessageW(e.input,EM_REPLACESEL,TRUE,reinterpret_cast<LPARAM>(value));
+    };
+    auto open = [&] {
+        press(start.x+3,start.y+6);
+        assert(e.editingLabel==0);
+        SendMessageW(e.input,WM_LBUTTONUP,0,MAKELPARAM(3,6));
+    };
+    auto finish = [&](bool accept) {
+        e.endLabel(w,accept);
+        assert(!e.input && !e.inputBrush && !e.editingLabel);
+        present(w);
+        checkFrame(w,e);
+    };
+    // Check a real EDIT painting over two different colors, including an
+    // existing annotation in desktop rather than child coordinates.
+    e.marks.push_back({Command::Box,{{start.x,start.y+1},{start.x+12,start.y+3}}, {}, 3, RGB(0,0,0), 19, 1, 1.f, true});
+    e.committed();
+    press(start.x,start.y);
+    RECT rc{}; GetClientRect(e.input,&rc);
+    Surface field(e.source,rc.right,rc.bottom);
+    PatBlt(field.dc,0,0,rc.right,rc.bottom,BLACKNESS);
+    SendMessageW(e.input,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(field.dc),PRF_CLIENT);
+    assert(GetPixel(field.dc,5,2)==RGB(0,0,0));
+    assert(GetPixel(field.dc,21,2)==RGB(255,255,255));
+    finish(false);
+    e.command(w,Command::Undo);
+    assert(e.marks.empty());
+    press(start.x,start.y);
+    const std::wstring original=L"截图文字修改\r\n第二行";
+    replace(original.c_str());
+    assert(SendMessageW(e.input,EM_GETLINECOUNT,0,0)==2);
+    finish(true);
+    assert(e.marks.size()==1 && e.undo.size()==1 && e.redo.empty());
+    assert(!e.labelAt({start.x+e.px(230),start.y+8}));
+    int oldFont=e.marks[0].fontSize;
+    press(530,260); replace(L"later"); finish(true);
+    e.command(w,Command::Select);
+    press(start.x+2,start.y+8);
+    assert(e.tool==Command::Label && e.editingLabel==0 && e.labelText()==original);
+    SendMessageW(e.input,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(oldFont*2,8));
+    SendMessageW(e.input,WM_LBUTTONUP,0,MAKELPARAM(oldFont*2,8));
+    DWORD lo=0,hi=0;
+    SendMessageW(e.input,EM_GETSEL,reinterpret_cast<WPARAM>(&lo),reinterpret_cast<LPARAM>(&hi));
+    assert(lo==0 && hi>lo && hi<original.size());
+    replace(L"更改");
+    auto changed=L"更改"+original.substr(hi);
+    assert(e.labelText()==changed);
+    e.inkColor=kPalette[4]; e.setSize(24); e.updateStyle(w);
+    finish(true);
+    assert(e.marks.size()==2 && e.marks[0].label==changed && e.marks[1].label==L"later");
+    assert(e.marks[0].color==kPalette[4] && e.marks[0].fontSize==e.px(24) && e.undo.size()==3);
+    assert(e.marks[0].points.front().x==start.x && e.marks[0].points.front().y==start.y);
+    e.command(w,Command::Undo);
+    assert(e.marks[0].label==original && e.marks[0].color==kPalette[0] && e.marks[0].fontSize==oldFont);
+    open(); replace(L"discard"); finish(false);
+    assert(e.marks[0].label==original && e.redo.size()==1);
+    e.command(w,Command::Redo);
+    assert(e.marks[0].label==changed && e.marks[0].color==kPalette[4]);
+    open(); finish(true);
+    assert(e.undo.size()==3);
+    open();
+    SendMessageW(e.input,WM_CHAR,1,0); // Ctrl+A
+    replace(L""); finish(true);
+    assert(e.marks.size()==1 && e.marks[0].label==L"later");
+    e.command(w,Command::Undo);
+    assert(e.marks.size()==2 && e.marks[0].label==changed && e.marks[1].label==L"later");
+    e.command(w,Command::Redo);
+    assert(e.marks.size()==1 && e.marks[0].label==L"later");
+    for (int i=0;i<4;++i) e.command(w,Command::Undo);
+    assert(e.marks.empty() && e.undo.empty());
+    for (int i=0;i<4;++i) e.command(w,Command::Redo);
+    assert(e.marks.size()==1 && e.marks[0].label==L"later" && e.redo.empty());
 }
 
 static void detectWindows(HWND w, Editor& e, UINT dpi) {
@@ -529,7 +780,10 @@ int main(int argc, char** argv) {
         target = w;
         invalidate(w, nullptr, FALSE);
         detectWindows(w, editor, dpi);
+        adjustSelection(w, editor, dpi);
         exercise(w, editor, dpi);
+        fillRectangles(w, editor, dpi);
+        editText(w, editor, dpi);
         if (updates) DeleteObject(updates);
         updates = nullptr;
         pending = {};
@@ -537,5 +791,6 @@ int main(int argc, char** argv) {
         DestroyWindow(w);
     }
     Gdiplus::GdiplusShutdown(token);
-    puts("PASS small popups, automatic child/button picking, drawn cards, wheel, stale queries, manual selection, side effects, immediate hover, drag pixels, current style, grouped undo/redo and toolbar routing at four DPIs");
+    puts("PASS small popups, automatic child/button picking, drawn cards, wheel, stale queries, manual selection, eight reversible handles, outside expansion, side effects, immediate hover, drag pixels, current style, solid rectangle colors and export, text selection, image-backed input, in-place edits, grouped undo/redo and toolbar routing at four DPIs");
+    return 0;
 }

@@ -13,5 +13,7 @@ struct CapturePrefs {
 };
 extern CapturePrefs capturePrefs;
 bool saveCapturePrefs(const CapturePrefs& prefs);
+inline constexpr int shortcutPageSize = 9;
+void showShortcutSettings(HWND owner);
 std::wstring shortcutDescription(int index, bool preview = false);
 void manageShortcuts(HWND settingsWindow, HWND button, int index);

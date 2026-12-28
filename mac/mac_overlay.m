@@ -3393,29 +3393,18 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
     }
 
     if (_pinCompletion) return;
-    /* 5. Selection resize/move or start a fresh selection outside */
-    BloodSnapOverlayHandle h = [self hitTestHandles:pt];
-    if (h != BloodSnapHandleNone) {
-        _isDraggingSelection = YES;
-        _activeHandle = h;
-        _dragOrigin = pt;
-        _dragStartRect = _selectionRect;
-    } else {
-        [self pauseSnapAnimation];
-        _hasSelection = NO;
-        [_annotations removeAllObjects];
-        [_undoSteps removeAllObjects]; [_redoSteps removeAllObjects];
-        _annotationsView.selected=nil;
-        _toolbarView.canRedo=NO;
-        _draftAnnotation = nil;
-        _annotationsView.draftAnnotationRef = nil;
-        _nextCounter = 1;
-        _activeTool = BloodSnapOverlayToolSelect;
-        _isDraggingSelection = YES;
-        _activeHandle = BloodSnapHandleNone;
-        _dragOrigin = pt;
-        _selectionRect = NSMakeRect(pt.x, pt.y, 1.0, 1.0);
+    /* An outside press extends the existing crop without changing the ink or history. */
+    _activeHandle = [self hitTestHandles:pt];
+    if (_activeHandle == BloodSnapHandleNone) {
+        NSRect r = _selectionRect;
+        int edge = bs_annotation_handle(NSMinX(r), NSMinY(r), NSMaxX(r), NSMaxY(r), pt.x, pt.y);
+        _activeHandle = (BloodSnapOverlayHandle)(BloodSnapHandleTopLeft + edge);
+        CGFloat pixel = 1.0 / MAX(1.0, self.window.backingScaleFactor);
+        _selectionRect = NSIntersectionRect(self.bounds, NSUnionRect(r, NSMakeRect(pt.x, pt.y, pixel, pixel)));
     }
+    _isDraggingSelection = YES;
+    _dragOrigin = pt;
+    _dragStartRect = _selectionRect;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [_toolbarView setActiveTool:_activeTool];
@@ -3492,39 +3481,13 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
             _hasSelection = YES;
             _selectionRect = [self clampRectToBounds:r];
         }
-    } else if (_activeHandle == BloodSnapHandleBody) {
-        CGFloat dx = pt.x - _dragOrigin.x;
-        CGFloat dy = pt.y - _dragOrigin.y;
-        NSRect r = _dragStartRect;
-        r.origin.x += dx;
-        r.origin.y += dy;
-        if (r.origin.x < 0.0) r.origin.x = 0.0;
-        if (r.origin.y < 0.0) r.origin.y = 0.0;
-        if (NSMaxX(r) > self.bounds.size.width) r.origin.x = self.bounds.size.width - r.size.width;
-        if (NSMaxY(r) > self.bounds.size.height) r.origin.y = self.bounds.size.height - r.size.height;
-        _selectionRect = r;
     } else {
-        CGFloat minX = NSMinX(_dragStartRect);
-        CGFloat minY = NSMinY(_dragStartRect);
-        CGFloat maxX = NSMaxX(_dragStartRect);
-        CGFloat maxY = NSMaxY(_dragStartRect);
-        CGFloat dx = pt.x - _dragOrigin.x;
-        CGFloat dy = pt.y - _dragOrigin.y;
-        const CGFloat minSz = 8.0;
-
-        if (_activeHandle == BloodSnapHandleTopLeft || _activeHandle == BloodSnapHandleLeft || _activeHandle == BloodSnapHandleBottomLeft) {
-            minX = fmin(maxX - minSz, fmax(0.0, minX + dx));
-        }
-        if (_activeHandle == BloodSnapHandleTopRight || _activeHandle == BloodSnapHandleRight || _activeHandle == BloodSnapHandleBottomRight) {
-            maxX = fmax(minX + minSz, fmin(self.bounds.size.width, maxX + dx));
-        }
-        if (_activeHandle == BloodSnapHandleTopLeft || _activeHandle == BloodSnapHandleTop || _activeHandle == BloodSnapHandleTopRight) {
-            minY = fmin(maxY - minSz, fmax(0.0, minY + dy));
-        }
-        if (_activeHandle == BloodSnapHandleBottomLeft || _activeHandle == BloodSnapHandleBottom || _activeHandle == BloodSnapHandleBottomRight) {
-            maxY = fmax(minY + minSz, fmin(self.bounds.size.height, maxY + dy));
-        }
-        _selectionRect = NSMakeRect(minX, minY, maxX - minX, maxY - minY);
+        NSRect r = _dragStartRect;
+        int handle = _activeHandle == BloodSnapHandleBody ? 8 : (int)(_activeHandle - BloodSnapHandleTopLeft);
+        BSInkBox box = bs_annotation_resize(handle, NSMinX(r), NSMinY(r), NSMaxX(r), NSMaxY(r),
+                                            pt.x - _dragOrigin.x, pt.y - _dragOrigin.y,
+                                            NSWidth(self.bounds), NSHeight(self.bounds));
+        _selectionRect = NSMakeRect(box.x, box.y, box.w, box.h);
     }
 
     [CATransaction begin];

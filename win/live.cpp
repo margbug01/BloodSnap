@@ -1,6 +1,7 @@
 #include "audio.h"
 #include "recording_ink.h"
 #include "longshot_panel.h"
+#include "editor_actions.h"
 #include <commdlg.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -9,8 +10,6 @@
 
 extern bool microphoneEnabled, systemAudioEnabled;
 bool saveImage(HWND, HBITMAP);
-bool restoreImage(HBITMAP, bool);
-void rememberImage(HBITMAP);
 
 namespace {
 using namespace bloodsnap::win;
@@ -65,7 +64,7 @@ struct Live : recordBar::Bar {
     HWND window = nullptr, frame = nullptr, target = nullptr, tooltip = nullptr;
     RECT bounds{}, screen{};
     UINT dpi = 96, captureDpi = 96;
-    bool scroll = false, done = false, save = false, copy = false, reselect = false;
+    bool scroll = false, done = false, save = false, reselect = false;
     bool requested = false, busy = false, excluded = false, moved = false, placing = false;
     recordBar::Item pressed = recordBar::None;
     POINT drag{};
@@ -320,10 +319,13 @@ struct Live : recordBar::Bar {
         redraw();
     }
 
+    ULONGLONG nextWheel = 0;
+    int missedFrames = 0;
     void longAction(Panel::Item item) {
-        if (done || !panel.enabled(item)) return;
+        if (done || busy || !panel.enabled(item)) return;
         panel.automatic = item == Panel::Auto;
-        panel.still = 0;
+        panel.still = missedFrames = 0;
+        nextWheel = 0;
         switch (item) {
         case Panel::Vertical: case Panel::Horizontal:
             if (panel.horizontal != (item == Panel::Horizontal)) {
@@ -339,7 +341,15 @@ struct Live : recordBar::Bar {
             panel.lastAdded = 0;
             if (!panel.refresh(dpi)) { error = L"无法生成长截图预览。"; done = true; }
             break;
-        case Panel::Copy: copy = done = true; break;
+        case Panel::Copy: {
+            // Keep the stitched canvas and preview available if the clipboard is busy.
+            busy = true;
+            LiveBitmap result(panel.shot.image());
+            if (result) done = deliver(window,result.get(),CaptureAction::Copy);
+            else MessageBoxW(window,L"无法生成长截图，请重试。",L"BloodSnap",MB_ICONWARNING);
+            busy = false;
+            break;
+        }
         case Panel::Save: save = done = true; break;
         case Panel::Stop: done = true; break;
         default: break;
@@ -348,11 +358,20 @@ struct Live : recordBar::Bar {
     }
     void stitch(HBITMAP frameBitmap) {
         int added = panel.shot.add_frame(frameBitmap);
+        // A partially painted frame must not advance the wheel or end auto mode.
+        if (added == -1 && missedFrames < 2) { ++missedFrames; return; }
+        if (added != -1) missedFrames = 0;
         bool changed = panel.lastAdded != added || added > 0;
         panel.lastAdded = added;
-        panel.still = added ? 0 : panel.still+1;
-        if (added > 0 && !panel.refresh(dpi)) { error = L"无法生成长截图预览。"; done = true; return; }
-        if (panel.automatic) {
+        if (added > 0) {
+            panel.still = 0;
+            if (!panel.refresh(dpi)) { error = L"无法生成长截图预览。"; done = true; return; }
+        }
+        // Sample during smooth scrolling, but leave time for each wheel step to settle.
+        ULONGLONG now = GetTickCount64();
+        if (panel.automatic && (added < 0 || now >= nextWheel)) {
+            if (!added) ++panel.still;
+            nextWheel = now + 220;
             POINT p{(bounds.left+bounds.right)/2,(bounds.top+bounds.bottom)/2};
             if (added < 0 || panel.still >= 4 || !target || WindowFromPoint(p) != target ||
                 !PostMessageW(target,panel.horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL,
@@ -535,7 +554,7 @@ struct Live : recordBar::Bar {
         if (scroll) {
             ui::applyModernWindow(window);
             watching = RegisterRawInputDevices(&mouse,1,sizeof mouse);
-            if (!SetTimer(window,1,220,nullptr)) { error = L"无法启动长截图。"; done = true; }
+            if (!SetTimer(window,1,80,nullptr)) { error = L"无法启动长截图。"; done = true; }
         } else {
             frame = showFrame(owner,bounds,px(3));
             ink.edit = CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|ES_AUTOHSCROLL,
@@ -549,7 +568,8 @@ struct Live : recordBar::Bar {
         }
         WTSRegisterSessionNotification(window,NOTIFY_FOR_THIS_SESSION);
         excluded = exclude(window);
-        ShowWindow(window,scroll ? SW_SHOWNOACTIVATE : SW_SHOW);
+        ShowWindow(window,SW_SHOW);
+        if (scroll) SetFocus(window);
         DwmFlush();
         if (scroll) SendMessageW(window,WM_TIMER,1,0);
         MSG m{};
@@ -601,10 +621,9 @@ bool runCapture(HWND owner, RECT r, bool scroll, bool gif) {
     live.mic = !scroll && !gif && microphoneEnabled;
     live.desktop = !scroll && !gif && systemAudioEnabled;
     live.run(owner);
-    if (scroll && live.error.empty() && (live.save || live.copy)) {
+    if (scroll && live.error.empty() && live.save) {
         LiveBitmap result(live.panel.shot.image());
-        if (!result || !(live.copy ? restoreImage(result.get(),false) : saveImage(owner,result.get()))) live.error = L"长截图输出失败。";
-        else if (live.copy) rememberImage(result.get());
+        if (!result || !saveImage(owner,result.get())) live.error = L"长截图输出失败。";
     } else if (!live.output.empty()) {
         if (live.save && live.error.empty() && !live.audio(true)) live.error = L"录音中断，部分声音可能缺失。";
         live.microphone.stop();
