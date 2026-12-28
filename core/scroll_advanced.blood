@@ -673,14 +673,14 @@ priv fn preview_rows(mut dst: [u8], dst_w: u32, dst_h: u32, src: PixelBuffer, y:
 /// Samples every `step`-th pixel of the continuous canvas from `offset` on into a tightly packed `w`x`h` image.
 pub fn render_rows(mut out: [u8], w: u32, h: u32, c: ScrollPageCanvas, offset: i32, step: u32, horizontal: bool) {
     let middle = c.frame_height / 2u32
-    preview_rows(mut out, w, h, c.low_frame, -offset, 0u32, middle, step, horizontal)
+    preview_rows(mut out, w, h, scroll_canvas_edge(c, false), -offset, 0u32, middle, step, horizontal)
     for strip in c.up_strips {
         preview_rows(mut out, w, h, strip.pixels, strip.y_start - c.low_top - offset, 0u32, strip.height, step, horizontal)
     }
     for strip in c.down_strips {
         preview_rows(mut out, w, h, strip.pixels, strip.y_start - c.low_top - offset, 0u32, strip.height, step, horizontal)
     }
-    preview_rows(mut out, w, h, c.high_frame, c.high_top - c.low_top + middle.to_i32() - offset, middle, c.frame_height - middle, step, horizontal)
+    preview_rows(mut out, w, h, scroll_canvas_edge(c, true), c.high_top - c.low_top + middle.to_i32() - offset, middle, c.frame_height - middle, step, horizontal)
 }
 
 pub fn scroll_live_preview(c: ScrollPageCanvas) -> PixelBuffer {

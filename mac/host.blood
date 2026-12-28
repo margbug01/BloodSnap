@@ -1402,7 +1402,9 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
     }
 
     fn longshot_render(canvas: bloodsnap_core.ScrollPageCanvas, plan: bloodsnap_core.ScrollCapturePlan, preview: bool, status: str) -> bool {
-        MacSys.longshot_render(canvas.low_frame.data, canvas.high_frame.data, canvas.width, canvas.frame_height,
+        let low = bloodsnap_core.scroll_canvas_edge(canvas, false)
+        let high = bloodsnap_core.scroll_canvas_edge(canvas, true)
+        MacSys.longshot_render(low.data, high.data, canvas.width, canvas.frame_height,
             canvas.low_top, canvas.high_top, plan.selection_start_px, plan.total_length_px - plan.selection_end_px,
             if plan.axis is .Horizontal { 1i32 } else { 0i32 }, canvas.scale, if preview { -1i32 } else { 0i32 }, status) == MAC_OK
     }

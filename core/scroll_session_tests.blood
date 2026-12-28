@@ -72,6 +72,63 @@ test "session stitches pages between plain bars exactly, including steps past ha
     }
 }
 
+test "session shows a fixed sidebar and the scrollbar once, then plain background" {
+    let s = scroll_session_new(false)
+    for offset in [0u32, 57, 126, 279, 432] {
+        let frame = page_view(PageView { offset }, false)
+        for y in 40u32..(VIEW_H - 26) {
+            for x in (VIEW_W - 12)..VIEW_W {
+                let thumb = y >= 50 + offset / 4 && y < 90 + offset / 4
+                for channel in 0u64..3u64 { frame[(y * VIEW_W + x).to_u64() * 4u64 + channel] = if thumb { 120u8 } else { 235u8 } }
+            }
+        }
+        assert scroll_session_push(mut s, frame, VIEW_W, VIEW_H) > 0
+    }
+    let height = VIEW_H + 432
+    let out = Vec.filled<u8>(VIEW_W.to_u64() * height.to_u64() * 4u64, 0u8)
+    assert scroll_session_render(s, 1, mut out)
+    let bottom = VIEW_H - 26
+    for y in 40u32..(height - 26) {
+        let side = (y * VIEW_W + 50).to_u64() * 4u64
+        let bar = (y * VIEW_W + VIEW_W - 6).to_u64() * 4u64
+        if y < bottom {
+            let want = page_pixel(50, y, VIEW_H)
+            assert out[side] == want.r && out[side + 2u64] == want.b
+            assert out[bar] == (if y >= 50 && y < 90 { 120u8 } else { 235u8 })
+        } else {
+            assert out[side + 2u64] == out[((bottom + 1) * VIEW_W + 50).to_u64() * 4u64 + 2u64]
+            assert out[bar] == 235u8
+        }
+    }
+}
+
+test "session keeps sparse page content that touches the edges" {
+    // Without a panel, a rare mark at either edge is still part of the page.
+    let s = scroll_session_new(false)
+    for offset in [0u32, 130, 260, 390, 520] {
+        let frame = Vec.filled<u8>(VIEW_W.to_u64() * VIEW_H.to_u64() * 4u64, 255u8)
+        for y in 0u32..VIEW_H { for x in 0u32..VIEW_W { edge_mark(mut frame, x, y, offset) } }
+        assert scroll_session_push(mut s, frame, VIEW_W, VIEW_H) > 0
+    }
+    let height = VIEW_H + 520
+    let out = Vec.filled<u8>(VIEW_W.to_u64() * height.to_u64() * 4u64, 0u8)
+    assert scroll_session_render(s, 1, mut out)
+    let want = Vec.filled<u8>(VIEW_W.to_u64() * height.to_u64() * 4u64, 255u8)
+    for y in 0u32..height { for x in 0u32..VIEW_W { edge_mark(mut want, x, y, 0) } }
+    assert out == want
+}
+
+/// Text in the middle, and a small mark at the left or right edge every 210 rows.
+priv fn edge_mark(mut frame: Vec<u8>, x: u32, y: u32, offset: u32) {
+    let page_y = y + offset
+    let line = page_y / 19
+    let text = page_y % 19 < 12 && x > 110 && x < 400 - line * 53 % 120 && (x / 5 + line * 3) % 7 < 5
+    let row = page_y % 210
+    let left = page_y / 210 % 2 == 0
+    let mark = row >= 90 && row < 104 && (if left { x < 14 } else { x + 14 >= VIEW_W }) && (x + row) % 5 < 3
+    if text || mark { for channel in 0u64..3u64 { frame[(y * VIEW_W + x).to_u64() * 4u64 + channel] = (line * 37 % 150).to_u8() } }
+}
+
 test "session does not stitch back the frame still on screen after undo" {
     let s = scroll_session_new(false)
     for offset in [0u32, 57, 126] { assert show(mut s, PageView { offset }, false) > 0 }

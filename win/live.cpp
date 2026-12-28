@@ -324,7 +324,7 @@ struct Live : recordBar::Bar {
         redraw();
     }
 
-    ULONGLONG nextWheel = 0;
+    ULONGLONG nextWheel = 0, settled = 0;
     int missedFrames = 0;
     void longAction(Panel::Item item) {
         if (done || busy || !panel.enabled(item)) return;
@@ -395,7 +395,7 @@ struct Live : recordBar::Bar {
             return;
         }
         if (panel.obstructed) { panel.obstructed = false; redraw(); }
-        if (scroll && panel.lastAdded == -2) return;
+        if (scroll && (panel.lastAdded == -2 || GetTickCount64() < settled)) return;
         LONGLONG time = scroll ? 0 : LONGLONG(audioClock()-epoch);
         LiveBitmap bitmap(capture_region(bounds));
         if (!bitmap) { error = L"屏幕采集失败。"; done = true; save = running; return; }
@@ -576,7 +576,8 @@ struct Live : recordBar::Bar {
         ShowWindow(window,SW_SHOW);
         if (scroll) SetFocus(window);
         DwmFlush();
-        if (scroll) SendMessageW(window,WM_TIMER,1,0);
+        // The confirmation box and the editor fade out over the page. Sample once they are gone.
+        settled = GetTickCount64()+300;
         MSG m{};
         while (!done) {
             int status = GetMessageW(&m,nullptr,0,0);

@@ -47,6 +47,19 @@ pub struct CanvasStrip {
     pub pixels: PixelBuffer
 }
 
+/// Panels beside the page that stand still while it scrolls, such as a site menu or the scrollbar.
+/// Each shows once, where the capture began. The rest of its columns take their own usual color.
+@derive(Eq)
+priv struct FixedSides {
+    // Columns from the left edge and from the right edge.
+    priv left: u32
+    priv right: u32
+    // Rows between fixed bars at the top and bottom of the frame.
+    priv top: u32
+    priv end: u32
+    priv fill: Vec<u8>
+}
+
 @derive(Eq)
 priv struct CanvasUndoRecord {
     priv was_above: bool
@@ -105,6 +118,7 @@ pub struct ScrollPageCanvas {
     pub up_strips: Vec<CanvasStrip>
     pub down_strips: Vec<CanvasStrip>
     pub page_breaks: Vec<ScrollPageBreak>
+    priv sides: Option<FixedSides>
     priv undo_stack: Vec<CanvasUndoRecord>
 }
 
@@ -312,6 +326,187 @@ priv fn ss_middle_strip(
     CanvasStrip { y_start: upper_top + seam.to_i32(), height: advance, pixels }
 }
 
+/// What the detail in one narrow column of cells did between two frames.
+@derive(Copy)
+priv struct ColumnMotion {
+    // Moved with the page.
+    priv along: u32 = 0
+    // Stayed, although the page says it should have moved.
+    priv still: u32 = 0
+    // Did neither: a video, a hover, the scrollbar.
+    priv other: u32 = 0
+    // Changed where the page brings in rows not seen before.
+    priv fresh: u32 = 0
+    // Which eighths of the height stood still, one bit each.
+    priv heights: u32 = 0
+}
+
+/// Finds fixed panels from two frames `advance` rows apart. `before` carries a panel over a step
+/// that shows too little of it.
+priv fn ss_fixed_sides(upper: PixelBuffer, lower: PixelBuffer, advance: u32, base: PixelBuffer, before: Option<FixedSides>) -> Option<FixedSides> {
+    let w = lower.width
+    let h = lower.height
+    let top = sd_fixed_rows(upper, lower, h / 2, false)
+    let end = h - sd_fixed_rows(upper, lower, h / 2, true)
+    let cell = ss_max_u32(8, w / 240)
+    let cells = w / cell
+    if cells < 8 || end < top + 32 { return .None }
+    let zone_at = w - scroller_zone_width(w)
+    let motion = Vec.filled<ColumnMotion>(cells.to_u64(), ColumnMotion {})
+    let dx = ss_max_u32(1, cell / 4)
+    let dy = ss_max_u32(1, h / 400)
+    let stride = lower.bytes_per_row.to_u64()
+    let y = ss_max_u32(top, 2)
+    while y < end && y + 2 < h {
+        let seen = y + advance < end
+        let x: u32 = 0
+        while x < cells * cell {
+            let at = y.to_u64() * stride + x.to_u64() * 4u64
+            let k = (x / cell).to_u64()
+            let textured = for i in 0u64..3u64 {
+                if lower.data[at - 2u64 * stride + i] != lower.data[at + i] || lower.data[at + 2u64 * stride + i] != lower.data[at + i] { break true }
+            } else { false }
+            if textured || x >= zone_at {
+                // Fixed text is drawn again half a pixel off while a zoomed page scrolls.
+                let still = ss_pixel_between(upper, x, y, lower, at)
+                let follows = seen && sd_pixel_near(upper.data, y.to_u64() * upper.bytes_per_row.to_u64() + advance.to_u64() * upper.bytes_per_row.to_u64() + x.to_u64() * 4u64, lower.data, at)
+                if follows {
+                    if !still { motion[k].along += 1 }
+                } else if seen {
+                    if still {
+                        motion[k].still += 1
+                        motion[k].heights |= 1u32 << ((y - top) * 8 / (end - top))
+                    } else {
+                        motion[k].other += 1
+                    }
+                } else if !still {
+                    motion[k].fresh += 1
+                }
+            }
+            x += dx
+        }
+        y += dy
+    }
+    let samples = (end - top) / dy * (cell / dx)
+    let left = ss_side_width(motion, cell, false, 0, if before is .Some(old) { old.left } else { 0u32 }, samples)
+    let bar = (w - zone_at) / cell
+    let right = ss_side_width(motion, cell, true, bar, if before is .Some(old) { old.right } else { 0u32 }, samples)
+    if right > 0 { right += w - cells * cell }
+    if (left == 0 && right == 0) || (left + right) * 5 > w * 3 { return .None }
+    let fill = if before is .Some(old) { old.fill.clone() } else { ss_column_colors(base, top, end) }
+    // Blank page rows can look like part of a bottom bar once, but not every time.
+    if before is .Some(old) { end = ss_max_u32(end, old.end) }
+    .Some(FixedSides { left, right, top, end, fill })
+}
+
+@overflow(wrap)
+priv fn ss_pixel_between(a: PixelBuffer, x: u32, y: u32, b: PixelBuffer, at: u64) -> bool {
+    let stride = a.bytes_per_row.to_u64()
+    let mid = y.to_u64() * stride + x.to_u64() * 4u64
+    for i in 0u64..3u64 {
+        let v = b.data[at + i].to_i32()
+        let lo = a.data[mid + i].to_i32()
+        let hi = lo
+        for near in [a.data[mid - stride + i].to_i32(), a.data[mid + stride + i].to_i32()] {
+            if near < lo { lo = near }
+            if near > hi { hi = near }
+        }
+        if v < lo - 6 || v > hi + 6 { return false }
+    }
+    true
+}
+
+/// Width of the panel at one edge: up to the last column that stood still, before the first that
+/// belongs to the page. The outer `bar` cells may hold a scrollbar, whose thumb uncovers as much
+/// as it covers. `samples` is the number of pixels looked at in a cell.
+priv fn ss_side_width(motion: Vec<ColumnMotion>, cell: u32, from_right: bool, bar: u32, before: u32, samples: u32) -> u32 {
+    let n = motion.len()
+    let bar_width: u32 = 0
+    let bar_found: u32 = 0
+    let width: u32 = 0
+    let found: u32 = 0
+    let columns: u32 = 0
+    let heights: u32 = 0
+    let free: u32 = 0
+    for i in 0u64..n {
+        let m = motion[if from_right { n - 1u64 - i } else { i }]
+        if i < bar.to_u64() {
+            // Once found, a scrollbar does not turn into page content.
+            if free >= before && m.along * 8 > samples && m.along > (m.still + m.other) * 2 { break }
+            free += cell
+            bar_found += m.still + m.other
+            if m.still + m.other >= 2 { bar_width = free }
+            continue
+        }
+        // The pointer passing over a menu changes a little of it.
+        if m.along >= 3 && m.along * 2 > m.still + m.other { break }
+        if free >= before && ((m.fresh >= 3 && m.still < 3) || (m.other >= 3 && m.other > m.still * 4)) { break }
+        free += cell
+        if m.still >= 2 {
+            width = free
+            found += m.still
+            columns += 1
+            heights |= m.heights
+        }
+    }
+    // The whole frame stands still when nothing in it followed the page.
+    if free == cell * n.to_u32() { return 0 }
+    // Repeated labels at the edge of a table stay in place by chance, but only here and there.
+    // An icon in a toolbar takes up a fraction of the height.
+    if found < 48 || columns < 3 || std.u32.popcount(heights) < 3 { width = if bar_found >= 12 { bar_width } else { 0 } }
+    ss_max_u32(width, ss_min_u32(before, free))
+}
+
+/// The most common color of every column, one row of pixels.
+priv fn ss_column_colors(base: PixelBuffer, top: u32, end: u32) -> Vec<u8> {
+    let out = Vec.filled<u8>(base.width.to_u64() * 4u64, 255u8)
+    let rows = 32u32
+    let color = Vec.filled<u32>(rows.to_u64(), 0u32)
+    for x in 0u32..base.width {
+        let most: u32 = 0
+        for i in 0u32..rows {
+            let y = top + (end - top) * i / rows
+            let at = y.to_u64() * base.bytes_per_row.to_u64() + x.to_u64() * 4u64
+            color[i.to_u64()] = base.data[at].to_u32() | (base.data[at + 1u64].to_u32() << 8) | (base.data[at + 2u64].to_u32() << 16)
+            let same: u32 = 0
+            for j in 0u32..(i + 1) { if color[j.to_u64()] == color[i.to_u64()] { same += 1 } }
+            if same > most {
+                most = same
+                for channel in 0u64..4u64 { out[x.to_u64() * 4u64 + channel] = base.data[at + channel] }
+            }
+        }
+    }
+    out
+}
+
+/// Repaints the panel columns of `rows` rows from `from` on. Row 0 of `dst` is page row `page_top`.
+priv fn ss_cover_sides(mut dst: PixelBuffer, page_top: i32, from: u32, rows: u32, base: PixelBuffer, sides: FixedSides) {
+    let right_at = (dst.width - sides.right).to_u64() * 4u64
+    let left_bytes = sides.left.to_u64() * 4u64
+    let right_bytes = sides.right.to_u64() * 4u64
+    for y in from..(from + rows) {
+        let page = page_top + y.to_i32()
+        let to = y.to_u64() * dst.bytes_per_row.to_u64()
+        if page >= sides.top.to_i32() && page < sides.end.to_i32() {
+            let src = page.to_u64() * base.bytes_per_row.to_u64()
+            dst.data.copy_from_slice(to, base.data, src, left_bytes)
+            dst.data.copy_from_slice(to + right_at, base.data, src + right_at, right_bytes)
+        } else {
+            dst.data.copy_from_slice(to, sides.fill, 0u64, left_bytes)
+            dst.data.copy_from_slice(to + right_at, sides.fill, right_at, right_bytes)
+        }
+    }
+}
+
+/// The first or last frame as exported, with fixed panels covered.
+pub fn scroll_canvas_edge(c: ScrollPageCanvas, last: bool) -> PixelBuffer {
+    let edge = if last { c.high_frame.clone() } else { c.low_frame.clone() }
+    if c.sides is .Some(sides) {
+        ss_cover_sides(mut edge, if last { c.high_top } else { c.low_top }, sides.top, sides.end - sides.top, c.base_frame, sides)
+    }
+    edge
+}
+
 priv fn ss_copy_rows(
     mut out: Vec<u8>,
     out_row: u32,
@@ -484,6 +679,7 @@ pub fn scroll_canvas_new(first_frame: PixelBuffer) -> ScrollPageCanvas {
         up_strips: [],
         down_strips: [],
         page_breaks: [],
+        sides: .None,
         undo_stack: [],
     }
 }
@@ -649,11 +845,17 @@ pub fn scroll_canvas_extend(
     c.sticky_bottom = next_sticky_bottom
 
     if above {
-        c.up_strips.push(ss_middle_strip(frame, rec.prev_edge_frame, new_top, add, c.sticky_top, body_end))
+        c.sides = ss_fixed_sides(frame, rec.prev_edge_frame, add, c.base_frame, c.sides)
+        let strip = ss_middle_strip(frame, rec.prev_edge_frame, new_top, add, c.sticky_top, body_end)
+        if c.sides is .Some(sides) { ss_cover_sides(mut strip.pixels, strip.y_start, 0, add, c.base_frame, sides) }
+        c.up_strips.push(strip)
         c.low_top = new_top
         c.low_reached = false
     } else {
-        c.down_strips.push(ss_middle_strip(rec.prev_edge_frame, frame, c.high_top, add, c.sticky_top, body_end))
+        c.sides = ss_fixed_sides(rec.prev_edge_frame, frame, add, c.base_frame, c.sides)
+        let strip = ss_middle_strip(rec.prev_edge_frame, frame, c.high_top, add, c.sticky_top, body_end)
+        if c.sides is .Some(sides) { ss_cover_sides(mut strip.pixels, strip.y_start, 0, add, c.base_frame, sides) }
+        c.down_strips.push(strip)
         c.high_top = new_top
         c.high_reached = false
     }
@@ -713,6 +915,7 @@ pub fn undo_last_strip(mut c: ScrollPageCanvas) -> bool {
     c.sticky_top = rec.prev_sticky_top
     c.sticky_bottom = rec.prev_sticky_bottom
     c.started = rec.prev_started
+    if !c.started { c.sides = .None }
     c.low_reached = rec.prev_low_reached
     c.high_reached = rec.prev_high_reached
     if rec.was_above {
