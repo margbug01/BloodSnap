@@ -158,8 +158,8 @@ struct Mark {
             int h = clamped.bottom - clamped.top;
             if (w <= 0 || h <= 0) return true;
             if (tool == Command::Blur) {
-                // Same strength as macOS. Blur only the rectangles being repainted.
-                int radius = int(std::lround(std::max(6.0, std::round(4 + thickness * 1.8)) * scale));
+                // Blur only the rectangles being repainted.
+                int radius = int(std::lround(bs_annotation_blur_radius(thickness) * scale));
                 HRGN part = CreateRectRgn(clamped.left - ox, clamped.top - oy, clamped.right - ox, clamped.bottom - oy);
                 HRGN clip = CreateRectRgn(0, 0, 0, 0);
                 if (GetClipRgn(out, clip) == 1) CombineRgn(part, part, clip, RGN_AND);

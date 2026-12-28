@@ -475,7 +475,8 @@ static void blurRedaction(HWND w, Editor& e, UINT dpi) {
     e.thickness = 3;
     // A high-contrast checkerboard with cells about as wide as a letter stroke.
     const int cell = e.px(4);
-    for (int y = 100; y < 290; ++y) for (int x = 80; x < 430; ++x)
+    // It reaches past the blur radius on every side, so the average stays mid gray.
+    for (int y = 0; y < 420; ++y) for (int x = 0; x < 540; ++x)
         SetPixelV(e.source, x, y, (x/cell + y/cell) % 2 ? RGB(0,0,0) : RGB(255,255,255));
     invalidate(w,nullptr,FALSE);
     auto send = [&](UINT msg, int x, int y) {

@@ -1319,6 +1319,10 @@ static BloodSnapOverlayTool bloodsnap_group(BloodSnapOverlayTool tool) {
     }
 }
 
+static CGFloat bloodsnap_redaction_strength(BloodSnapOverlayTool tool, CGFloat width) {
+    return tool == BloodSnapOverlayToolBlur ? bs_annotation_blur_radius(width) : fmax(6, round(4 + width * 1.8));
+}
+
 static BOOL bloodsnap_grouped(int aid) {
     return aid==BLOODSNAP_BAR_TOOL_RECT || aid==BLOODSNAP_BAR_TOOL_PEN || aid==BLOODSNAP_BAR_TOOL_ARROW || aid==BloodSnapOverlayToolText || aid==BLOODSNAP_BAR_TOOL_MOSAIC;
 }
@@ -2201,7 +2205,7 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
         if (!blur && ann.tool != BloodSnapOverlayToolMosaic) continue;
         NSRect r = NSIntersectionRect(bloodsnap_norm_rect(ann.startPt,ann.endPt),self.bounds);
         if (NSIsEmptyRect(r)) continue;
-        CGFloat strength = MAX(6,round(4+ann.strokeWidth*1.8));
+        CGFloat strength = bloodsnap_redaction_strength(ann.tool,ann.strokeWidth);
         NSNumber *key = @(blur ? -strength : strength);
         id image = used[key] ?: _redactionTextures[key] ?: [self previewTextureForStrength:strength blur:blur];
         if (image) used[key] = image;
@@ -3045,7 +3049,7 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
         int kind = ann.tool == BloodSnapOverlayToolMosaic ? BLOODSNAP_CMD_MOSAIC : ann.tool == BloodSnapOverlayToolBlur ? BLOODSNAP_CMD_BLUR : 0;
         if (!kind) continue;
         NSRect rect = NSOffsetRect(bloodsnap_norm_rect(ann.startPt, ann.endPt), -NSMinX(_selectionRect), -NSMinY(_selectionRect));
-        double strength = fmax(6, round(4 + ann.strokeWidth * 1.8));
+        double strength = bloodsnap_redaction_strength(ann.tool, ann.strokeWidth);
         if (!bloodsnap_apply_rgba_effect(ctx, kind, rect, _scale, strength)) {
             CGContextRelease(ctx);
             return NULL;

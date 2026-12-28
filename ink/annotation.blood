@@ -83,6 +83,10 @@ pub fn badge_radius(width: f64) -> f64 { 9.0 + width * 1.4 }
 @export("bs_annotation_highlight_width")
 pub fn highlight_width(width: f64) -> f64 { width * 4.2 + 1.4 }
 
+// People blur names and passwords, so even the thinnest setting has to hide large text.
+@export("bs_annotation_blur_radius")
+pub fn blur_radius(width: f64) -> f64 { 16.0 + width * 2.0 }
+
 @export("bs_annotation_midpoint")
 pub fn midpoint(a: f64, b: f64) -> f64 { (a + b) * 0.5 }
 
@@ -177,7 +181,7 @@ pub fn check_geometry() -> u8 {
     if bounds.x != 6.0 || bounds.y != 8.0 || bounds.w != 10.0 || bounds.h != 14.0 { return 1u8 }
     let head = arrow(0.0, 0.0, 40.0, 0.0, 4.0)
     if head.ax != 22.0 || head.bx != 22.0 || head.ay >= 0.0 || head.by <= 0.0 { return 2u8 }
-    if font_size(3.0) != 19 || badge_radius(5.0) != 16.0 || highlight_width(2.0) < 9.0 { return 3u8 }
+    if font_size(3.0) != 19 || badge_radius(5.0) != 16.0 || highlight_width(2.0) < 9.0 || blur_radius(3.0) != 22.0 { return 3u8 }
     if steps(3.0, 4.0) != 2 || sample(0.0, 6.0, 1, 2) != midpoint(0.0, 6.0) { return 4u8 }
     if tool(68, 1) != 10 || tool(53, 0) != 5 || tool(78, 0) != 8 { return 5u8 }
     if palette(2) != 0xffcc00u32 || dark_text(1.0, 1.0, 1.0) != 1 { return 6u8 }

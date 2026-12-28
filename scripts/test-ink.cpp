@@ -29,6 +29,7 @@ int main() {
     assert(h.ax > 18 && h.bx < 2 && h.ay == 46 && h.by == 46 && h.nx == 10 && std::abs(h.ny - 52.3) < 1e-12);
     assert(bs_annotation_steps(3, 4) == 2 && bs_annotation_sample(9, -3, 1, 2) == 3);
     assert(bs_annotation_badge_radius(5) == 16 && bs_annotation_font_size(3) == 19);
+    assert(bs_annotation_blur_radius(1) == 18 && bs_annotation_blur_radius(3) == 22);
     assert(std::abs(bs_annotation_highlight_width(3) - 14) < 1e-12 && bs_annotation_midpoint(2, 4) == 3);
     assert(bs_annotation_palette(2) == 0xffcc00 && bs_annotation_dark_text(1, .8, 0));
     const int digits[] = {BSInkText, BSInkRect, BSInkEllipse, BSInkArrowTool, BSInkLine,

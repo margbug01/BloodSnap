@@ -77,7 +77,7 @@
     CGContextStrokeEllipseInRect(c,NSInsetRect(thumb,.5,.5));
     NSInteger value=w;
     if (slider.tool==BloodSnapOverlayToolText) value=fmin(64,fmax(12,round(10+3*w)));
-    if (slider.tool==BloodSnapOverlayToolEraser || bloodsnap_group(slider.tool)==BloodSnapOverlayToolMosaic) value=fmax(6,round(4+w*1.8));
+    if (slider.tool==BloodSnapOverlayToolEraser || bloodsnap_group(slider.tool)==BloodSnapOverlayToolMosaic) value=bloodsnap_redaction_strength(slider.tool,w);
     bloodsnap_fx_label(c,@(value).stringValue,NSMakeRect(x+65,0,20,32),[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],bloodsnap_fx_color(dark?0xf2f5fa:0x141923),NSTextAlignmentLeft);
 }
 

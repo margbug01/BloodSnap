@@ -22,6 +22,7 @@ int32_t bs_annotation_dark_text(double r, double g, double b);
 int32_t bs_annotation_font_size(double width);
 double bs_annotation_badge_radius(double width);
 double bs_annotation_highlight_width(double width);
+double bs_annotation_blur_radius(double width);
 double bs_annotation_midpoint(double a, double b);
 int32_t bs_annotation_steps(double dx, double dy);
 double bs_annotation_sample(double start, double end, int32_t i, int32_t count);

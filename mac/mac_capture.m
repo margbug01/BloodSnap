@@ -1299,7 +1299,7 @@ static bool bloodsnap_apply_vimage_blur_roi(
     if (x1 <= x0 || y1 <= y0) return true;
 
     if (radius < 1) radius = 1;
-    if (radius > 48) radius = 48;
+    if (radius > 128) radius = 128;
     uint32_t kernel = (uint32_t)(radius * 2 + 1);
     if ((kernel & 1u) == 0u) kernel += 1u;
 
@@ -1335,7 +1335,7 @@ static bool bloodsnap_apply_vimage_blur_roi(
         if (err == kvImageNoError)
             err = vImageTentConvolve_ARGB8888(&dst_v, &src_v, temp.ptr, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
     } else {
-        // Keep the previous strip until the next convolution has read its shared edge (radius <= 48).
+        // Keep the previous strip until the next convolution has read its shared edge (radius <= strip).
         uint8_t *base = src_v.data;
         for (int pass = 0; pass < 2 && err == kvImageNoError; pass++) {
             uint8_t *pending = NULL;
