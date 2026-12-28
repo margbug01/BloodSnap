@@ -28,6 +28,6 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM p,LPARAM l){
 }
 void showTranslation(HWND owner,const wchar_t *text) {
  if(windowHandle){ShowWindow(windowHandle,SW_SHOWNORMAL);SetForegroundWindow(windowHandle);if(text)SetWindowTextW(sourceEdit,text);return;}
- WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"MySs.Translation";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&c);
- windowHandle=CreateWindowW(c.lpszClassName,L"MySs · 翻译工作区",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,590,390,owner,nullptr,c.hInstance,nullptr); if(text)SetWindowTextW(sourceEdit,text);
+ WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"BloodSnap.Translation";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&c);
+ windowHandle=CreateWindowW(c.lpszClassName,L"BloodSnap · 翻译工作区",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,590,390,owner,nullptr,c.hInstance,nullptr); if(text)SetWindowTextW(sourceEdit,text);
 }

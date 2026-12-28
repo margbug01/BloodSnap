@@ -44,6 +44,6 @@ void historyRecord(const wchar_t *text) { if(enabled && text && *text) entries.i
 void historySetEnabled(bool value) { enabled=value; if(!enabled) entries.clear(); }
 void showHistory(HWND owner) {
     if(listWindow){ShowWindow(listWindow,SW_SHOWNORMAL);SetForegroundWindow(listWindow);return;}
-    WNDCLASSW c{}; c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"MySs.History";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);
-    RegisterClassW(&c); listWindow=CreateWindowW(c.lpszClassName,L"MySs · 历史",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,610,400,owner,nullptr,c.hInstance,nullptr);
+    WNDCLASSW c{}; c.lpfnWndProc=proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"BloodSnap.History";c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);
+    RegisterClassW(&c); listWindow=CreateWindowW(c.lpszClassName,L"BloodSnap · 历史",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,610,400,owner,nullptr,c.hInstance,nullptr);
 }

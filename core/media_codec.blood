@@ -1,6 +1,6 @@
 /// Pure Blood SparseGIF palette/diff engine, MediaClipEditPlan non-destructive timeline,
 /// and CaptureHistoryRing metadata state machine (matching MSnipCore semantics, zero FFI).
-namespace myss_core
+namespace bloodsnap_core
 
 pub const SPARSE_GIF_TABLE_SIZE: u64 = 512
 pub const SPARSE_GIF_MAX_COLORS: u32 = 255

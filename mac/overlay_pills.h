@@ -1,10 +1,10 @@
 #pragma once
 #import "overlay_effects.h"
 
-@interface MyssSidePills : NSView
+@interface BloodSnapSidePills : NSView
 @property(nonatomic,copy) void (^performSlot)(NSInteger, CGFloat, NSEventModifierFlags);
 @end
-@implementation MyssSidePills {
+@implementation BloodSnapSidePills {
     NSInteger _hover;
 }
 - (BOOL)isFlipped { return YES; }
@@ -13,7 +13,7 @@
     if ((self=[super initWithFrame:NSMakeRect(0,0,28,82)])) {
         self.wantsLayer=YES;
         self.layer.zPosition=52;
-        self.layer.shadowColor=myss_fx_color(0x0a1429).CGColor;
+        self.layer.shadowColor=bloodsnap_fx_color(0x0a1429).CGColor;
         self.layer.shadowOpacity=.16;
         self.layer.shadowRadius=7;
         self.layer.shadowOffset=CGSizeMake(0,2);
@@ -50,15 +50,15 @@
     (void)dirty;
     BOOL dark=[[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
     CGContextRef c=NSGraphicsContext.currentContext.CGContext;
-    myss_fx_bar_radius(c,self.bounds,dark,13.5);
+    bloodsnap_fx_bar_radius(c,self.bounds,dark,13.5);
     NSArray *names=@[@"rectangle.roundedtop",@"signature",@"macwindow"];
     for (NSInteger i=0;i<3;i++) {
         CGFloat y=15+26*i;
         if (_hover==i) {
-            CGContextSetFillColorWithColor(c,[myss_fx_color(dark?0xffffff:0x0f1c38) colorWithAlphaComponent:(dark?23:17)/255.].CGColor);
+            CGContextSetFillColorWithColor(c,[bloodsnap_fx_color(dark?0xffffff:0x0f1c38) colorWithAlphaComponent:(dark?23:17)/255.].CGColor);
             CGContextFillEllipseInRect(c,CGRectMake(3,y-11,22,22));
         }
-        myss_draw_ink(c,names[i],i==1?10.4:12,NSFontWeightMedium,NSMakePoint(14,y),[myss_fx_color(dark?0xf2f5fa:0x141923) colorWithAlphaComponent:.96]);
+        bloodsnap_draw_ink(c,names[i],i==1?10.4:12,NSFontWeightMedium,NSMakePoint(14,y),[bloodsnap_fx_color(dark?0xf2f5fa:0x141923) colorWithAlphaComponent:.96]);
     }
 }
 @end

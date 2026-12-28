@@ -1,7 +1,7 @@
 /// Pure Blood wire codecs, OCR strip planner, reading-order formatter, PII redactor,
 /// LiveText layout/selection engine, multi-protocol LLM JSON/SSE helpers, AppConfig,
 /// and Localization (exact MSnipCore compatibility, zero FFI, caps: []).
-namespace myss_core
+namespace bloodsnap_core
 
 // ============================================================================
 // 1. VisionWorkerProtocol (exact wire compatibility with MSnip VisionWorkerProtocol.swift)
@@ -2665,7 +2665,7 @@ pub fn localize(key: str, lang: InterfaceLanguage) -> str {
             "action.cancel" => "取消",
             "action.undo" => "撤销",
             "action.redo" => "重做",
-            "action.quit" => "退出 MySs",
+            "action.quit" => "退出 BloodSnap",
             "status.copied_items" => "已复制 %@ 项",
             "status.saved_to" => "已保存至 %@",
             "status.ocr_lines" => "已识别 %@ 行文字",
@@ -2692,7 +2692,7 @@ pub fn localize(key: str, lang: InterfaceLanguage) -> str {
             "action.cancel" => "取消",
             "action.undo" => "還原",
             "action.redo" => "重做",
-            "action.quit" => "結束 MySs",
+            "action.quit" => "結束 BloodSnap",
             "status.copied_items" => "已複製 %@ 項",
             "status.saved_to" => "已儲存至 %@",
             "status.ocr_lines" => "已辨識 %@ 行文字",
@@ -2719,7 +2719,7 @@ pub fn localize(key: str, lang: InterfaceLanguage) -> str {
             "action.cancel" => "Cancel",
             "action.undo" => "Undo",
             "action.redo" => "Redo",
-            "action.quit" => "Quit MySs",
+            "action.quit" => "Quit BloodSnap",
             "status.copied_items" => "Copied %@ item(s)",
             "status.saved_to" => "Saved to %@",
             "status.ocr_lines" => "Recognized %@ line(s)",

@@ -1,15 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 
-# Installs dist/MySs.app into /Applications/MySs.app for personal use.
+# Installs dist/BloodSnap.app into /Applications/BloodSnap.app for personal use.
 # Usage:
-#   bash scripts/install.sh [--rebuild] [--dest /Applications/MySs.app]
+#   bash scripts/install.sh [--rebuild] [--dest /Applications/BloodSnap.app]
 # Optional env:
-#   Set MYSS_SIGN_IDENTITY with --rebuild to deliberately change the signing identity.
+#   Set BLOODSNAP_SIGN_IDENTITY with --rebuild to deliberately change the signing identity.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REBUILD=0
-DEST="/Applications/MySs.app"
+DEST="/Applications/BloodSnap.app"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -22,7 +22,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: bash scripts/install.sh [--rebuild] [--dest /Applications/MySs.app]"
+            echo "Usage: bash scripts/install.sh [--rebuild] [--dest /Applications/BloodSnap.app]"
             exit 0
             ;;
         *)
@@ -32,9 +32,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-SRC="$ROOT/dist/MySs.app"
+SRC="$ROOT/dist/BloodSnap.app"
 if [ "$REBUILD" -eq 1 ] || [ ! -d "$SRC" ]; then
-    MYSS_INSTALLED_APP="$DEST" bash "$ROOT/scripts/bundle.sh"
+    BLOODSNAP_INSTALLED_APP="$DEST" bash "$ROOT/scripts/bundle.sh"
 fi
 
 if [ ! -d "$SRC" ]; then
@@ -45,14 +45,14 @@ fi
 echo "==> Installing $SRC -> $DEST"
 DEST_PARENT="$(dirname "$DEST")"
 mkdir -p "$DEST_PARENT"
-STAGE="$DEST_PARENT/.MySs.app.staging.$$"
+STAGE="$DEST_PARENT/.BloodSnap.app.staging.$$"
 rm -rf "$STAGE"
 trap 'rm -rf "$STAGE"' EXIT
 ditto "$SRC" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 
 if [ -e "$DEST" ]; then
-    if [ "$REBUILD" -eq 1 ] && [ -n "${MYSS_SIGN_IDENTITY:-}" ]; then
+    if [ "$REBUILD" -eq 1 ] && [ -n "${BLOODSNAP_SIGN_IDENTITY:-}" ]; then
         echo "WARNING: Explicit signing override may reset macOS privacy permissions." >&2
     else
         source "$ROOT/scripts/bundle.sh"

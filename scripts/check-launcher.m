@@ -12,12 +12,12 @@ int main(int argc,char **argv) { @autoreleasepool {
     [NSApplication sharedApplication];
     LauncherTarget *target=[LauncherTarget new];
     for (int i=0;i<100;i++) {
-        __weak MyssLauncher *weak;
+        __weak BloodSnapLauncher *weak;
         @autoreleasepool {
-            myssLauncher=myss_launcher_build(target); weak=myssLauncher;
+            bloodsnapLauncher=bloodsnap_launcher_build(target); weak=bloodsnapLauncher;
             NSView *view=weak.panel.contentView;
             int count=0;
-            for (NSView *v in view.subviews) if ([v isKindOfClass:MyssActionTile.class]) {
+            for (NSView *v in view.subviews) if ([v isKindOfClass:BloodSnapActionTile.class]) {
                 assert(v.accessibilityLabel.length && NSContainsRect(view.bounds,v.frame));
                 for (int j=0;j<count;j++) assert(!NSIntersectsRect(v.frame,launcherTiles[j]));
                 count++;

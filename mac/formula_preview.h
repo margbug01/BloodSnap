@@ -1,6 +1,6 @@
 #pragma once
 // Emit only MathML tags we construct. OCR and provider text is always escaped.
-static NSString *myss_math_group(NSString *s, NSUInteger *cursor, NSUInteger depth, BOOL single) {
+static NSString *bloodsnap_math_group(NSString *s, NSUInteger *cursor, NSUInteger depth, BOOL single) {
     if (depth>32) { *cursor=s.length; return @""; }
     NSMutableString *result=[NSMutableString string];
     NSDictionary *symbols=@{@"sum":@"∑",@"int":@"∫",@"prod":@"∏",@"infty":@"∞",@"times":@"×",@"cdot":@"·",@"pm":@"±",@"leq":@"≤",@"geq":@"≥",@"pi":@"π",@"theta":@"θ",@"alpha":@"α",@"beta":@"β",@"gamma":@"γ",@"Delta":@"Δ",@"partial":@"∂",@"sigma":@"σ",@"lambda":@"λ",@"rightarrow":@"→",@"neq":@"≠"};
@@ -9,16 +9,16 @@ static NSString *myss_math_group(NSString *s, NSUInteger *cursor, NSUInteger dep
         if (c=='}') break;
         if ([[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:c] || c=='$') continue;
         NSString *atom=nil;
-        if (c=='{') atom=myss_math_group(s,cursor,depth+1,NO);
+        if (c=='{') atom=bloodsnap_math_group(s,cursor,depth+1,NO);
         else if (c=='\\') {
             NSUInteger start=*cursor;
             while (*cursor<s.length && [NSCharacterSet.letterCharacterSet characterIsMember:[s characterAtIndex:*cursor]]) (*cursor)++;
             NSString *cmd=[s substringWithRange:NSMakeRange(start,*cursor-start)];
             if ([cmd isEqual:@"frac"] || [cmd isEqual:@"dfrac"]) {
-                NSString *a=myss_math_group(s,cursor,depth+1,YES);
-                NSString *b=myss_math_group(s,cursor,depth+1,YES);
+                NSString *a=bloodsnap_math_group(s,cursor,depth+1,YES);
+                NSString *b=bloodsnap_math_group(s,cursor,depth+1,YES);
                 atom=[NSString stringWithFormat:@"<mfrac>%@%@</mfrac>",a,b];
-            } else if ([cmd isEqual:@"sqrt"]) atom=[NSString stringWithFormat:@"<msqrt>%@</msqrt>",myss_math_group(s,cursor,depth+1,YES)];
+            } else if ([cmd isEqual:@"sqrt"]) atom=[NSString stringWithFormat:@"<msqrt>%@</msqrt>",bloodsnap_math_group(s,cursor,depth+1,YES)];
             else if ([cmd isEqual:@"left"] || [cmd isEqual:@"right"]) continue;
             else atom=[NSString stringWithFormat:@"<mo>%@</mo>",symbols[cmd] ?: cmd];
         } else {
@@ -30,10 +30,10 @@ static NSString *myss_math_group(NSString *s, NSUInteger *cursor, NSUInteger dep
             unichar op=[s characterAtIndex:*cursor];
             if (op!='^' && op!='_') break;
             (*cursor)++;
-            NSString *script=myss_math_group(s,cursor,depth+1,YES);
+            NSString *script=bloodsnap_math_group(s,cursor,depth+1,YES);
             if (*cursor<s.length && [s characterAtIndex:*cursor]==(op=='^'?'_':'^')) {
                 (*cursor)++;
-                NSString *other=myss_math_group(s,cursor,depth+1,YES);
+                NSString *other=bloodsnap_math_group(s,cursor,depth+1,YES);
                 atom=[NSString stringWithFormat:@"<msubsup>%@%@%@</msubsup>",atom,op=='_'?script:other,op=='_'?other:script];
             } else {
                 NSString *tag=op=='^'?@"msup":@"msub";
@@ -45,7 +45,7 @@ static NSString *myss_math_group(NSString *s, NSUInteger *cursor, NSUInteger dep
     }
     return [NSString stringWithFormat:@"<mrow>%@</mrow>",result];
 }
-static NSString *myss_formula_html(NSString *text) {
+static NSString *bloodsnap_formula_html(NSString *text) {
     NSString *markup=@"…";
     if (text.length<=4096) {
         NSString *body=[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -69,7 +69,7 @@ static NSString *myss_formula_html(NSString *text) {
             [table appendString:@"<mtr>"];
             for (NSString *cell in [row componentsSeparatedByString:@"&"]) {
                 NSUInteger cursor=0;
-                [table appendFormat:@"<mtd>%@</mtd>",myss_math_group(cell,&cursor,0,NO)];
+                [table appendFormat:@"<mtd>%@</mtd>",bloodsnap_math_group(cell,&cursor,0,NO)];
             }
             [table appendString:@"</mtr>"];
         }
@@ -77,7 +77,7 @@ static NSString *myss_formula_html(NSString *text) {
     }
     return [NSString stringWithFormat:@"<!doctype html><meta charset=utf-8><meta http-equiv='Content-Security-Policy' content=\"default-src 'none';style-src 'unsafe-inline'\"><style>:root{color-scheme:light dark}math{font-size:24px;padding:14px}</style><math display='block'>%@</math>",markup];
 }
-static NSString *myss_math_text(NSString *plain) {
+static NSString *bloodsnap_math_text(NSString *plain) {
     NSMutableString *text=plain.mutableCopy;
     NSDictionary *replace=@{@"×":@"\\times ",@"÷":@"\\div ",@"π":@"\\pi ",@"²":@"^{2}",@"³":@"^{3}",@"≤":@"\\leq ",@"≥":@"\\geq ",@"∞":@"\\infty ",@"∫":@"\\int ",@"∑":@"\\sum ",@"√":@"\\sqrt ",@"−":@"-"};
     for (NSString *key in replace) [text replaceOccurrencesOfString:key withString:replace[key] options:0 range:NSMakeRange(0,text.length)];

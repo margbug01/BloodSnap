@@ -1,8 +1,10 @@
-# MySs
+# BloodSnap
 
-<img src="Resources/Icon.png" width="104" alt="MySs">
+用 Blood 编写的 macOS 截图、识字与录屏工具。另有 [Windows x64 预览版](win/README.txt)。
 
-[下载与版本记录](https://github.com/margbug01/MySs/releases) · [64 项验收记录](CHECKS.md) · [功能说明](ALIGNMENT.md)
+<img src="Resources/Icon.png" width="104" alt="BloodSnap">
+
+[下载与版本记录](https://github.com/margbug01/BloodSnap/releases) · [64 项验收记录](CHECKS.md) · [功能说明](ALIGNMENT.md)
 
 从菜单栏打开「快捷操作」，或按 ⌥A 截图、⌥F 滚动截屏、⌥E 识字。识字后可在同一窗口校对、翻译、交换语言，或按 ⌘↩ 开始翻译。默认使用 Apple 本机翻译，首次使用可能需要在系统界面确认下载语言包。选择自定义服务或双引擎会把待译文字发至你配置的地址。
 
@@ -22,7 +24,7 @@ Personal noncommercial macOS screenshot, annotation, long-screenshot, screen rec
 
 The Blood workspace contains three packages. The app bundle also includes a small Swift helper for Apple Translation. It requires the macOS 26 SDK at build time and macOS 15 or later for system translation. Language packs may need to be downloaded on first use. The helper exits after each batch. See [feature and memory checks](ALIGNMENT.md) for the verified scope.
 
-- `core/` (`myss_core`, `caps: []`, zero FFI):
+- `core/` (`bloodsnap_core`, `caps: []`, zero FFI):
   - `types.blood`, `geometry.blood`: logical/physical Retina math, 8-handle resize, magnetic snapping, Display P3 to sRGB 3x3 matrix, pixel buffer crop/rotate/flip.
   - `annotation.blood`, `document.blood`: all 12 annotation tools, segmented stroke eraser, 100-step undo/redo stack, 12-`f64` command serializer.
   - `policy.blood`: `AutoSnapPolicy` + `AutoSnapStickyTrail`, `AutomaticCopyPolicy`, `ScrollInputActivity`, 60Hz `ScrollAutoPilot`, `OCRDefaultPresentation`, `HotKeyConflict`, `UpdateCheck`.
@@ -31,7 +33,7 @@ The Blood workspace contains three packages. The app bundle also includes a smal
   - `workspace_models.blood`: `SmartClipboardProjectionManager`, transactional `CredentialStorage` planner, `SettingsDirtyTracker` dirty-field merge, `TranslationPatchLayout`, `SelectionActionBarModels` + `InputReplacementCore`, `ShelfStore`, `VisionModelPrepRecord` (120s cold / 20s warm), cloud translate builders (DeepL / Tencent TC3 / Google / Baidu), OCR table Markdown formatter, and LaTeX HTML preview builder.
   - `media_codec.blood`: `SparseGIF` 255-color palette table and changed-rect differ, `MediaClipEditPlan`, `CaptureHistoryRing`.
   - `protocol.blood`: MSnip-compatible `'MSVW'`/`'MSVR'` `VisionWorkerProtocol` binary codec, `OCRStripPlanner`, `OCRTextFormatter`, PII detector, `LiveTextLayout`, multi-protocol LLM SSE chunk parser, `AppConfig` JSON, localization.
-- `mac/` (`myss_mac`, 7 ARC Objective-C `.m` shims compiled directly by `blood build` via `c_sources`):
+- `mac/` (`bloodsnap_mac`, 7 ARC Objective-C `.m` shims compiled directly by `blood build` via `c_sources`):
   - `mac_app.m`: `NSStatusItem` accessory menu bar, Carbon global hotkeys, thread-safe event inbox, `ToastHUD`, `NSSavePanel`, TCC CDHash check.
   - `mac_capture.m`: `ScreenCaptureKit` capture, `CGWindowList` snap rects, `ImageIO` Display P3/sRGB + `@2x` DPI PNG/JPEG, `NSPasteboard`, `CGContext` + `Accelerate/vImage` Gaussian blur and 12-tool renderer.
   - `mac_overlay.m`: fullscreen `CGShieldingWindowLevel` freeze overlay with 11x11 magnifier and live annotations, plus always-on-top Pin `NSPanel`.
@@ -39,19 +41,19 @@ The Blood workspace contains three packages. The app bundle also includes a smal
   - Each scrolling selection starts a short-lived `--longshot-worker` from the signed app executable. [The worker](mac/longshot_process.h) owns the ScreenCaptureKit stream, floating preview, automatic scrolling and encoding. [The strip store](mac/longshot_store.h) uses anonymous files for image strips and undo frames. It reads bounded windows with `mmap` and writes PNG rows incrementally. The menu process receives a read-only mapping of the encoded PNG and a small thumbnail. The worker exits after stop, copy or save and watches for parent exit.
   - `mac_recording.m`: `SCStream` + `AVAssetWriter` H.264/AAC (`60_000` timescale) + `AVCaptureSession` mic recorder, silent MP4 source for editable GIF recordings, `AVMutableComposition`/`AVAssetExportSession` trim/crop/speed and frame-by-frame MP4-to-GIF export, recording HUD, and `RecordingTrimWindow`.
   - `mac_windows.m`: Dual-pane OCR & custom aspect-fit `LiveTextImageView`, non-persistent LaTeX `WKWebView`, floating `TextTranslateWindow` + `NSURLSessionDataDelegate` streaming SSE, `AVSpeechSynthesizer` TTS + `NLLanguageRecognizer`, `SelectionBubbleController`, extended `AXUIElement` reader (60ms timeout + `AXSecureTextField` guard + `dlsym` `AXTextMarkerRange`), `InputReplacementService`, Collage Studio, Notch-aware Shelf `NSPanel`, six-page Settings window with VoiceOver `NSAccessibility`, HistoryPreview, QuickAccess card, lazy `NSPasteboardItemDataProvider`, `SMAppService` login item, Carbon `CopySymbolicHotKeys` conflict scanner, `malloc_zone_pressure_relief`, and offscreen `--debug-render` UI auditor.
-- `app/` (`myss`, entry `myss.main`):
+- `app/` (`bloodsnap`, entry `bloodsnap.main`):
   - `main.blood`, `vision_host.blood`, `replay.blood`: full GUI runtime, isolated `--vision-worker` host with strip splitting & prep-record caching, `--longshot-replay` oracle, `--debug-render` CLI, `--ocr-file`, and `--self-test`.
 
 ## CLI Modes
 
 ```sh
-MySs                                           # Launch menu-bar app
-MySs --version                                 # Print version, macOS build, ABI info
-MySs --self-test                               # Run full end-to-end verification
-MySs --vision-worker                           # Run isolated MSVW/MSVR stdin/stdout OCR worker
-MySs --ocr-file <image.png>                    # Run isolated Vision OCR on an image file
-MySs --longshot-replay [--self-test|--dir DIR] # Run offline LongShot stitching verifier
-MySs --debug-render <dir> [--lang zh-Hans|zh-Hant|en] # Offscreen UI audit (0/2/3/4/6)
+BloodSnap                                           # Launch menu-bar app
+BloodSnap --version                                 # Print version, macOS build, ABI info
+BloodSnap --self-test                               # Run full end-to-end verification
+BloodSnap --vision-worker                           # Run isolated MSVW/MSVR stdin/stdout OCR worker
+BloodSnap --ocr-file <image.png>                    # Run isolated Vision OCR on an image file
+BloodSnap --longshot-replay [--self-test|--dir DIR] # Run offline LongShot stitching verifier
+BloodSnap --debug-render <dir> [--lang zh-Hans|zh-Hant|en] # Offscreen UI audit (0/2/3/4/6)
 ```
 
 ## Build, Test, Bundle, and Install
@@ -65,6 +67,8 @@ blood test --release
 bash scripts/bundle.sh
 bash scripts/install.sh
 ```
+
+安装包位于 `dist/BloodSnap.app`。从 MySs 升级前先退出旧版。为兼容已有的 macOS 授权和钥匙串，BloodSnap 沿用 `local.myss.app` 和原有的钥匙串服务名。旧版配置和历史仍可读取。
 
 ### Quick Actions layout
 

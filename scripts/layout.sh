@@ -4,7 +4,7 @@ set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 root=$(cd "$(dirname "$0")/.." && pwd)
 revision=7b578a79d1c0926f07a855bf2676998989ed68c4
-work=$(mktemp -d "${TMPDIR:-/tmp}/myss-layout.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-layout.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 if [[ -n ${BLOODUI_DIR:-} ]]; then

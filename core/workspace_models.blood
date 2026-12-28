@@ -3,7 +3,7 @@
 /// SelectionActionBar & InputReplacementCore, Shelf & QuickAccess models,
 /// RowLabelMatcher, VisionWorker lifecycle/timeouts, Cloud translation signing
 /// builders, and OCR Table/Formula layouts.
-namespace myss_core
+namespace bloodsnap_core
 
 // ============================================================================
 // SmartClipboardProjectionManager (frontmost app -> pasteboard representation)
@@ -67,7 +67,7 @@ pub fn plan_clipboard_projection(
     lazy_promise_enabled: bool,
 ) -> ClipboardProjectionDecision {
     let kind = classify_frontmost_bundle(bundle_id)
-    let path = "$temp_dir/myss-clip-$seq.png"
+    let path = "$temp_dir/bloodsnap-clip-$seq.png"
     match kind {
         .Terminal => ClipboardProjectionDecision {
             app_kind: kind,

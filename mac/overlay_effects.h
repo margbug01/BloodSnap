@@ -2,47 +2,47 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
-void myss_detect_sensitive(CGImageRef crop, CGFloat scale, void (^completion)(NSArray<NSValue *> *));
+void bloodsnap_detect_sensitive(CGImageRef crop, CGFloat scale, void (^completion)(NSArray<NSValue *> *));
 
-typedef NS_ENUM(NSInteger, MyssEffectKind) { MyssEffectWatermark, MyssEffectCorner, MyssEffectBackdrop };
-typedef NS_ENUM(NSInteger, MyssMarkStyle) { MyssMarkOff, MyssMarkCorner, MyssMarkTiled };
-@class MyssEffectPanel;
-@interface MyssOverlayEffects : NSObject
+typedef NS_ENUM(NSInteger, BloodSnapEffectKind) { BloodSnapEffectWatermark, BloodSnapEffectCorner, BloodSnapEffectBackdrop };
+typedef NS_ENUM(NSInteger, BloodSnapMarkStyle) { BloodSnapMarkOff, BloodSnapMarkCorner, BloodSnapMarkTiled };
+@class BloodSnapEffectPanel;
+@interface BloodSnapOverlayEffects : NSObject
 @property(nonatomic, copy) void (^changed)(void);
 @property(nonatomic, readonly) BOOL active;
-@property(nonatomic, strong) MyssEffectPanel *panel;
+@property(nonatomic, strong) BloodSnapEffectPanel *panel;
 @property(nonatomic) NSRect pillFrame;
-@property(nonatomic) MyssMarkStyle mark, preferredMark;
+@property(nonatomic) BloodSnapMarkStyle mark, preferredMark;
 @property(nonatomic, copy) NSString *text, *caption;
 @property(nonatomic) BOOL date, english, traditional;
 @property(nonatomic) CGFloat opacity, radiusRatio;
 @property(nonatomic) NSInteger sizeLevel, backdrop, aspect;
-- (void)toggle:(MyssEffectKind)kind inView:(NSView *)view selection:(NSRect)selection;
+- (void)toggle:(BloodSnapEffectKind)kind inView:(NSView *)view selection:(NSRect)selection;
 - (BOOL)dismiss;
 - (void)reset;
 - (CGImageRef)newImage:(CGImageRef)crop scale:(CGFloat)scale CF_RETURNS_RETAINED;
 @end
 
-@interface MyssEffectPanel : NSView <NSTextFieldDelegate>
-@property(nonatomic, weak) MyssOverlayEffects *effects;
-@property(nonatomic) MyssEffectKind kind;
+@interface BloodSnapEffectPanel : NSView <NSTextFieldDelegate>
+@property(nonatomic, weak) BloodSnapOverlayEffects *effects;
+@property(nonatomic) BloodSnapEffectKind kind;
 @property(nonatomic, strong) NSTextField *input;
-- (instancetype)initWithEffects:(MyssOverlayEffects *)effects kind:(MyssEffectKind)kind;
+- (instancetype)initWithEffects:(BloodSnapOverlayEffects *)effects kind:(BloodSnapEffectKind)kind;
 @end
 
-static NSColor *myss_fx_color(unsigned rgb) {
+static NSColor *bloodsnap_fx_color(unsigned rgb) {
     return [NSColor colorWithSRGBRed:(rgb >> 16) / 255. green:(rgb >> 8 & 255) / 255. blue:(rgb & 255) / 255. alpha:1];
 }
 
-static const unsigned myss_gradients[][3] = {
+static const unsigned bloodsnap_gradients[][3] = {
     {0x4338ca,0x7e22ce,0x0ea5e9}, {0xf43f5e,0xf97316,0xfbbf24}, {0x0d9488,0x10b981,0x6ee7b7},
     {0xecf0f6,0xd6deeb,0xc9d3e3}, {0x222734,0x141720,0x0d0f16}
 };
 
-static void myss_fx_gradient(CGContextRef ctx, CGRect r, NSInteger style, BOOL flipped) {
-    const unsigned *colors = myss_gradients[style - 1];
+static void bloodsnap_fx_gradient(CGContextRef ctx, CGRect r, NSInteger style, BOOL flipped) {
+    const unsigned *colors = bloodsnap_gradients[style - 1];
     NSMutableArray *stops = [NSMutableArray array];
-    for (int i = 0; i < 3; i++) [stops addObject:(__bridge id)myss_fx_color(colors[i]).CGColor];
+    for (int i = 0; i < 3; i++) [stops addObject:(__bridge id)bloodsnap_fx_color(colors[i]).CGColor];
     CGColorSpaceRef space = flipped ? NULL : CGBitmapContextGetColorSpace(ctx);
     CGGradientRef gradient = CGGradientCreateWithColors(space, (__bridge CFArrayRef)stops, NULL);
     CGContextDrawLinearGradient(ctx, gradient, CGPointMake(CGRectGetMinX(r), flipped ? CGRectGetMinY(r) : CGRectGetMaxY(r)),
@@ -50,13 +50,13 @@ static void myss_fx_gradient(CGContextRef ctx, CGRect r, NSInteger style, BOOL f
     CGGradientRelease(gradient);
 }
 
-static CTLineRef myss_fx_line(NSString *text, NSFont *font, NSColor *color) {
+static CTLineRef bloodsnap_fx_line(NSString *text, NSFont *font, NSColor *color) {
     NSAttributedString *s = [[NSAttributedString alloc] initWithString:text attributes:@{
         NSFontAttributeName:font, (__bridge NSString *)kCTForegroundColorAttributeName:(__bridge id)color.CGColor}];
     return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)s);
 }
 
-static BOOL myss_fx_dark(CGImageRef image) {
+static BOOL bloodsnap_fx_dark(CGImageRef image) {
     uint8_t pixels[36][4] = {0};
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef c = CGBitmapContextCreate(pixels, 6, 6, 8, 24, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
@@ -71,7 +71,7 @@ static BOOL myss_fx_dark(CGImageRef image) {
 }
 
 // Keep the corner badge inside the arc even for capsule-shaped crops.
-static CGPoint myss_badge_inset(CGFloat w, CGFloat h, CGFloat radius, CGFloat margin, CGFloat height) {
+static CGPoint bloodsnap_badge_inset(CGFloat w, CGFloat h, CGFloat radius, CGFloat margin, CGFloat height) {
     CGFloat ph = MIN(height, MAX(1, h - 2 * margin)), rp = .48 * ph;
     CGFloat diff = radius - margin - rp;
     if (diff <= .5) return CGPointMake(margin, margin);
@@ -85,9 +85,9 @@ static CGPoint myss_badge_inset(CGFloat w, CGFloat h, CGFloat radius, CGFloat ma
     }
 }
 
-static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat w, CGFloat h, CGFloat radius, BOOL dark) {
+static void bloodsnap_fx_watermark(CGContextRef ctx, BloodSnapOverlayEffects *fx, CGFloat w, CGFloat h, CGFloat radius, BOOL dark) {
     NSString *text = [fx.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!text.length) text = @"MySs";
+    if (!text.length) text = @"BloodSnap";
     if (fx.date) {
         NSDateFormatter *format = [NSDateFormatter new];
         format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
@@ -97,7 +97,7 @@ static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat 
     CGFloat ref = MIN(sqrt(w*h), MIN(w,h)*2.2), mul = fx.sizeLevel == 40 ? 1 : .32 * pow(5.8/.32, (fx.sizeLevel-1)/99.);
     CGFloat margin = MAX(4, MIN(round(10*pow(ref/520,.55)), floor(MIN(w,h)*.08)));
     CGFloat alpha = fx.opacity, maxH = MAX(12, h - margin*2);
-    BOOL tiled = fx.mark == MyssMarkTiled;
+    BOOL tiled = fx.mark == BloodSnapMarkTiled;
     CGFloat base = tiled ? 20*sqrt(ref/520) : 13.5*pow(ref/520,.46);
     if (ref > 1600) base *= pow(ref/1600, tiled ? .22 : .25);
     CGFloat cap = tiled ? MAX(10, MIN(260, round(MIN(MAX(w,h)*.24, ref*.30)))) : MAX(7, MIN(200, floor(maxH*.58)));
@@ -107,7 +107,7 @@ static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat 
     CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
     for (int attempt = 0; ; attempt++) {
         CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontEmphasizedSystem, size, NULL);
-        CTLineRef line = myss_fx_line(text, (__bridge NSFont *)font, ink);
+        CTLineRef line = bloodsnap_fx_line(text, (__bridge NSFont *)font, ink);
         CFRelease(font);
         CGFloat asc, desc, tw = CTLineGetTypographicBounds(line, &asc, &desc, NULL);
         if (tiled) {
@@ -132,7 +132,7 @@ static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat 
             if (glyphs.size.height < 1 || glyphs.size.width < 1) glyphs = CGRectMake(0,-desc,tw,asc+desc);
             CGFloat fullW = tw + 2*MAX(4, round(size*.54));
             CGFloat fullH = MAX(12, round(MAX(size*.85,glyphs.size.height)+size*.56)), ph = MIN(fullH,maxH);
-            CGPoint inset = myss_badge_inset(w,h,radius,margin,ph);
+            CGPoint inset = bloodsnap_badge_inset(w,h,radius,margin,ph);
             CGFloat maxW = MAX(16, MIN(w-2*inset.x, floor(w*(.82+.18*MIN(1,MAX(0,(mul-1)/1.5))))));
             if (size > 5 && attempt < 4 && ((fullW > maxW && attempt < 3) || fullH > maxH)) {
                 CGFloat fit = fullW > maxW && attempt < 3 ? (maxW-2)/fullW : maxH/fullH;
@@ -156,10 +156,10 @@ static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat 
     }
 }
 
-@implementation MyssOverlayEffects
+@implementation BloodSnapOverlayEffects
 - (instancetype)init {
     if ((self = [super init])) {
-        _preferredMark = MyssMarkCorner;
+        _preferredMark = BloodSnapMarkCorner;
         _sizeLevel = 40; _opacity = .78; _text = @""; _caption = @"";
     }
     return self;
@@ -167,7 +167,7 @@ static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat 
 - (BOOL)active { return _mark || _backdrop || _radiusRatio > .005; }
 - (void)reset {
     [self dismiss];
-    _mark = MyssMarkOff; _backdrop = 0; _radiusRatio = 0;
+    _mark = BloodSnapMarkOff; _backdrop = 0; _radiusRatio = 0;
     if (_changed) _changed();
 }
 - (BOOL)dismiss {
@@ -178,24 +178,24 @@ static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat 
     if (_changed) _changed();
     return YES;
 }
-- (void)toggle:(MyssEffectKind)kind inView:(NSView *)view selection:(NSRect)selection {
+- (void)toggle:(BloodSnapEffectKind)kind inView:(NSView *)view selection:(NSRect)selection {
     BOOL same = _panel && _panel.kind == kind;
     [self dismiss];
     if (NSApp.currentEvent.type != NSEventTypeScrollWheel && (NSEvent.modifierFlags & NSEventModifierFlagOption)) {
-        if (kind == MyssEffectWatermark) _mark = MyssMarkOff;
-        if (kind == MyssEffectCorner) _radiusRatio = 0;
-        if (kind == MyssEffectBackdrop) _backdrop = 0;
+        if (kind == BloodSnapEffectWatermark) _mark = BloodSnapMarkOff;
+        if (kind == BloodSnapEffectCorner) _radiusRatio = 0;
+        if (kind == BloodSnapEffectBackdrop) _backdrop = 0;
     } else {
         if (same) return;
-        if (kind == MyssEffectWatermark && !_mark) _mark = _preferredMark;
-        if (kind == MyssEffectBackdrop && !_backdrop) _backdrop = 1;
-        _panel = [[MyssEffectPanel alloc] initWithEffects:self kind:kind];
+        if (kind == BloodSnapEffectWatermark && !_mark) _mark = _preferredMark;
+        if (kind == BloodSnapEffectBackdrop && !_backdrop) _backdrop = 1;
+        _panel = [[BloodSnapEffectPanel alloc] initWithEffects:self kind:kind];
         NSSize size = _panel.frame.size;
         CGFloat x = NSMaxX(selection) + 46, y = NSMidY(selection) - size.height/2;
         if (!NSIsEmptyRect(_pillFrame)) {
             x = NSMaxX(_pillFrame) + 8;
             if (x + size.width > NSWidth(view.bounds)-6) x = NSMinX(_pillFrame)-size.width-8;
-            y = NSMinY(_pillFrame) + (kind == MyssEffectCorner ? 15 : 41) - size.height/2;
+            y = NSMinY(_pillFrame) + (kind == BloodSnapEffectCorner ? 15 : 41) - size.height/2;
         } else if (x + size.width > NSWidth(view.bounds)-6) {
             x = NSMinX(selection)-size.width-46;
         }
@@ -227,7 +227,7 @@ static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat 
     CGRect card = CGRectMake(floor((W-w)/2),floor((H-h)/2),w,h);
     CGPathRef path = CGPathCreateWithRoundedRect(card,radius,radius,NULL);
     if (_backdrop) {
-        myss_fx_gradient(ctx,CGRectMake(0,0,W,H),_backdrop,NO);
+        bloodsnap_fx_gradient(ctx,CGRectMake(0,0,W,H),_backdrop,NO);
         CGContextSaveGState(ctx);
         CGContextSetShadowWithColor(ctx,CGSizeMake(0,-10*scale),28*scale,[NSColor colorWithWhite:0 alpha:.36].CGColor);
         CGContextBeginTransparencyLayerWithRect(ctx,card,NULL);
@@ -239,7 +239,7 @@ static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat 
     if (_mark) {
         CGContextTranslateCTM(ctx,card.origin.x,card.origin.y);
         CGContextScaleCTM(ctx,scale,scale);
-        myss_fx_watermark(ctx,self,w/scale,h/scale,radius/scale,myss_fx_dark(crop));
+        bloodsnap_fx_watermark(ctx,self,w/scale,h/scale,radius/scale,bloodsnap_fx_dark(crop));
     }
     CGContextRestoreGState(ctx);
     if (_backdrop) {
@@ -250,7 +250,7 @@ static void myss_fx_watermark(CGContextRef ctx, MyssOverlayEffects *fx, CGFloat 
         NSString *caption = [_caption stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (caption.length) {
             NSColor *color = _backdrop == 4 ? [NSColor colorWithSRGBRed:.12 green:.16 blue:.24 alpha:.56] : [NSColor colorWithWhite:1 alpha:.68];
-            CTLineRef line = myss_fx_line(caption,[NSFont systemFontOfSize:11.5*scale weight:NSFontWeightSemibold],color);
+            CTLineRef line = bloodsnap_fx_line(caption,[NSFont systemFontOfSize:11.5*scale weight:NSFontWeightSemibold],color);
             CGFloat descent, width = CTLineGetTypographicBounds(line,NULL,&descent,NULL);
             CGContextSetTextMatrix(ctx,CGAffineTransformIdentity);
             CGContextSetTextPosition(ctx,MAX(14*scale,W-width-14*scale),10*scale+descent);

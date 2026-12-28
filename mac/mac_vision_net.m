@@ -1,7 +1,7 @@
 /* macOS Vision OCR & Barcode Detection, Audited Ephemeral NSURLSession HTTPS,
  * Apple CommonCrypto SHA-256 / HMAC-SHA256, Security.framework Keychain,
  * System Dictionary (DCSCopyTextDefinition), and AXUIElement Selected Text
- * for MySs (ARC only).
+ * for BloodSnap (ARC only).
  */
 #include "bridge.h"
 
@@ -39,7 +39,7 @@ extern char **environ;
 
 /* ---- Local Helpers ---- */
 
-static NSString *myss_vnet_copy_utf8(const uint8_t *ptr, uint64_t len, uint64_t max_len, bool allow_empty) {
+static NSString *bloodsnap_vnet_copy_utf8(const uint8_t *ptr, uint64_t len, uint64_t max_len, bool allow_empty) {
     if (len == 0u) {
         return allow_empty ? @"" : nil;
     }
@@ -52,7 +52,7 @@ static NSString *myss_vnet_copy_utf8(const uint8_t *ptr, uint64_t len, uint64_t 
     return [[NSString alloc] initWithBytes:ptr length:(NSUInteger)len encoding:NSUTF8StringEncoding];
 }
 
-static NSString *myss_sanitize_tsv_field(NSString *s) {
+static NSString *bloodsnap_sanitize_tsv_field(NSString *s) {
     if (s == nil) return @"";
     NSString *t = [s stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
     t = [t stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
@@ -60,10 +60,10 @@ static NSString *myss_sanitize_tsv_field(NSString *s) {
     return t;
 }
 
-#define MYSS_OCR_MAX_EDGE 2048u
-#define MYSS_VNET_MMAP_THRESHOLD ((size_t)262144u)
+#define BLOODSNAP_OCR_MAX_EDGE 2048u
+#define BLOODSNAP_VNET_MMAP_THRESHOLD ((size_t)262144u)
 
-static CGImageRef myss_vnet_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h, bool fullResolution) {
+static CGImageRef bloodsnap_vnet_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h, bool fullResolution) {
     if (rgba == NULL || w == 0u || h == 0u) return NULL;
     size_t bpr = (size_t)w * 4u;
     size_t total = bpr * (size_t)h;
@@ -84,13 +84,13 @@ static CGImageRef myss_vnet_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, u
         return NULL;
     }
 
-    if (fullResolution || (w <= MYSS_OCR_MAX_EDGE && h <= MYSS_OCR_MAX_EDGE)) {
+    if (fullResolution || (w <= BLOODSNAP_OCR_MAX_EDGE && h <= BLOODSNAP_OCR_MAX_EDGE)) {
         CGColorSpaceRelease(cs);
         return rawImg;
     }
 
     /* Downscale huge 4K/5K captures to <= 2048px long edge (identical accuracy, 3-4x faster). */
-    double ratio = (double)MYSS_OCR_MAX_EDGE / (double)(w > h ? w : h);
+    double ratio = (double)BLOODSNAP_OCR_MAX_EDGE / (double)(w > h ? w : h);
     size_t nw = (size_t)fmax(1.0, llround((double)w * ratio));
     size_t nh = (size_t)fmax(1.0, llround((double)h * ratio));
     CGContextRef ctx = CGBitmapContextCreate(NULL, nw, nh, 8, nw * 4u, cs, bi);
@@ -108,7 +108,7 @@ static CGImageRef myss_vnet_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, u
 
 /* ---- Vision OCR (Revision 3) + Concurrent Barcode Detection ---- */
 
-int32_t myss_mac_vision_ocr_rgba(
+int32_t bloodsnap_mac_vision_ocr_rgba(
     const uint8_t *rgba,
     uint64_t len,
     uint32_t w,
@@ -118,20 +118,20 @@ int32_t myss_mac_vision_ocr_rgba(
     uint64_t *out_len
 ) {
     if (rgba == NULL || w == 0u || h == 0u || out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
 
     uint64_t expected = (uint64_t)w * (uint64_t)h * 4u;
-    if (expected > MYSS_MAC_MAX_BUF_BYTES || len < expected) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (expected > BLOODSNAP_MAC_MAX_BUF_BYTES || len < expected) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
 
     @autoreleasepool {
-        CGImageRef cgImg = myss_vnet_cgimage_from_rgba(rgba, w, h, false);
+        CGImageRef cgImg = bloodsnap_vnet_cgimage_from_rgba(rgba, w, h, false);
         if (cgImg == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         VNRecognizeTextRequest *textReq = [[VNRecognizeTextRequest alloc] init];
@@ -178,7 +178,7 @@ int32_t myss_mac_vision_ocr_rgba(
         CGImageRelease(cgImg);
 
         if (!textOk && !barOk && textReq.results.count == 0 && barcodeReq.results.count == 0) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         NSMutableString *out = [NSMutableString string];
@@ -203,7 +203,7 @@ int32_t myss_mac_vision_ocr_rgba(
             VNRecognizedText *top = [obs topCandidates:1].firstObject;
             if (top == nil || top.string.length == 0) continue;
             CGRect bb = obs.boundingBox;
-            NSString *clean = myss_sanitize_tsv_field(top.string);
+            NSString *clean = bloodsnap_sanitize_tsv_field(top.string);
             [out appendFormat:@"LINE\t%.6f\t%.6f\t%.6f\t%.6f\t%@\n",
                 (double)bb.origin.x, (double)bb.origin.y,
                 (double)bb.size.width, (double)bb.size.height,
@@ -222,46 +222,46 @@ int32_t myss_mac_vision_ocr_rgba(
         for (VNBarcodeObservation *bobs in barResults) {
             NSString *payload = bobs.payloadStringValue;
             if (payload == nil || payload.length == 0) continue;
-            NSString *sym = myss_sanitize_tsv_field(bobs.symbology ?: @"unknown");
-            NSString *cleanPayload = myss_sanitize_tsv_field(payload);
+            NSString *sym = bloodsnap_sanitize_tsv_field(bobs.symbology ?: @"unknown");
+            NSString *cleanPayload = bloodsnap_sanitize_tsv_field(payload);
             CGRect box = bobs.boundingBox;
             [out appendFormat:@"BARCODE\t%@\t%@\t%.6f\t%.6f\t%.6f\t%.6f\n", sym, cleanPayload,
                 box.origin.x, box.origin.y, box.size.width, box.size.height];
         }
 
         if (out.length == 0) {
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
         NSData *utf8 = [out dataUsingEncoding:NSUTF8StringEncoding];
         if (utf8 == nil) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
     }
 }
 
 /* ---- Persistent Warm Vision Worker (--vision-worker --serve) + Non-Blocking Async OCR ---- */
 
-#define MYSS_VW_SERVE_REQ_MAGIC  0x5356534Du /* 'MSVS' */
-#define MYSS_VW_SERVE_RESP_MAGIC 0x5456534Du /* 'MSVT' */
-#define MYSS_VW_IDLE_TIMEOUT_MS  4000
-#define MYSS_VW_REDACT_MAGIC     0x5256534Du /* 'MSVR', scale in hundredths instead of accuracy */
-#define MYSS_VW_MAX_REQ_BYTES    67108864u   /* 64 MiB */
-#define MYSS_VW_MAX_RESP_BYTES   8388608u    /* 8 MiB */
+#define BLOODSNAP_VW_SERVE_REQ_MAGIC  0x5356534Du /* 'MSVS' */
+#define BLOODSNAP_VW_SERVE_RESP_MAGIC 0x5456534Du /* 'MSVT' */
+#define BLOODSNAP_VW_IDLE_TIMEOUT_MS  4000
+#define BLOODSNAP_VW_REDACT_MAGIC     0x5256534Du /* 'MSVR', scale in hundredths instead of accuracy */
+#define BLOODSNAP_VW_MAX_REQ_BYTES    67108864u   /* 64 MiB */
+#define BLOODSNAP_VW_MAX_RESP_BYTES   8388608u    /* 8 MiB */
 
-static uint64_t myss_vnet_monotonic_ms(void) {
+static uint64_t bloodsnap_vnet_monotonic_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-static bool myss_vnet_fd_read_exact(int fd, void *dst, size_t len, int timeout_ms) {
+static bool bloodsnap_vnet_fd_read_exact(int fd, void *dst, size_t len, int timeout_ms) {
     uint8_t *p = (uint8_t *)dst;
     size_t got = 0;
-    uint64_t deadline = (timeout_ms >= 0) ? (myss_vnet_monotonic_ms() + (uint64_t)timeout_ms) : 0u;
+    uint64_t deadline = (timeout_ms >= 0) ? (bloodsnap_vnet_monotonic_ms() + (uint64_t)timeout_ms) : 0u;
     while (got < len) {
         if (timeout_ms >= 0) {
-            uint64_t now = myss_vnet_monotonic_ms();
+            uint64_t now = bloodsnap_vnet_monotonic_ms();
             if (now >= deadline) return false;
             int rem = (int)(deadline - now);
             struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
@@ -283,13 +283,13 @@ static bool myss_vnet_fd_read_exact(int fd, void *dst, size_t len, int timeout_m
     return true;
 }
 
-static bool myss_vnet_fd_write_exact(int fd, const void *src, size_t len, int timeout_ms) {
+static bool bloodsnap_vnet_fd_write_exact(int fd, const void *src, size_t len, int timeout_ms) {
     const uint8_t *p = (const uint8_t *)src;
     size_t sent = 0;
-    uint64_t deadline = (timeout_ms >= 0) ? (myss_vnet_monotonic_ms() + (uint64_t)timeout_ms) : 0u;
+    uint64_t deadline = (timeout_ms >= 0) ? (bloodsnap_vnet_monotonic_ms() + (uint64_t)timeout_ms) : 0u;
     while (sent < len) {
         if (timeout_ms >= 0) {
-            uint64_t now = myss_vnet_monotonic_ms();
+            uint64_t now = bloodsnap_vnet_monotonic_ms();
             if (now >= deadline) return false;
             int rem = (int)(deadline - now);
             struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
@@ -311,10 +311,10 @@ static bool myss_vnet_fd_write_exact(int fd, const void *src, size_t len, int ti
     return true;
 }
 
-static uint8_t *myss_vnet_alloc_buf(size_t n, bool *out_mmap) {
+static uint8_t *bloodsnap_vnet_alloc_buf(size_t n, bool *out_mmap) {
     *out_mmap = false;
     if (n == 0) return NULL;
-    if (n >= MYSS_VNET_MMAP_THRESHOLD) {
+    if (n >= BLOODSNAP_VNET_MMAP_THRESHOLD) {
         void *m = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (m != MAP_FAILED) {
             *out_mmap = true;
@@ -324,7 +324,7 @@ static uint8_t *myss_vnet_alloc_buf(size_t n, bool *out_mmap) {
     return (uint8_t *)malloc(n);
 }
 
-static void myss_vnet_free_buf(uint8_t *p, size_t n, bool is_mmap) {
+static void bloodsnap_vnet_free_buf(uint8_t *p, size_t n, bool is_mmap) {
     if (p == NULL) return;
     if (is_mmap) {
         (void)munmap(p, n);
@@ -333,15 +333,15 @@ static void myss_vnet_free_buf(uint8_t *p, size_t n, bool is_mmap) {
     }
 }
 
-int32_t myss_mac_vision_worker_serve(void) {
+int32_t bloodsnap_mac_vision_worker_serve(void) {
     (void)fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1);
     for (;;) {
         uint32_t hdr[5] = {0};
-        if (!myss_vnet_fd_read_exact(STDIN_FILENO, hdr, sizeof(hdr), MYSS_VW_IDLE_TIMEOUT_MS)) {
+        if (!bloodsnap_vnet_fd_read_exact(STDIN_FILENO, hdr, sizeof(hdr), BLOODSNAP_VW_IDLE_TIMEOUT_MS)) {
             return 0; /* Release Vision models after a short idle period. */
         }
-        bool redact = hdr[0] == MYSS_VW_REDACT_MAGIC;
-        if (!redact && hdr[0] != MYSS_VW_SERVE_REQ_MAGIC) {
+        bool redact = hdr[0] == BLOODSNAP_VW_REDACT_MAGIC;
+        if (!redact && hdr[0] != BLOODSNAP_VW_SERVE_REQ_MAGIC) {
             return 2;
         }
         uint32_t w = hdr[1];
@@ -354,10 +354,10 @@ int32_t myss_mac_vision_worker_serve(void) {
             uint8_t dummy[32u * 32u * 4u];
             memset(dummy, 0xF5, sizeof(dummy));
             uint64_t tok = 0u, tlen = 0u;
-            (void)myss_mac_vision_ocr_rgba(dummy, sizeof(dummy), 32u, 32u, (int32_t)accurate, &tok, &tlen);
-            if (tok != 0u) myss_mac_buf_free(tok);
-            uint32_t resp[3] = { MYSS_VW_SERVE_RESP_MAGIC, 0u, 0u };
-            if (!myss_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000)) {
+            (void)bloodsnap_mac_vision_ocr_rgba(dummy, sizeof(dummy), 32u, 32u, (int32_t)accurate, &tok, &tlen);
+            if (tok != 0u) bloodsnap_mac_buf_free(tok);
+            uint32_t resp[3] = { BLOODSNAP_VW_SERVE_RESP_MAGIC, 0u, 0u };
+            if (!bloodsnap_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000)) {
                 return 0;
             }
             continue;
@@ -365,59 +365,59 @@ int32_t myss_mac_vision_worker_serve(void) {
 
         if (w == 0u || h == 0u || w > 16384u || h > 16384u ||
             (uint64_t)w * (uint64_t)h * 4u != (uint64_t)plen ||
-            plen > MYSS_VW_MAX_REQ_BYTES) {
-            uint32_t resp[3] = { MYSS_VW_SERVE_RESP_MAGIC, 1u, 0u };
-            (void)myss_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000);
+            plen > BLOODSNAP_VW_MAX_REQ_BYTES) {
+            uint32_t resp[3] = { BLOODSNAP_VW_SERVE_RESP_MAGIC, 1u, 0u };
+            (void)bloodsnap_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000);
             return 3;
         }
 
         bool is_mmap = false;
-        uint8_t *rgba = myss_vnet_alloc_buf((size_t)plen, &is_mmap);
+        uint8_t *rgba = bloodsnap_vnet_alloc_buf((size_t)plen, &is_mmap);
         if (rgba == NULL) {
-            uint32_t resp[3] = { MYSS_VW_SERVE_RESP_MAGIC, 2u, 0u };
-            (void)myss_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000);
+            uint32_t resp[3] = { BLOODSNAP_VW_SERVE_RESP_MAGIC, 2u, 0u };
+            (void)bloodsnap_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000);
             return 4;
         }
-        if (!myss_vnet_fd_read_exact(STDIN_FILENO, rgba, (size_t)plen, 10000)) {
-            myss_vnet_free_buf(rgba, (size_t)plen, is_mmap);
+        if (!bloodsnap_vnet_fd_read_exact(STDIN_FILENO, rgba, (size_t)plen, 10000)) {
+            bloodsnap_vnet_free_buf(rgba, (size_t)plen, is_mmap);
             return 0;
         }
 
         if (redact) {
             @autoreleasepool {
-                CGImageRef image = myss_vnet_cgimage_from_rgba(rgba,w,h,true);
-                NSArray *boxes = image ? myss_sensitive_regions(image,MAX(1.,accurate/100.)) : nil;
+                CGImageRef image = bloodsnap_vnet_cgimage_from_rgba(rgba,w,h,true);
+                NSArray *boxes = image ? bloodsnap_sensitive_regions(image,MAX(1.,accurate/100.)) : nil;
                 CGImageRelease(image);
                 NSMutableData *payload = [NSMutableData data];
                 for (NSValue *value in boxes) {
                     CGRect rect = value.rectValue;
                     [payload appendBytes:&rect length:sizeof(rect)];
                 }
-                uint32_t response[] = {MYSS_VW_SERVE_RESP_MAGIC, boxes ? 0u : 1u, (uint32_t)payload.length};
-                bool sent = myss_vnet_fd_write_exact(STDOUT_FILENO,response,sizeof(response),5000) &&
-                    myss_vnet_fd_write_exact(STDOUT_FILENO,payload.bytes,payload.length,5000);
-                if (!sent) { myss_vnet_free_buf(rgba,plen,is_mmap); return 0; }
+                uint32_t response[] = {BLOODSNAP_VW_SERVE_RESP_MAGIC, boxes ? 0u : 1u, (uint32_t)payload.length};
+                bool sent = bloodsnap_vnet_fd_write_exact(STDOUT_FILENO,response,sizeof(response),5000) &&
+                    bloodsnap_vnet_fd_write_exact(STDOUT_FILENO,payload.bytes,payload.length,5000);
+                if (!sent) { bloodsnap_vnet_free_buf(rgba,plen,is_mmap); return 0; }
             }
-            myss_vnet_free_buf(rgba,plen,is_mmap);
+            bloodsnap_vnet_free_buf(rgba,plen,is_mmap);
             continue;
         }
         uint64_t tok = 0u, tlen = 0u;
-        int32_t rc = myss_mac_vision_ocr_rgba(rgba, (uint64_t)plen, w, h, (int32_t)accurate, &tok, &tlen);
-        myss_vnet_free_buf(rgba, (size_t)plen, is_mmap);
+        int32_t rc = bloodsnap_mac_vision_ocr_rgba(rgba, (uint64_t)plen, w, h, (int32_t)accurate, &tok, &tlen);
+        bloodsnap_vnet_free_buf(rgba, (size_t)plen, is_mmap);
 
-        uint32_t out_len = (rc == MYSS_MAC_OK && tlen <= MYSS_VW_MAX_RESP_BYTES) ? (uint32_t)tlen : 0u;
+        uint32_t out_len = (rc == BLOODSNAP_MAC_OK && tlen <= BLOODSNAP_VW_MAX_RESP_BYTES) ? (uint32_t)tlen : 0u;
         uint32_t resp[3] = {
-            MYSS_VW_SERVE_RESP_MAGIC,
-            (rc == MYSS_MAC_OK) ? 0u : 1u,
+            BLOODSNAP_VW_SERVE_RESP_MAGIC,
+            (rc == BLOODSNAP_MAC_OK) ? 0u : 1u,
             out_len,
         };
-        bool wrote = myss_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000);
+        bool wrote = bloodsnap_vnet_fd_write_exact(STDOUT_FILENO, resp, sizeof(resp), 5000);
         if (wrote && out_len > 0u && tok != 0u) {
             uint8_t *tmp = (uint8_t *)malloc(out_len);
             if (tmp != NULL) {
-                uint64_t copied = myss_mac_buf_copy(tok, tmp, out_len);
+                uint64_t copied = bloodsnap_mac_buf_copy(tok, tmp, out_len);
                 if (copied == out_len) {
-                    wrote = myss_vnet_fd_write_exact(STDOUT_FILENO, tmp, out_len, 5000);
+                    wrote = bloodsnap_vnet_fd_write_exact(STDOUT_FILENO, tmp, out_len, 5000);
                 } else {
                     wrote = false;
                 }
@@ -426,7 +426,7 @@ int32_t myss_mac_vision_worker_serve(void) {
                 wrote = false;
             }
         }
-        if (tok != 0u) myss_mac_buf_free(tok);
+        if (tok != 0u) bloodsnap_mac_buf_free(tok);
         if (!wrote) return 0;
     }
 }
@@ -441,20 +441,20 @@ static bool g_vw_warm = false;
 static pthread_mutex_t g_ocr_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static CGImageRef g_last_ocr_cgimage = NULL;
 
-static dispatch_queue_t myss_ocr_serial_queue(void) {
+static dispatch_queue_t bloodsnap_ocr_serial_queue(void) {
     static dispatch_queue_t sQueue = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0
         );
-        sQueue = dispatch_queue_create("local.myss.ocr.worker", attr);
+        sQueue = dispatch_queue_create("local.bloodsnap.ocr.worker", attr);
     });
     return sQueue;
 }
 
-static bool myss_vw_resolve_exe(char *buf, size_t cap) {
-    const char *env = getenv("MYSS_VISION_WORKER_BIN");
+static bool bloodsnap_vw_resolve_exe(char *buf, size_t cap) {
+    const char *env = getenv("BLOODSNAP_VISION_WORKER_BIN");
     if (env != NULL && env[0] != '\0') {
         size_t n = strlen(env);
         if (n < cap) {
@@ -466,16 +466,13 @@ static bool myss_vw_resolve_exe(char *buf, size_t cap) {
     if (_NSGetExecutablePath(buf, &sz) != 0) {
         return false;
     }
-    size_t len = strlen(buf);
-    if (len >= 5u && strcmp(buf + len - 5u, "/MySs") == 0) {
-        return true;
-    }
-    return false;
+    const char *name = strrchr(buf, '/');
+    return name && strcmp(name + 1, "BloodSnap") == 0;
 }
 
 static dispatch_group_t g_vw_exit;
 
-static void myss_vw_close_locked(void) {
+static void bloodsnap_vw_close_locked(void) {
     g_vw_exit = nil;
     if (g_vw_in_fd >= 0) {
         close(g_vw_in_fd);
@@ -502,24 +499,24 @@ static void myss_vw_close_locked(void) {
     g_vw_warm = false;
 }
 
-void myss_mac_vision_worker_shutdown(void) {
+void bloodsnap_mac_vision_worker_shutdown(void) {
     pthread_mutex_lock(&g_vw_mu);
-    myss_vw_close_locked();
+    bloodsnap_vw_close_locked();
     pthread_mutex_unlock(&g_vw_mu);
-    myss_mac_vision_ocr_clear_cached_cgimage();
+    bloodsnap_mac_vision_ocr_clear_cached_cgimage();
 }
 
-static bool myss_vw_spawn_locked(void) {
+static bool bloodsnap_vw_spawn_locked(void) {
     if (g_vw_pid > 0 && g_vw_in_fd >= 0 && g_vw_out_fd >= 0) {
         int st = 0;
         if (waitpid(g_vw_pid, &st, WNOHANG) == 0) {
             return true;
         }
-        myss_vw_close_locked();
+        bloodsnap_vw_close_locked();
     }
 
     char exe[4096];
-    if (!myss_vw_resolve_exe(exe, sizeof(exe))) {
+    if (!bloodsnap_vw_resolve_exe(exe, sizeof(exe))) {
         return false;
     }
 
@@ -575,37 +572,37 @@ static bool myss_vw_spawn_locked(void) {
         int rc;
         do { rc=waitid(P_PID,pid,&info,WEXITED|WNOWAIT); } while (rc<0 && errno==EINTR);
         pthread_mutex_lock(&g_vw_mu);
-        if (g_vw_pid==pid && launched==generation && !rc) myss_vw_close_locked();
+        if (g_vw_pid==pid && launched==generation && !rc) bloodsnap_vw_close_locked();
         pthread_mutex_unlock(&g_vw_mu);
     });
     if (!g_vw_atexit_reg) {
         g_vw_atexit_reg = true;
-        atexit(myss_mac_vision_worker_shutdown);
+        atexit(bloodsnap_mac_vision_worker_shutdown);
     }
     return true;
 }
 
-static NSArray<NSValue *> *myss_request_sensitive_regions(CGImageRef crop, CGFloat scale) {
+static NSArray<NSValue *> *bloodsnap_request_sensitive_regions(CGImageRef crop, CGFloat scale) {
     size_t w=CGImageGetWidth(crop), h=CGImageGetHeight(crop);
     if (!w || !h) return nil;
     // Preserve full resolution for images outside the worker's existing IPC limits.
-    if (w>16384 || h>16384 || w*h*4>MYSS_VW_MAX_REQ_BYTES) return myss_sensitive_regions(crop,scale);
+    if (w>16384 || h>16384 || w*h*4>BLOODSNAP_VW_MAX_REQ_BYTES) return bloodsnap_sensitive_regions(crop,scale);
     CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
     CGContextRef c=CGBitmapContextCreate(NULL,w,h,8,w*4,cs,(CGBitmapInfo)kCGImageAlphaNoneSkipLast|kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(cs);
     if (!c) return nil;
     CGContextDrawImage(c,CGRectMake(0,0,w,h),crop);
-    uint32_t header[]={MYSS_VW_REDACT_MAGIC,(uint32_t)w,(uint32_t)h,(uint32_t)lround(scale*100),(uint32_t)(w*h*4)};
+    uint32_t header[]={BLOODSNAP_VW_REDACT_MAGIC,(uint32_t)w,(uint32_t)h,(uint32_t)lround(scale*100),(uint32_t)(w*h*4)};
     uint32_t reply[3]={0};
     pthread_mutex_lock(&g_vw_mu);
-    bool ok=myss_vw_spawn_locked() && myss_vnet_fd_write_exact(g_vw_in_fd,header,sizeof(header),5000) &&
-        myss_vnet_fd_write_exact(g_vw_in_fd,CGBitmapContextGetData(c),w*h*4,10000);
+    bool ok=bloodsnap_vw_spawn_locked() && bloodsnap_vnet_fd_write_exact(g_vw_in_fd,header,sizeof(header),5000) &&
+        bloodsnap_vnet_fd_write_exact(g_vw_in_fd,CGBitmapContextGetData(c),w*h*4,10000);
     CGContextRelease(c);
-    ok=ok && myss_vnet_fd_read_exact(g_vw_out_fd,reply,sizeof(reply),30000) && reply[0]==MYSS_VW_SERVE_RESP_MAGIC &&
-        !reply[1] && reply[2]<=MYSS_VW_MAX_RESP_BYTES && reply[2]%sizeof(CGRect)==0;
+    ok=ok && bloodsnap_vnet_fd_read_exact(g_vw_out_fd,reply,sizeof(reply),30000) && reply[0]==BLOODSNAP_VW_SERVE_RESP_MAGIC &&
+        !reply[1] && reply[2]<=BLOODSNAP_VW_MAX_RESP_BYTES && reply[2]%sizeof(CGRect)==0;
     NSMutableData *data=ok ? [NSMutableData dataWithLength:reply[2]] : nil;
-    if (ok && reply[2]) ok=myss_vnet_fd_read_exact(g_vw_out_fd,data.mutableBytes,reply[2],5000);
-    if (!ok) myss_vw_close_locked();
+    if (ok && reply[2]) ok=bloodsnap_vnet_fd_read_exact(g_vw_out_fd,data.mutableBytes,reply[2],5000);
+    if (!ok) bloodsnap_vw_close_locked();
     pthread_mutex_unlock(&g_vw_mu);
     if (!ok) return nil;
     const CGRect *rects=data.bytes;
@@ -617,40 +614,40 @@ static NSArray<NSValue *> *myss_request_sensitive_regions(CGImageRef crop, CGFlo
     return result;
 }
 
-void myss_detect_sensitive(CGImageRef crop, CGFloat scale, void (^completion)(NSArray<NSValue *> *)) {
+void bloodsnap_detect_sensitive(CGImageRef crop, CGFloat scale, void (^completion)(NSArray<NSValue *> *)) {
     CGImageRetain(crop);
-    dispatch_async(myss_ocr_serial_queue(), ^{
+    dispatch_async(bloodsnap_ocr_serial_queue(), ^{
         @autoreleasepool {
-            NSArray *boxes=myss_request_sensitive_regions(crop,MAX(1,scale));
+            NSArray *boxes=bloodsnap_request_sensitive_regions(crop,MAX(1,scale));
             CGImageRelease(crop);
             dispatch_async(dispatch_get_main_queue(), ^{ completion(boxes); });
         }
     });
 }
 
-void myss_mac_vision_worker_prewarm(void) {
-    dispatch_async(myss_ocr_serial_queue(), ^{
+void bloodsnap_mac_vision_worker_prewarm(void) {
+    dispatch_async(bloodsnap_ocr_serial_queue(), ^{
         pthread_mutex_lock(&g_vw_mu);
         if (g_vw_pid > 0 && g_vw_warm) {
             pthread_mutex_unlock(&g_vw_mu);
             return;
         }
-        if (myss_vw_spawn_locked()) {
-            uint32_t ping[5] = { MYSS_VW_SERVE_REQ_MAGIC, 0u, 0u, 1u, 0u };
+        if (bloodsnap_vw_spawn_locked()) {
+            uint32_t ping[5] = { BLOODSNAP_VW_SERVE_REQ_MAGIC, 0u, 0u, 1u, 0u };
             uint32_t resp[3] = {0};
-            if (myss_vnet_fd_write_exact(g_vw_in_fd, ping, sizeof(ping), 5000) &&
-                myss_vnet_fd_read_exact(g_vw_out_fd, resp, sizeof(resp), 25000) &&
-                resp[0] == MYSS_VW_SERVE_RESP_MAGIC && resp[1] == 0u) {
+            if (bloodsnap_vnet_fd_write_exact(g_vw_in_fd, ping, sizeof(ping), 5000) &&
+                bloodsnap_vnet_fd_read_exact(g_vw_out_fd, resp, sizeof(resp), 25000) &&
+                resp[0] == BLOODSNAP_VW_SERVE_RESP_MAGIC && resp[1] == 0u) {
                 g_vw_warm = true;
             } else {
-                myss_vw_close_locked();
+                bloodsnap_vw_close_locked();
             }
         }
         pthread_mutex_unlock(&g_vw_mu);
     });
 }
 
-int32_t myss_mac_vision_ocr_persistent_rgba(
+int32_t bloodsnap_mac_vision_ocr_persistent_rgba(
     const uint8_t *rgba,
     uint64_t len,
     uint32_t w,
@@ -660,41 +657,41 @@ int32_t myss_mac_vision_ocr_persistent_rgba(
     uint64_t *out_len
 ) {
     if (rgba == NULL || w == 0u || h == 0u || out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
 
     uint64_t expected = (uint64_t)w * (uint64_t)h * 4u;
-    if (expected > MYSS_VW_MAX_REQ_BYTES || len < expected) {
-        return myss_mac_vision_ocr_rgba(rgba, len, w, h, accurate, out_token, out_len);
+    if (expected > BLOODSNAP_VW_MAX_REQ_BYTES || len < expected) {
+        return bloodsnap_mac_vision_ocr_rgba(rgba, len, w, h, accurate, out_token, out_len);
     }
 
     pthread_mutex_lock(&g_vw_mu);
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (!myss_vw_spawn_locked()) {
+        if (!bloodsnap_vw_spawn_locked()) {
             pthread_mutex_unlock(&g_vw_mu);
-            return myss_mac_vision_ocr_rgba(rgba, len, w, h, accurate, out_token, out_len);
+            return bloodsnap_mac_vision_ocr_rgba(rgba, len, w, h, accurate, out_token, out_len);
         }
 
         uint32_t hdr[5] = {
-            MYSS_VW_SERVE_REQ_MAGIC,
+            BLOODSNAP_VW_SERVE_REQ_MAGIC,
             w,
             h,
             accurate == 2 ? 2u : (accurate != 0) ? 1u : 0u,
             (uint32_t)expected,
         };
         int read_timeout = g_vw_warm ? 10000 : 30000;
-        bool ok = myss_vnet_fd_write_exact(g_vw_in_fd, hdr, sizeof(hdr), 5000)
-               && myss_vnet_fd_write_exact(g_vw_in_fd, rgba, (size_t)expected, 10000);
+        bool ok = bloodsnap_vnet_fd_write_exact(g_vw_in_fd, hdr, sizeof(hdr), 5000)
+               && bloodsnap_vnet_fd_write_exact(g_vw_in_fd, rgba, (size_t)expected, 10000);
         uint32_t resp[3] = {0};
         if (ok) {
-            ok = myss_vnet_fd_read_exact(g_vw_out_fd, resp, sizeof(resp), read_timeout)
-              && resp[0] == MYSS_VW_SERVE_RESP_MAGIC
-              && resp[2] <= MYSS_VW_MAX_RESP_BYTES;
+            ok = bloodsnap_vnet_fd_read_exact(g_vw_out_fd, resp, sizeof(resp), read_timeout)
+              && resp[0] == BLOODSNAP_VW_SERVE_RESP_MAGIC
+              && resp[2] <= BLOODSNAP_VW_MAX_RESP_BYTES;
         }
         if (!ok) {
-            myss_vw_close_locked();
+            bloodsnap_vw_close_locked();
             continue;
         }
 
@@ -703,34 +700,34 @@ int32_t myss_mac_vision_ocr_persistent_rgba(
         uint32_t tsv_len = resp[2];
         if (status != 0u) {
             pthread_mutex_unlock(&g_vw_mu);
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         if (tsv_len == 0u) {
             pthread_mutex_unlock(&g_vw_mu);
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
 
         uint8_t *tsv = (uint8_t *)malloc(tsv_len);
         if (tsv == NULL) {
-            myss_vw_close_locked();
+            bloodsnap_vw_close_locked();
             pthread_mutex_unlock(&g_vw_mu);
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        if (!myss_vnet_fd_read_exact(g_vw_out_fd, tsv, tsv_len, 5000)) {
+        if (!bloodsnap_vnet_fd_read_exact(g_vw_out_fd, tsv, tsv_len, 5000)) {
             free(tsv);
-            myss_vw_close_locked();
+            bloodsnap_vw_close_locked();
             continue;
         }
         pthread_mutex_unlock(&g_vw_mu);
-        int32_t rc = myss_mac_buf_store_bytes(tsv, (uint64_t)tsv_len, out_token, out_len);
+        int32_t rc = bloodsnap_mac_buf_store_bytes(tsv, (uint64_t)tsv_len, out_token, out_len);
         free(tsv);
         return rc;
     }
     pthread_mutex_unlock(&g_vw_mu);
-    return myss_mac_vision_ocr_rgba(rgba, len, w, h, accurate, out_token, out_len);
+    return bloodsnap_mac_vision_ocr_rgba(rgba, len, w, h, accurate, out_token, out_len);
 }
 
-void *myss_mac_vision_ocr_take_cached_cgimage(void) {
+void *bloodsnap_mac_vision_ocr_take_cached_cgimage(void) {
     pthread_mutex_lock(&g_ocr_cache_mu);
     CGImageRef img = g_last_ocr_cgimage;
     g_last_ocr_cgimage = NULL;
@@ -738,7 +735,7 @@ void *myss_mac_vision_ocr_take_cached_cgimage(void) {
     return (void *)img;
 }
 
-void myss_mac_vision_ocr_clear_cached_cgimage(void) {
+void bloodsnap_mac_vision_ocr_clear_cached_cgimage(void) {
     pthread_mutex_lock(&g_ocr_cache_mu);
     if (g_last_ocr_cgimage != NULL) {
         CGImageRelease(g_last_ocr_cgimage);
@@ -748,21 +745,21 @@ void myss_mac_vision_ocr_clear_cached_cgimage(void) {
 }
 
 #import "capture_lines.h"
-@implementation MyssTextLine
+@implementation BloodSnapTextLine
 @end
 
-static NSArray<MyssTextLine *> *myss_take_lines(uint64_t token, uint64_t length) {
+static NSArray<BloodSnapTextLine *> *bloodsnap_take_lines(uint64_t token, uint64_t length) {
     if (!token) return @[];
     NSMutableData *data = [NSMutableData dataWithLength:length];
-    uint64_t copied = myss_mac_buf_copy(token, data.mutableBytes, length);
-    myss_mac_buf_free(token);
+    uint64_t copied = bloodsnap_mac_buf_copy(token, data.mutableBytes, length);
+    bloodsnap_mac_buf_free(token);
     if (copied != length) return nil;
     NSString *tsv = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     NSMutableArray *lines = [NSMutableArray array];
     for (NSString *row in [tsv componentsSeparatedByString:@"\n"]) {
         NSArray<NSString *> *fields = [row componentsSeparatedByString:@"\t"];
         if (fields.count == 5 && [fields.firstObject isEqual:@"WORD"]) {
-            MyssTextLine *line = lines.lastObject;
+            BloodSnapTextLine *line = lines.lastObject;
             NSUInteger start = fields[1].integerValue, end = fields[2].integerValue;
             double left = fields[3].doubleValue, right = fields[4].doubleValue;
             if (start < end && end <= line.text.length && left >= CGRectGetMinX(line.box) && right <= CGRectGetMaxX(line.box) && right > left) {
@@ -776,7 +773,7 @@ static NSArray<MyssTextLine *> *myss_take_lines(uint64_t token, uint64_t length)
         CGRect box = CGRectMake(fields[1].doubleValue, fields[2].doubleValue, fields[3].doubleValue, fields[4].doubleValue);
         box = CGRectIntersection(box, CGRectMake(0,0,1,1));
         if (CGRectIsEmpty(box)) continue;
-        MyssTextLine *line = [MyssTextLine new];
+        BloodSnapTextLine *line = [BloodSnapTextLine new];
         line.text = fields.lastObject;
         line.box = box;
         [lines addObject:line];
@@ -785,19 +782,19 @@ static NSArray<MyssTextLine *> *myss_take_lines(uint64_t token, uint64_t length)
 }
 
 #import "qr_actions.h"
-static int32_t myss_run_ocr(void *cgimage_ptr, double scale, int32_t accurate, int32_t result_mode, CGRect screenRect,
-                            void (^completion)(NSArray<MyssTextLine *> *)) {
-    if (cgimage_ptr == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+static int32_t bloodsnap_run_ocr(void *cgimage_ptr, double scale, int32_t accurate, int32_t result_mode, CGRect screenRect,
+                            void (^completion)(NSArray<BloodSnapTextLine *> *)) {
+    if (cgimage_ptr == NULL) return BLOODSNAP_MAC_ERR_INVALID_ARG;
     CGImageRef img = CGImageRetain((CGImageRef)cgimage_ptr);
     size_t origW = CGImageGetWidth(img);
     size_t origH = CGImageGetHeight(img);
     if (origW == 0 || origH == 0) {
         CGImageRelease(img);
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     double savedScale = (scale > 0.0 && isfinite(scale)) ? scale : 1.0;
 
-    dispatch_async(myss_ocr_serial_queue(), ^{
+    dispatch_async(bloodsnap_ocr_serial_queue(), ^{
         @autoreleasepool {
             if (!completion) {
                 pthread_mutex_lock(&g_ocr_cache_mu);
@@ -808,17 +805,17 @@ static int32_t myss_run_ocr(void *cgimage_ptr, double scale, int32_t accurate, i
 
             size_t sendW = origW;
             size_t sendH = origH;
-            if (sendW > MYSS_OCR_MAX_EDGE || sendH > MYSS_OCR_MAX_EDGE) {
-                double ratio = (double)MYSS_OCR_MAX_EDGE / (double)(sendW > sendH ? sendW : sendH);
+            if (sendW > BLOODSNAP_OCR_MAX_EDGE || sendH > BLOODSNAP_OCR_MAX_EDGE) {
+                double ratio = (double)BLOODSNAP_OCR_MAX_EDGE / (double)(sendW > sendH ? sendW : sendH);
                 sendW = (size_t)fmax(1.0, llround((double)sendW * ratio));
                 sendH = (size_t)fmax(1.0, llround((double)sendH * ratio));
             }
             size_t bpr = sendW * 4u;
             size_t total = bpr * sendH;
             bool is_mmap = false;
-            uint8_t *rgba = myss_vnet_alloc_buf(total, &is_mmap);
+            uint8_t *rgba = bloodsnap_vnet_alloc_buf(total, &is_mmap);
             uint64_t tok = 0u, tlen = 0u;
-            int32_t rc = MYSS_MAC_ERR_FAILED;
+            int32_t rc = BLOODSNAP_MAC_ERR_FAILED;
 
             if (rgba != NULL) {
                 CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -831,32 +828,32 @@ static int32_t myss_run_ocr(void *cgimage_ptr, double scale, int32_t accurate, i
                         CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
                         CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)sendW, (CGFloat)sendH), img);
                         CGContextRelease(ctx);
-                        rc = myss_mac_vision_ocr_persistent_rgba(
+                        rc = bloodsnap_mac_vision_ocr_persistent_rgba(
                             rgba, (uint64_t)total, (uint32_t)sendW, (uint32_t)sendH, accurate, &tok, &tlen
                         );
                     }
                 }
-                myss_vnet_free_buf(rgba, total, is_mmap);
+                bloodsnap_vnet_free_buf(rgba, total, is_mmap);
             }
 
             CGImageRelease(img);
             if (completion) {
-                NSArray *lines = rc == MYSS_MAC_OK ? myss_take_lines(tok,tlen) : nil;
+                NSArray *lines = rc == BLOODSNAP_MAC_OK ? bloodsnap_take_lines(tok,tlen) : nil;
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(lines); });
                 return;
             }
-            if (result_mode == 1 && rc == MYSS_MAC_OK) {
+            if (result_mode == 1 && rc == BLOODSNAP_MAC_OK) {
                 NSMutableData *data = [NSMutableData dataWithLength:tlen];
-                if (myss_mac_buf_copy(tok,data.mutableBytes,tlen) == tlen) {
+                if (bloodsnap_mac_buf_copy(tok,data.mutableBytes,tlen) == tlen) {
                     NSString *tsv = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-                    NSArray *codes = myss_qr_parse(tsv);
-                    dispatch_async(dispatch_get_main_queue(), ^{ myss_qr_present(codes,screenRect); });
+                    NSArray *codes = bloodsnap_qr_parse(tsv);
+                    dispatch_async(dispatch_get_main_queue(), ^{ bloodsnap_qr_present(codes,screenRect); });
                 }
             }
             int64_t scale_x100 = (int64_t)llround(savedScale * 100.0);
-            int64_t ok_flag = (rc == MYSS_MAC_OK) ? result_mode : 0;
-            (void)myss_mac_event_push(
-                MYSS_EVENT_OVERLAY_OCR_DONE,
+            int64_t ok_flag = (rc == BLOODSNAP_MAC_OK) ? result_mode : 0;
+            (void)bloodsnap_mac_event_push(
+                BLOODSNAP_EVENT_OVERLAY_OCR_DONE,
                 (int64_t)origW,
                 (int64_t)origH,
                 scale_x100,
@@ -866,27 +863,27 @@ static int32_t myss_run_ocr(void *cgimage_ptr, double scale, int32_t accurate, i
             );
         }
     });
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-int32_t myss_mac_vision_ocr_async_cgimage(void *image, double scale, int32_t accurate, int32_t mode, CGRect screenRect) {
-    return myss_run_ocr(image, scale, accurate, mode, screenRect, nil);
+int32_t bloodsnap_mac_vision_ocr_async_cgimage(void *image, double scale, int32_t accurate, int32_t mode, CGRect screenRect) {
+    return bloodsnap_run_ocr(image, scale, accurate, mode, screenRect, nil);
 }
 
 // Request word geometry only for pin selection. Other OCR clients retain the LINE/BARCODE protocol.
-void myss_read_pin_lines(CGImageRef image, void (^completion)(NSArray<MyssTextLine *> *)) {
-    if (myss_run_ocr(image, 1, 2, 0, CGRectZero, completion) != MYSS_MAC_OK)
+void bloodsnap_read_pin_lines(CGImageRef image, void (^completion)(NSArray<BloodSnapTextLine *> *)) {
+    if (bloodsnap_run_ocr(image, 1, 2, 0, CGRectZero, completion) != BLOODSNAP_MAC_OK)
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
 }
 
-void myss_read_lines(CGImageRef image, void (^completion)(NSArray<MyssTextLine *> *)) {
-    if (myss_run_ocr(image, 1, 1, 0, CGRectZero, completion) != MYSS_MAC_OK)
+void bloodsnap_read_lines(CGImageRef image, void (^completion)(NSArray<BloodSnapTextLine *> *)) {
+    if (bloodsnap_run_ocr(image, 1, 1, 0, CGRectZero, completion) != BLOODSNAP_MAC_OK)
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
 }
 
 /* ---- Audited Ephemeral NSURLSession HTTPS Client ---- */
 
-static NSURL *myss_validate_http_url(const uint8_t *url_ptr, uint64_t url_len) {
+static NSURL *bloodsnap_validate_http_url(const uint8_t *url_ptr, uint64_t url_len) {
     if (url_ptr == NULL || url_len == 0u || url_len > 65536u) {
         return nil;
     }
@@ -916,7 +913,7 @@ static NSURL *myss_validate_http_url(const uint8_t *url_ptr, uint64_t url_len) {
     return nil;
 }
 
-static bool myss_header_value_safe(const uint8_t *ptr, uint64_t len) {
+static bool bloodsnap_header_value_safe(const uint8_t *ptr, uint64_t len) {
     if (len == 0u) return true;
     if (ptr == NULL || len > 16384u) return false;
     for (uint64_t i = 0u; i < len; i++) {
@@ -928,7 +925,7 @@ static bool myss_header_value_safe(const uint8_t *ptr, uint64_t len) {
     return true;
 }
 
-static int32_t myss_http_request(
+static int32_t bloodsnap_http_request(
     NSString *method,
     const uint8_t *url_ptr,
     uint64_t url_len,
@@ -942,23 +939,23 @@ static int32_t myss_http_request(
     uint64_t *out_len
 ) {
     if (out_status == NULL || out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_status = 0;
     *out_token = 0u;
     *out_len = 0u;
 
-    if (body_len > MYSS_MAC_MAX_BUF_BYTES || (body_len > 0u && body_ptr == NULL)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (body_len > BLOODSNAP_MAC_MAX_BUF_BYTES || (body_len > 0u && body_ptr == NULL)) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
-    if (!myss_header_value_safe(auth_ptr, auth_len)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (!bloodsnap_header_value_safe(auth_ptr, auth_len)) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
 
     @autoreleasepool {
-        NSURL *url = myss_validate_http_url(url_ptr, url_len);
+        NSURL *url = bloodsnap_validate_http_url(url_ptr, url_len);
         if (url == nil) {
-            return MYSS_MAC_ERR_INVALID_URL;
+            return BLOODSNAP_MAC_ERR_INVALID_URL;
         }
 
         double timeout_sec = (timeout_ms == 0u) ? 15.0 : ((double)timeout_ms / 1000.0);
@@ -979,7 +976,7 @@ static int32_t myss_http_request(
                                                        timeoutInterval:timeout_sec];
         req.HTTPMethod = method;
         [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-        [req setValue:@"MySs/0.1.0" forHTTPHeaderField:@"User-Agent"];
+        [req setValue:@"BloodSnap/0.1.0" forHTTPHeaderField:@"User-Agent"];
         if ([method isEqualToString:@"POST"]) {
             [req setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
             if (body_len > 0u) {
@@ -989,7 +986,7 @@ static int32_t myss_http_request(
         if (auth_len > 0u) {
             NSString *auth = [[NSString alloc] initWithBytes:auth_ptr length:(NSUInteger)auth_len encoding:NSUTF8StringEncoding];
             if (auth == nil) {
-                return MYSS_MAC_ERR_INVALID_ARG;
+                return BLOODSNAP_MAC_ERR_INVALID_ARG;
             }
             [req setValue:auth forHTTPHeaderField:@"Authorization"];
         }
@@ -1015,29 +1012,29 @@ static int32_t myss_http_request(
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, wait_ns);
         if (dispatch_semaphore_wait(sem, deadline) != 0) {
             [session invalidateAndCancel];
-            return MYSS_MAC_ERR_TIMEOUT;
+            return BLOODSNAP_MAC_ERR_TIMEOUT;
         }
         [session finishTasksAndInvalidate];
 
         if (reqErr != nil) {
             if (reqErr.code == NSURLErrorTimedOut) {
-                return MYSS_MAC_ERR_TIMEOUT;
+                return BLOODSNAP_MAC_ERR_TIMEOUT;
             }
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         *out_status = (int32_t)statusCode;
         if (respData != nil && respData.length > 0) {
-            int32_t rc = myss_mac_buf_store_bytes(respData.bytes, (uint64_t)respData.length, out_token, out_len);
-            if (rc != MYSS_MAC_OK) {
+            int32_t rc = bloodsnap_mac_buf_store_bytes(respData.bytes, (uint64_t)respData.length, out_token, out_len);
+            if (rc != BLOODSNAP_MAC_OK) {
                 return rc;
             }
         }
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-int32_t myss_mac_http_post_json(
+int32_t bloodsnap_mac_http_post_json(
     const uint8_t *url,
     uint64_t url_len,
     const uint8_t *auth_header,
@@ -1049,10 +1046,10 @@ int32_t myss_mac_http_post_json(
     uint64_t *out_token,
     uint64_t *out_len
 ) {
-    return myss_http_request(@"POST", url, url_len, auth_header, auth_len, body, body_len, timeout_ms, out_status, out_token, out_len);
+    return bloodsnap_http_request(@"POST", url, url_len, auth_header, auth_len, body, body_len, timeout_ms, out_status, out_token, out_len);
 }
 
-int32_t myss_mac_http_get(
+int32_t bloodsnap_mac_http_get(
     const uint8_t *url,
     uint64_t url_len,
     const uint8_t *auth_header,
@@ -1062,22 +1059,22 @@ int32_t myss_mac_http_get(
     uint64_t *out_token,
     uint64_t *out_len
 ) {
-    return myss_http_request(@"GET", url, url_len, auth_header, auth_len, NULL, 0u, timeout_ms, out_status, out_token, out_len);
+    return bloodsnap_http_request(@"GET", url, url_len, auth_header, auth_len, NULL, 0u, timeout_ms, out_status, out_token, out_len);
 }
 
 /* ---- Apple CommonCrypto SHA-256 & HMAC-SHA256 ---- */
 
-int32_t myss_mac_sha256(
+int32_t bloodsnap_mac_sha256(
     const uint8_t *data,
     uint64_t len,
     uint8_t *out_32,
     uint64_t out_cap
 ) {
     if (out_32 == NULL || out_cap < CC_SHA256_DIGEST_LENGTH) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     if (len > 0u && data == NULL) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
@@ -1090,10 +1087,10 @@ int32_t myss_mac_sha256(
         remaining -= chunk;
     }
     CC_SHA256_Final(out_32, &ctx);
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-int32_t myss_mac_hmac_sha256(
+int32_t bloodsnap_mac_hmac_sha256(
     const uint8_t *key,
     uint64_t key_len,
     const uint8_t *data,
@@ -1102,10 +1099,10 @@ int32_t myss_mac_hmac_sha256(
     uint64_t out_cap
 ) {
     if (out_32 == NULL || out_cap < CC_SHA256_DIGEST_LENGTH) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     if ((key_len > 0u && key == NULL) || (data_len > 0u && data == NULL)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     static const uint8_t kEmpty = 0u;
     const void *kptr = (key_len > 0u) ? (const void *)key : (const void *)&kEmpty;
@@ -1117,26 +1114,26 @@ int32_t myss_mac_hmac_sha256(
         CCHmacUpdate(&ctx, dptr, (size_t)data_len);
     }
     CCHmacFinal(&ctx, out_32);
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
 /* ---- Security.framework Keychain (Zero Plaintext Cache) ---- */
 
-static int32_t myss_map_sec_status(OSStatus st) {
+static int32_t bloodsnap_map_sec_status(OSStatus st) {
     switch (st) {
-        case errSecSuccess:               return MYSS_MAC_OK;
-        case errSecItemNotFound:          return MYSS_MAC_ERR_NOT_FOUND;
+        case errSecSuccess:               return BLOODSNAP_MAC_OK;
+        case errSecItemNotFound:          return BLOODSNAP_MAC_ERR_NOT_FOUND;
         case errSecAuthFailed:
         case errSecInteractionNotAllowed:
         case errSecUserCanceled:
         case errSecNoAccessForItem:
-        case errSecMissingEntitlement:    return MYSS_MAC_ERR_NO_PERMISSION;
-        case errSecParam:                 return MYSS_MAC_ERR_INVALID_ARG;
-        default:                          return MYSS_MAC_ERR_FAILED;
+        case errSecMissingEntitlement:    return BLOODSNAP_MAC_ERR_NO_PERMISSION;
+        case errSecParam:                 return BLOODSNAP_MAC_ERR_INVALID_ARG;
+        default:                          return BLOODSNAP_MAC_ERR_FAILED;
     }
 }
 
-int32_t myss_mac_keychain_set(
+int32_t bloodsnap_mac_keychain_set(
     const uint8_t *service_ptr,
     uint64_t service_len,
     const uint8_t *account_ptr,
@@ -1145,16 +1142,16 @@ int32_t myss_mac_keychain_set(
     uint64_t secret_len
 ) {
     @autoreleasepool {
-        NSString *svc = myss_vnet_copy_utf8(service_ptr, service_len, 1024u, false);
-        NSString *acct = myss_vnet_copy_utf8(account_ptr, account_len, 1024u, false);
-        if (svc == nil || acct == nil || secret_ptr == NULL || secret_len == 0u || secret_len > MYSS_MAC_MAX_SECRET_BYTES) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+        NSString *svc = bloodsnap_vnet_copy_utf8(service_ptr, service_len, 1024u, false);
+        NSString *acct = bloodsnap_vnet_copy_utf8(account_ptr, account_len, 1024u, false);
+        if (svc == nil || acct == nil || secret_ptr == NULL || secret_len == 0u || secret_len > BLOODSNAP_MAC_MAX_SECRET_BYTES) {
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         NSData *secretData = [NSData dataWithBytesNoCopy:(void *)(uintptr_t)secret_ptr
                                                   length:(NSUInteger)secret_len
                                             freeWhenDone:NO];
         if (secretData == nil) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         NSDictionary *query = @{
             (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
@@ -1179,11 +1176,11 @@ int32_t myss_mac_keychain_set(
                 st = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)update);
             }
         }
-        return myss_map_sec_status(st);
+        return bloodsnap_map_sec_status(st);
     }
 }
 
-int32_t myss_mac_keychain_get(
+int32_t bloodsnap_mac_keychain_get(
     const uint8_t *service_ptr,
     uint64_t service_len,
     const uint8_t *account_ptr,
@@ -1193,14 +1190,14 @@ int32_t myss_mac_keychain_get(
     uint64_t *out_len
 ) {
     if (out_len == NULL) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_len = 0u;
     @autoreleasepool {
-        NSString *svc = myss_vnet_copy_utf8(service_ptr, service_len, 1024u, false);
-        NSString *acct = myss_vnet_copy_utf8(account_ptr, account_len, 1024u, false);
+        NSString *svc = bloodsnap_vnet_copy_utf8(service_ptr, service_len, 1024u, false);
+        NSString *acct = bloodsnap_vnet_copy_utf8(account_ptr, account_len, 1024u, false);
         if (svc == nil || acct == nil) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         NSDictionary *query = @{
             (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
@@ -1213,40 +1210,40 @@ int32_t myss_mac_keychain_get(
         OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
         if (st != errSecSuccess) {
             if (result != NULL) CFRelease(result);
-            return myss_map_sec_status(st);
+            return bloodsnap_map_sec_status(st);
         }
         if (result == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         id obj = (__bridge_transfer id)result;
         if (![obj isKindOfClass:[NSData class]]) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         NSData *data = (NSData *)obj;
         uint64_t len = (uint64_t)data.length;
-        if (len == 0u || len > MYSS_MAC_MAX_SECRET_BYTES || data.bytes == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+        if (len == 0u || len > BLOODSNAP_MAC_MAX_SECRET_BYTES || data.bytes == NULL) {
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         *out_len = len;
         if (out == NULL || out_cap < len) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         memcpy(out, data.bytes, (size_t)len);
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-int32_t myss_mac_keychain_delete(
+int32_t bloodsnap_mac_keychain_delete(
     const uint8_t *service_ptr,
     uint64_t service_len,
     const uint8_t *account_ptr,
     uint64_t account_len
 ) {
     @autoreleasepool {
-        NSString *svc = myss_vnet_copy_utf8(service_ptr, service_len, 1024u, false);
-        NSString *acct = myss_vnet_copy_utf8(account_ptr, account_len, 1024u, false);
+        NSString *svc = bloodsnap_vnet_copy_utf8(service_ptr, service_len, 1024u, false);
+        NSString *acct = bloodsnap_vnet_copy_utf8(account_ptr, account_len, 1024u, false);
         if (svc == nil || acct == nil) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         NSDictionary *query = @{
             (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
@@ -1254,27 +1251,27 @@ int32_t myss_mac_keychain_delete(
             (__bridge id)kSecAttrAccount: acct,
         };
         OSStatus st = SecItemDelete((__bridge CFDictionaryRef)query);
-        return myss_map_sec_status(st);
+        return bloodsnap_map_sec_status(st);
     }
 }
 
 /* ---- System Dictionary (DCSCopyTextDefinition) & AX Selected Text ---- */
 
-int32_t myss_mac_dict_lookup(
+int32_t bloodsnap_mac_dict_lookup(
     const uint8_t *word_ptr,
     uint64_t word_len,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
     @autoreleasepool {
-        NSString *word = myss_vnet_copy_utf8(word_ptr, word_len, 4096u, false);
+        NSString *word = bloodsnap_vnet_copy_utf8(word_ptr, word_len, 4096u, false);
         if (word == nil || word.length == 0) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         CFStringRef def = DCSCopyTextDefinition(
             NULL,
@@ -1282,54 +1279,54 @@ int32_t myss_mac_dict_lookup(
             CFRangeMake(0, (CFIndex)word.length)
         );
         if (def == NULL) {
-            return MYSS_MAC_ERR_NOT_FOUND;
+            return BLOODSNAP_MAC_ERR_NOT_FOUND;
         }
         NSString *nsDef = (__bridge_transfer NSString *)def;
         NSData *utf8 = [nsDef dataUsingEncoding:NSUTF8StringEncoding];
         if (utf8 == nil || utf8.length == 0) {
-            return MYSS_MAC_ERR_NOT_FOUND;
+            return BLOODSNAP_MAC_ERR_NOT_FOUND;
         }
-        return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
     }
 }
 
-int32_t myss_mac_ax_selected_text(uint64_t *out_token, uint64_t *out_len) {
+int32_t bloodsnap_mac_ax_selected_text(uint64_t *out_token, uint64_t *out_len) {
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
     if (!AXIsProcessTrusted()) {
-        return MYSS_MAC_ERR_NO_PERMISSION;
+        return BLOODSNAP_MAC_ERR_NO_PERMISSION;
     }
     @autoreleasepool {
         AXUIElementRef sysWide = AXUIElementCreateSystemWide();
         if (sysWide == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         CFTypeRef focused = NULL;
         AXError err = AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute, &focused);
         CFRelease(sysWide);
         if (err != kAXErrorSuccess || focused == NULL) {
-            return MYSS_MAC_ERR_NOT_FOUND;
+            return BLOODSNAP_MAC_ERR_NOT_FOUND;
         }
         if (CFGetTypeID(focused) != AXUIElementGetTypeID()) {
             CFRelease(focused);
-            return MYSS_MAC_ERR_NOT_FOUND;
+            return BLOODSNAP_MAC_ERR_NOT_FOUND;
         }
         CFTypeRef selected = NULL;
         AXError selErr = AXUIElementCopyAttributeValue((AXUIElementRef)focused, kAXSelectedTextAttribute, &selected);
         CFRelease(focused);
         if (selErr != kAXErrorSuccess || selected == NULL) {
-            return MYSS_MAC_ERR_NOT_FOUND;
+            return BLOODSNAP_MAC_ERR_NOT_FOUND;
         }
-        int32_t rc = MYSS_MAC_ERR_NOT_FOUND;
+        int32_t rc = BLOODSNAP_MAC_ERR_NOT_FOUND;
         if (CFGetTypeID(selected) == CFStringGetTypeID()) {
             NSString *str = (__bridge NSString *)selected;
             if (str.length > 0) {
                 NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
                 if (utf8 != nil && utf8.length > 0) {
-                    rc = myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+                    rc = bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
                 }
             }
         }

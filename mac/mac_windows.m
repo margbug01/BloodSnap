@@ -1,4 +1,4 @@
-/* Full native macOS UI window suite & system integration for MySs (ARC only):
+/* Full native macOS UI window suite & system integration for BloodSnap (ARC only):
  * - Dual-pane OCR & LiveText window (custom aspect-fit LiveTextImageView)
  * - LaTeX Result WKWebView window (non-persistent data store)
  * - Multi-engine Floating TextTranslateWindow + NSURLSessionDataDelegate SSE streaming
@@ -43,7 +43,7 @@
 #endif
 
 static NSString *win_copy_utf8(const uint8_t *ptr, uint64_t len) {
-    if (ptr == NULL || len == 0u || len > MYSS_MAC_MAX_TEXT_BYTES) {
+    if (ptr == NULL || len == 0u || len > BLOODSNAP_MAC_MAX_TEXT_BYTES) {
         return @"";
     }
     return [[NSString alloc] initWithBytes:ptr length:(NSUInteger)len encoding:NSUTF8StringEncoding] ?: @"";
@@ -184,8 +184,8 @@ static void win_activate_app(void) {
 #include "language_services.h"
 #include "selection_tools.h"
 
-static void myss_surface(NSWindow *window) {
-    NSInteger surface=[NSUserDefaults.standardUserDefaults integerForKey:@"MySs.surface"];
+static void bloodsnap_surface(NSWindow *window) {
+    NSInteger surface=[NSUserDefaults.standardUserDefaults integerForKey:@"BloodSnap.surface"];
     if (!surface) return;
     NSView *content=window.contentView;
     NSView *back=nil;
@@ -206,9 +206,9 @@ static void myss_surface(NSWindow *window) {
     back.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     [content addSubview:back positioned:NSWindowBelow relativeTo:nil];
 }
-static void myss_present_ocr(NSWindow *window) {
-    myss_surface(window);
-    NSInteger position=[NSUserDefaults.standardUserDefaults integerForKey:@"MySs.ocrPosition"];
+static void bloodsnap_present_ocr(NSWindow *window) {
+    bloodsnap_surface(window);
+    NSInteger position=[NSUserDefaults.standardUserDefaults integerForKey:@"BloodSnap.ocrPosition"];
     [window center];
     if (position==1) { [window setFrameAutosaveName:@"MySsOCR"]; [window setFrameUsingName:@"MySsOCR"]; }
     if (position==2) {
@@ -223,7 +223,7 @@ static void myss_present_ocr(NSWindow *window) {
 }
 /* ---- Dual-Pane OCR & Custom Aspect-Fit LiveTextImageView ---- */
 
-@interface MyssLiveTextImageView : NSView
+@interface BloodSnapLiveTextImageView : NSView
 @property (nonatomic, strong) NSImage *image;
 @property (nonatomic, strong) NSArray<NSValue *> *normBoxes; /* Vision and this unflipped view both use bottom-left coordinates. */
 @property(nonatomic,weak) NSTextView *editor;
@@ -236,7 +236,7 @@ static void myss_present_ocr(NSWindow *window) {
 - (void)zoomBy:(CGFloat)factor at:(NSPoint)point;
 @end
 
-@implementation MyssLiveTextImageView {
+@implementation BloodSnapLiveTextImageView {
     NSPoint _start, _previous;
     NSRect _marquee;
     BOOL _dragImage;
@@ -247,7 +247,7 @@ static void myss_present_ocr(NSWindow *window) {
     if (self != nil) {
         _zoom = 1;
         self.accessibilityRole = NSAccessibilityImageRole;
-        self.accessibilityLabel = myss_ui(@"拖动框选文字，按住 ⌥ 拖动图片",@"拖動框選文字，按住 ⌥ 拖動圖片",@"Drag to select text. Option-drag to pan.");
+        self.accessibilityLabel = bloodsnap_ui(@"拖动框选文字，按住 ⌥ 拖动图片",@"拖動框選文字，按住 ⌥ 拖動圖片",@"Drag to select text. Option-drag to pan.");
         self.toolTip=self.accessibilityLabel;
     }
     return self;
@@ -371,54 +371,54 @@ static void myss_present_ocr(NSWindow *window) {
 @end
 
 #include "text_workspace.h"
-static void workspace_translate(MyssTextWorkspace *root);
-static void workspace_end(MyssTextWorkspace *root);
-@interface MyssOcrWindowController : NSObject <NSWindowDelegate>
+static void workspace_translate(BloodSnapTextWorkspace *root);
+static void workspace_end(BloodSnapTextWorkspace *root);
+@interface BloodSnapOcrWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
-@property (nonatomic, strong) MyssLiveTextImageView *liveView;
+@property (nonatomic, strong) BloodSnapLiveTextImageView *liveView;
 @property (nonatomic, strong) NSTextView *textView;
 @end
 
-@implementation MyssOcrWindowController
+@implementation BloodSnapOcrWindowController
 - (void)onCopy:(id)sender {
     (void)sender;
     NSData *d = [(self.textView.string ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_event_push_bytes(MYSS_EVENT_OCR_COPY_TEXT, 0, 0, 0, 0, (const uint8_t *)d.bytes, (uint64_t)d.length);
+    bloodsnap_mac_event_push_bytes(BLOODSNAP_EVENT_OCR_COPY_TEXT, 0, 0, 0, 0, (const uint8_t *)d.bytes, (uint64_t)d.length);
 }
 - (void)onTranslate:(id)sender {
-    workspace_translate((MyssTextWorkspace *)self.window.contentView);
+    workspace_translate((BloodSnapTextWorkspace *)self.window.contentView);
 }
 - (void)collapse:(id)sender {
-    workspace_end((MyssTextWorkspace *)self.window.contentView);
+    workspace_end((BloodSnapTextWorkspace *)self.window.contentView);
 }
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
-    myss_mac_event_push(MYSS_EVENT_OCR_CLOSED, 0, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_OCR_CLOSED, 0, 0, 0, 0, 0, 0);
 }
 @end
 
-static MyssOcrWindowController *g_ocr_ctrl = nil;
+static BloodSnapOcrWindowController *g_ocr_ctrl = nil;
 
-static MyssOcrWindowController *win_build_ocr_controller(
+static BloodSnapOcrWindowController *win_build_ocr_controller(
     NSImage *img,
     NSArray<NSValue *> *boxes,
     NSString *text,
     NSString *copyTitle,
     NSString *transTitle
 ) {
-    MyssOcrWindowController *ctrl = [[MyssOcrWindowController alloc] init];
+    BloodSnapOcrWindowController *ctrl = [[BloodSnapOcrWindowController alloc] init];
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 820, 500)
                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
-    win.title = myss_ui(@"MySs 识字与翻译",@"MySs 辨識與翻譯",@"MySs OCR & Translation");
+    win.title = bloodsnap_ui(@"BloodSnap 识字与翻译",@"BloodSnap 辨識與翻譯",@"BloodSnap OCR & Translation");
     win.releasedWhenClosed = NO;
     win.delegate = ctrl;
 
-    MyssLiveTextImageView *lv = [[MyssLiveTextImageView alloc] initWithFrame:NSZeroRect];
+    BloodSnapLiveTextImageView *lv = [[BloodSnapLiveTextImageView alloc] initWithFrame:NSZeroRect];
     lv.image = img;
     lv.normBoxes = boxes;
-    MyssTextWorkspace *root=workspace_create(win,lv,text,@"",ctrl,transTitle);
+    BloodSnapTextWorkspace *root=workspace_create(win,lv,text,@"",ctrl,transTitle);
     root.sourceCopy.toolTip=copyTitle;
     [root showResult:NO compare:NO];
     NSTextView *tv=root.source.documentView;
@@ -429,7 +429,7 @@ static MyssOcrWindowController *win_build_ocr_controller(
     return ctrl;
 }
 
-int32_t myss_mac_ocr_window_show(
+int32_t bloodsnap_mac_ocr_window_show(
     const uint8_t *rgba,
     uint64_t rgba_len,
     uint32_t w,
@@ -442,8 +442,8 @@ int32_t myss_mac_ocr_window_show(
     uint64_t observation_len
 ) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        myss_mac_ocr_window_close();
+        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
+        bloodsnap_mac_ocr_window_close();
         NSImage *img = win_image_from_rgba(rgba, rgba_len, w, h);
         NSMutableArray<NSValue *> *boxes = [NSMutableArray array];
         if (boxes_f64 != NULL && boxes_f64_len >= 4u) {
@@ -454,19 +454,19 @@ int32_t myss_mac_ocr_window_show(
             }
         }
         NSString *text = win_copy_utf8(text_utf8, text_len);
-        MyssOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, myss_ui(@"复制文字",@"複製文字",@"Copy Text"), myss_ui(@"翻译",@"翻譯",@"Translate"));
+        BloodSnapOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, bloodsnap_ui(@"复制文字",@"複製文字",@"Copy Text"), bloodsnap_ui(@"翻译",@"翻譯",@"Translate"));
         ctrl.liveView.observations=[win_copy_utf8(observation_utf8,observation_len) componentsSeparatedByString:@"\n"];
         [ctrl.liveView mapText];
         g_ocr_ctrl = ctrl;
         win_activate_app();
-        myss_present_ocr(ctrl.window);
-        return MYSS_MAC_OK;
+        bloodsnap_present_ocr(ctrl.window);
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-extern void *myss_mac_vision_ocr_take_cached_cgimage(void);
+extern void *bloodsnap_mac_vision_ocr_take_cached_cgimage(void);
 
-int32_t myss_mac_ocr_window_show_cached(
+int32_t bloodsnap_mac_ocr_window_show_cached(
     const double *boxes_f64,
     uint64_t boxes_f64_len,
     const uint8_t *text_utf8,
@@ -475,9 +475,9 @@ int32_t myss_mac_ocr_window_show_cached(
     uint64_t observation_len
 ) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        myss_mac_ocr_window_close();
-        CGImageRef cg = (CGImageRef)myss_mac_vision_ocr_take_cached_cgimage();
+        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
+        bloodsnap_mac_ocr_window_close();
+        CGImageRef cg = (CGImageRef)bloodsnap_mac_vision_ocr_take_cached_cgimage();
         NSImage *img = nil;
         if (cg != NULL) {
             img = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize((CGFloat)CGImageGetWidth(cg), (CGFloat)CGImageGetHeight(cg))];
@@ -492,23 +492,23 @@ int32_t myss_mac_ocr_window_show_cached(
             }
         }
         NSString *text = win_copy_utf8(text_utf8, text_len);
-        MyssOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, myss_ui(@"复制文字",@"複製文字",@"Copy Text"), myss_ui(@"翻译",@"翻譯",@"Translate"));
+        BloodSnapOcrWindowController *ctrl = win_build_ocr_controller(img, boxes, text, bloodsnap_ui(@"复制文字",@"複製文字",@"Copy Text"), bloodsnap_ui(@"翻译",@"翻譯",@"Translate"));
         ctrl.liveView.observations=[win_copy_utf8(observation_utf8,observation_len) componentsSeparatedByString:@"\n"];
         [ctrl.liveView mapText];
         g_ocr_ctrl = ctrl;
         win_activate_app();
-        myss_present_ocr(ctrl.window);
-        return MYSS_MAC_OK;
+        bloodsnap_present_ocr(ctrl.window);
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_ocr_window_close(void) {
+void bloodsnap_mac_ocr_window_close(void) {
     @autoreleasepool {
-        MyssOcrWindowController *ctrl = g_ocr_ctrl;
+        BloodSnapOcrWindowController *ctrl = g_ocr_ctrl;
         g_ocr_ctrl = nil;
         if (ctrl != nil) {
             ctrl.window.delegate = nil;
-            workspace_end((MyssTextWorkspace *)ctrl.window.contentView);
+            workspace_end((BloodSnapTextWorkspace *)ctrl.window.contentView);
             ctrl.liveView.image=nil;
             [ctrl.window makeFirstResponder:nil];
             ctrl.window.contentView=nil;
@@ -521,15 +521,15 @@ void myss_mac_ocr_window_close(void) {
 
 /* ---- LaTeX Result WKWebView Window (Non-Persistent Store) ---- */
 
-@interface MyssLatexWindowController : NSObject <NSWindowDelegate>
+@interface BloodSnapLatexWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, copy) NSString *latexSource;
 @end
 
-static MyssLatexWindowController *g_latex_ctrl = nil;
+static BloodSnapLatexWindowController *g_latex_ctrl = nil;
 
-@implementation MyssLatexWindowController
+@implementation BloodSnapLatexWindowController
 - (void)onCopyLatex:(id)sender {
     (void)sender;
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -548,18 +548,18 @@ static MyssLatexWindowController *g_latex_ctrl = nil;
     if (g_latex_ctrl == self) {
         g_latex_ctrl = nil;
     }
-    myss_mac_reclaim_memory();
+    bloodsnap_mac_reclaim_memory();
 }
 @end
 
-static MyssLatexWindowController *win_build_latex_controller(NSString *latex, NSString *html) {
-    MyssLatexWindowController *ctrl = [[MyssLatexWindowController alloc] init];
+static BloodSnapLatexWindowController *win_build_latex_controller(NSString *latex, NSString *html) {
+    BloodSnapLatexWindowController *ctrl = [[BloodSnapLatexWindowController alloc] init];
     ctrl.latexSource = latex ?: @"";
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(220, 220, 560, 340)
                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
-    win.title = myss_ui(@"MySs 公式预览",@"MySs 公式預覽",@"MySs Formula Preview");
+    win.title = bloodsnap_ui(@"BloodSnap 公式预览",@"BloodSnap 公式預覽",@"BloodSnap Formula Preview");
     win.contentMinSize=NSMakeSize(400,240);
     win.releasedWhenClosed = NO;
     win.delegate = ctrl;
@@ -572,7 +572,7 @@ static MyssLatexWindowController *win_build_latex_controller(NSString *latex, NS
     [wv loadHTMLString:(html ?: @"") baseURL:nil];
     [win.contentView addSubview:wv];
 
-    NSButton *copy=win_make_button(myss_ui(@"复制 LaTeX",@"複製 LaTeX",@"Copy LaTeX"),nil,@selector(onCopyLatex:),ctrl,NSMakeRect(426,12,122,28));
+    NSButton *copy=win_make_button(bloodsnap_ui(@"复制 LaTeX",@"複製 LaTeX",@"Copy LaTeX"),nil,@selector(onCopyLatex:),ctrl,NSMakeRect(426,12,122,28));
     copy.autoresizingMask=NSViewMinXMargin;
     [win.contentView addSubview:copy];
     ctrl.window = win;
@@ -580,28 +580,28 @@ static MyssLatexWindowController *win_build_latex_controller(NSString *latex, NS
     return ctrl;
 }
 
-int32_t myss_mac_latex_window_show(
+int32_t bloodsnap_mac_latex_window_show(
     const uint8_t *latex_utf8,
     uint64_t latex_len,
     const uint8_t *html_utf8,
     uint64_t html_len
 ) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        myss_mac_latex_window_close();
+        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
+        bloodsnap_mac_latex_window_close();
         NSString *latex = win_copy_utf8(latex_utf8, latex_len);
         NSString *html = win_copy_utf8(html_utf8, html_len);
-        MyssLatexWindowController *ctrl = win_build_latex_controller(latex, html);
+        BloodSnapLatexWindowController *ctrl = win_build_latex_controller(latex, html);
         g_latex_ctrl = ctrl;
         [ctrl.window center];
         [ctrl.window makeKeyAndOrderFront:nil];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_latex_window_close(void) {
+void bloodsnap_mac_latex_window_close(void) {
     @autoreleasepool {
-        MyssLatexWindowController *ctrl = g_latex_ctrl;
+        BloodSnapLatexWindowController *ctrl = g_latex_ctrl;
         g_latex_ctrl = nil;
         if (ctrl != nil) {
             if (ctrl.webView != nil) {
@@ -619,36 +619,36 @@ void myss_mac_latex_window_close(void) {
 
 /* ---- Floating Multi-Engine Translation Window ---- */
 
-@interface MyssTranslateWindowController : NSObject <NSWindowDelegate>
+@interface BloodSnapTranslateWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSPanel *panel;
-@property(nonatomic,strong) MyssTextWorkspace *workspace;
+@property(nonatomic,strong) BloodSnapTextWorkspace *workspace;
 @property (nonatomic, strong) NSTextView *sourceView;
 @property (nonatomic, strong) NSTextView *resultView, *comparison;
-@property (nonatomic, strong) MyssLanguageJob *localJob, *remoteJob;
+@property (nonatomic, strong) BloodSnapLanguageJob *localJob, *remoteJob;
 @property(nonatomic) BOOL awaitingProfile;
 @end
 
-@implementation MyssTranslateWindowController
+@implementation BloodSnapTranslateWindowController
 - (void)onTranslate:(id)sender {
-    MyssTextWorkspace *root=self.workspace;
-    if (root.state==MyssRunning) { workspace_stop(root); return; }
+    BloodSnapTextWorkspace *root=self.workspace;
+    if (root.state==BloodSnapRunning) { workspace_stop(root); return; }
     if (![self.sourceView.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
-        root.status.stringValue=myss_ui(@"请先输入原文",@"請先輸入原文",@"Enter source text first");
+        root.status.stringValue=bloodsnap_ui(@"请先输入原文",@"請先輸入原文",@"Enter source text first");
         [root.window makeFirstResponder:self.sourceView]; return;
     }
     NSData *d=[self.sourceView.string dataUsingEncoding:NSUTF8StringEncoding];
-    if (root.engine.indexOfSelectedItem==MyssProfile) {
+    if (root.engine.indexOfSelectedItem==BloodSnapProfile) {
         self.awaitingProfile=YES;
         [root showResult:YES compare:NO];
         [root display:@"" secondary:NO valid:NO];
-        root.state=MyssRunning;
-        myss_mac_event_push_bytes(MYSS_EVENT_TRANSLATE_SUBMIT,root.from.indexOfSelectedItem,root.to.indexOfSelectedItem,0,0,d.bytes,d.length);
-    } else myss_mac_translate_native(d.bytes,d.length,0,0);
+        root.state=BloodSnapRunning;
+        bloodsnap_mac_event_push_bytes(BLOODSNAP_EVENT_TRANSLATE_SUBMIT,root.from.indexOfSelectedItem,root.to.indexOfSelectedItem,0,0,d.bytes,d.length);
+    } else bloodsnap_mac_translate_native(d.bytes,d.length,0,0);
 }
 - (void)onSpeak:(id)sender {
     NSTextView *result=sender==self.workspace.otherSpeak ? self.comparison : self.resultView;
     NSData *d=[result.string dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_event_push_bytes(MYSS_EVENT_TRANSLATE_SPEAK, 0, 0, 0, 0, (const uint8_t *)d.bytes, (uint64_t)d.length);
+    bloodsnap_mac_event_push_bytes(BLOODSNAP_EVENT_TRANSLATE_SPEAK, 0, 0, 0, 0, (const uint8_t *)d.bytes, (uint64_t)d.length);
 }
 - (void)copyResult:(NSButton *)sender toBoard:(NSPasteboard *)pb {
     if (!sender.enabled) return;
@@ -662,119 +662,119 @@ void myss_mac_latex_window_close(void) {
     (void)notification;
     [self.localJob cancel]; [self.remoteJob cancel];
     self.awaitingProfile=NO;
-    myss_mac_event_push(MYSS_EVENT_TRANSLATE_CLOSED, 0, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_TRANSLATE_CLOSED, 0, 0, 0, 0, 0, 0);
 }
 @end
 
-static MyssTranslateWindowController *g_trans_ctrl = nil;
-static void workspace_stop(MyssTextWorkspace *root) {
+static BloodSnapTranslateWindowController *g_trans_ctrl = nil;
+static void workspace_stop(BloodSnapTextWorkspace *root) {
     if (g_trans_ctrl.workspace!=root) return;
     [g_trans_ctrl.localJob cancel]; [g_trans_ctrl.remoteJob cancel];
     g_trans_ctrl.localJob=nil; g_trans_ctrl.remoteJob=nil;
     g_trans_ctrl.awaitingProfile=NO;
     if (!root.resultCopy.enabled) [root display:@"" secondary:NO valid:NO];
     if (!root.otherCopy.enabled) [root display:@"" secondary:YES valid:NO];
-    myss_mac_event_push(MYSS_EVENT_TRANSLATE_CLOSED,1,0,0,0,0,0);
-    root.state=MyssStopped;
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_TRANSLATE_CLOSED,1,0,0,0,0,0);
+    root.state=BloodSnapStopped;
 }
 
-static void workspace_bind(MyssTranslateWindowController *ctrl, MyssTextWorkspace *root) {
+static void workspace_bind(BloodSnapTranslateWindowController *ctrl, BloodSnapTextWorkspace *root) {
     ctrl.workspace=root;
     ctrl.sourceView=root.source.documentView;
     ctrl.resultView=root.result.documentView;
     ctrl.comparison=root.other.documentView;
     root.speak.target=root.resultCopy.target=root.otherCopy.target=root.otherSpeak.target=ctrl;
 }
-static void workspace_translate(MyssTextWorkspace *root) {
+static void workspace_translate(BloodSnapTextWorkspace *root) {
     if (g_trans_ctrl.workspace!=root) {
-        myss_mac_translate_window_close();
-        g_trans_ctrl=[MyssTranslateWindowController new];
+        bloodsnap_mac_translate_window_close();
+        g_trans_ctrl=[BloodSnapTranslateWindowController new];
         workspace_bind(g_trans_ctrl,root);
     }
     [g_trans_ctrl onTranslate:nil];
 }
-static void workspace_end(MyssTextWorkspace *root) {
+static void workspace_end(BloodSnapTextWorkspace *root) {
     if (root && g_trans_ctrl.workspace==root) {
-        myss_mac_translate_window_close();
-        myss_mac_event_push(MYSS_EVENT_TRANSLATE_CLOSED,1,0,0,0,0,0);
+        bloodsnap_mac_translate_window_close();
+        bloodsnap_mac_event_push(BLOODSNAP_EVENT_TRANSLATE_CLOSED,1,0,0,0,0,0);
     }
 }
-static MyssTranslateWindowController *win_build_translate_controller(NSString *source, NSString *result) {
-    MyssTranslateWindowController *ctrl = [[MyssTranslateWindowController alloc] init];
+static BloodSnapTranslateWindowController *win_build_translate_controller(NSString *source, NSString *result) {
+    BloodSnapTranslateWindowController *ctrl = [[BloodSnapTranslateWindowController alloc] init];
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(260, 200, 680, 480)
                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskNonactivatingPanel)
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
-    panel.title = myss_ui(@"MySs 翻译",@"MySs 翻譯",@"MySs Translate");
+    panel.title = bloodsnap_ui(@"BloodSnap 翻译",@"BloodSnap 翻譯",@"BloodSnap Translate");
     panel.releasedWhenClosed=NO;
     panel.level = NSFloatingWindowLevel;
     panel.floatingPanel = YES;
     panel.delegate = ctrl;
 
     ctrl.panel=panel;
-    workspace_bind(ctrl,workspace_create(panel,nil,source,result,ctrl,myss_ui(@"翻译",@"翻譯",@"Translate")));
+    workspace_bind(ctrl,workspace_create(panel,nil,source,result,ctrl,bloodsnap_ui(@"翻译",@"翻譯",@"Translate")));
     return ctrl;
 }
 
-int32_t myss_mac_translate_window_show(
+int32_t bloodsnap_mac_translate_window_show(
     const uint8_t *source_utf8,
     uint64_t source_len,
     const uint8_t *result_utf8,
     uint64_t result_len
 ) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        myss_mac_translate_window_close();
+        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
+        bloodsnap_mac_translate_window_close();
         NSString *src = win_copy_utf8(source_utf8, source_len);
         NSString *res = win_copy_utf8(result_utf8, result_len);
-        MyssTranslateWindowController *ctrl = win_build_translate_controller(src, res);
+        BloodSnapTranslateWindowController *ctrl = win_build_translate_controller(src, res);
         g_trans_ctrl = ctrl;
-        myss_surface(ctrl.panel);
+        bloodsnap_surface(ctrl.panel);
         [ctrl.panel center];
         [ctrl.panel makeKeyAndOrderFront:nil];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-int32_t myss_mac_translate_profile_pending(void) {
-    return g_trans_ctrl.awaitingProfile && g_trans_ctrl.workspace.engine.indexOfSelectedItem==MyssProfile;
+int32_t bloodsnap_mac_translate_profile_pending(void) {
+    return g_trans_ctrl.awaitingProfile && g_trans_ctrl.workspace.engine.indexOfSelectedItem==BloodSnapProfile;
 }
 
-int32_t myss_mac_translate_native(const uint8_t *source, uint64_t length, int32_t replace, int32_t configured) {
-    if (replace) { myss_replace_selected(); return 1; }
-    MyssTranslateWindowController *ctrl=g_trans_ctrl;
-    MyssTextWorkspace *root=ctrl.workspace;
+int32_t bloodsnap_mac_translate_native(const uint8_t *source, uint64_t length, int32_t replace, int32_t configured) {
+    if (replace) { bloodsnap_replace_selected(); return 1; }
+    BloodSnapTranslateWindowController *ctrl=g_trans_ctrl;
+    BloodSnapTextWorkspace *root=ctrl.workspace;
     NSString *text=win_copy_utf8(source,length);
     if (!ctrl || ![ctrl.sourceView.string isEqual:text]) return 1;
-    MyssEngine engine=root.engine.indexOfSelectedItem;
-    BOOL compare=engine==MyssCompare;
-    if (engine==MyssProfile && root.state==MyssStopped) return 1;
+    BloodSnapEngine engine=root.engine.indexOfSelectedItem;
+    BOOL compare=engine==BloodSnapCompare;
+    if (engine==BloodSnapProfile && root.state==BloodSnapStopped) return 1;
     [root showResult:YES compare:compare];
-    if (engine==MyssProfile) {
+    if (engine==BloodSnapProfile) {
         ctrl.awaitingProfile=configured;
-        root.state=configured ? MyssRunning : MyssFailed;
-        if (!configured) [root display:myss_ui(@"未找到配置文件服务，请选择 Apple 或设置自定义模型",@"找不到設定檔服務，請選擇 Apple 或設定自訂模型",@"No profile available. Choose Apple or configure a custom model.") secondary:NO valid:NO];
+        root.state=configured ? BloodSnapRunning : BloodSnapFailed;
+        if (!configured) [root display:bloodsnap_ui(@"未找到配置文件服务，请选择 Apple 或设置自定义模型",@"找不到設定檔服務，請選擇 Apple 或設定自訂模型",@"No profile available. Choose Apple or configure a custom model.") secondary:NO valid:NO];
         return !configured;
     }
     [ctrl.localJob cancel]; [ctrl.remoteJob cancel];
-    BOOL retry=compare && root.state==MyssFailed;
-    ctrl.localJob=engine==MyssModel || (retry && root.resultCopy.enabled) ? nil : [MyssLanguageJob new];
-    ctrl.remoteJob=engine==MyssApple || (retry && root.otherCopy.enabled) ? nil : [MyssLanguageJob new];
-    root.state=MyssRunning;
+    BOOL retry=compare && root.state==BloodSnapFailed;
+    ctrl.localJob=engine==BloodSnapModel || (retry && root.resultCopy.enabled) ? nil : [BloodSnapLanguageJob new];
+    ctrl.remoteJob=engine==BloodSnapApple || (retry && root.otherCopy.enabled) ? nil : [BloodSnapLanguageJob new];
+    root.state=BloodSnapRunning;
     for (int index=0;index<(compare?2:1);index++) {
-        BOOL remote=index || engine==MyssModel;
-        MyssLanguageJob *job=remote ? ctrl.remoteJob : ctrl.localJob;
+        BOOL remote=index || engine==BloodSnapModel;
+        BloodSnapLanguageJob *job=remote ? ctrl.remoteJob : ctrl.localJob;
         if (!job) continue;
         job.sourceLanguage=root.sourceCode; job.targetLanguage=root.targetCode;
         [root display:root.status.stringValue secondary:index valid:NO];
-        __weak MyssTranslateWindowController *weak=ctrl;
+        __weak BloodSnapTranslateWindowController *weak=ctrl;
         [job run:@[text] image:nil remote:remote completion:^(NSArray *lines,NSString *error){
-            MyssTranslateWindowController *owner=weak;
-            MyssTextWorkspace *view=owner.workspace;
+            BloodSnapTranslateWindowController *owner=weak;
+            BloodSnapTextWorkspace *view=owner.workspace;
             if (remote) owner.remoteJob=nil; else owner.localJob=nil;
             [view display:lines.firstObject ?: error secondary:index valid:lines.count>0];
             if (!owner.remoteJob && !owner.localJob) {
-                view.state=view.resultCopy.enabled && (!compare || view.otherCopy.enabled) ? MyssDone : MyssFailed;
+                view.state=view.resultCopy.enabled && (!compare || view.otherCopy.enabled) ? BloodSnapDone : BloodSnapFailed;
             }
         }];
     }
@@ -783,16 +783,16 @@ int32_t myss_mac_translate_native(const uint8_t *source, uint64_t length, int32_
 
 #include "image_translation.h"
 
-int32_t myss_mac_translate_window_update(
+int32_t bloodsnap_mac_translate_window_update(
     const uint8_t *result_utf8,
     uint64_t result_len,
     const uint8_t *status_utf8,
     uint64_t status_len
 ) {
     @autoreleasepool {
-        MyssTranslateWindowController *ctrl = g_trans_ctrl;
-        if (ctrl == nil) return MYSS_MAC_ERR_NOT_FOUND;
-        if (!ctrl.awaitingProfile) return MYSS_MAC_OK;
+        BloodSnapTranslateWindowController *ctrl = g_trans_ctrl;
+        if (ctrl == nil) return BLOODSNAP_MAC_ERR_NOT_FOUND;
+        if (!ctrl.awaitingProfile) return BLOODSNAP_MAC_OK;
         NSString *text=win_copy_utf8(result_utf8,result_len);
         NSString *st=win_copy_utf8(status_utf8,status_len);
         BOOL running=[st hasPrefix:@"Streaming"], done=[st isEqual:@"Done"] && text.length;
@@ -802,18 +802,18 @@ int32_t myss_mac_translate_window_update(
             for (NSNumber *candidate in @[@401,@403,@402,@429,@408,@500,@503]) {
                 if ([st containsString:candidate.stringValue]) code=candidate.integerValue;
             }
-            if ([st containsString:@"413"]) text=myss_ui(@"译文过长，请分段翻译",@"譯文過長，請分段翻譯",@"Response too long. Translate in smaller sections.");
-            else if (![st isEqual:@"Auth required"] || !text.length) text=myss_service_error(code,nil,nil);
+            if ([st containsString:@"413"]) text=bloodsnap_ui(@"译文过长，请分段翻译",@"譯文過長，請分段翻譯",@"Response too long. Translate in smaller sections.");
+            else if (![st isEqual:@"Auth required"] || !text.length) text=bloodsnap_service_error(code,nil,nil);
         }
         [ctrl.workspace display:text secondary:NO valid:done];
-        ctrl.workspace.state=running ? MyssRunning : done ? MyssDone : MyssFailed;
-        return MYSS_MAC_OK;
+        ctrl.workspace.state=running ? BloodSnapRunning : done ? BloodSnapDone : BloodSnapFailed;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_translate_window_close(void) {
+void bloodsnap_mac_translate_window_close(void) {
     @autoreleasepool {
-        MyssTranslateWindowController *ctrl = g_trans_ctrl;
+        BloodSnapTranslateWindowController *ctrl = g_trans_ctrl;
         g_trans_ctrl = nil;
         [ctrl.localJob cancel]; [ctrl.remoteJob cancel];
         ctrl.localJob=nil; ctrl.remoteJob=nil;
@@ -822,7 +822,7 @@ void myss_mac_translate_window_close(void) {
             [ctrl.workspace showResult:NO compare:NO];
             [ctrl.workspace display:@"" secondary:NO valid:NO];
             [ctrl.workspace display:@"" secondary:YES valid:NO];
-            ctrl.workspace.state=MyssReady;
+            ctrl.workspace.state=BloodSnapReady;
         }
         if (ctrl.panel != nil) {
             ctrl.panel.delegate = nil;
@@ -837,7 +837,7 @@ void myss_mac_translate_window_close(void) {
 
 /* ---- NSURLSessionDataDelegate Ephemeral Streaming SSE Client ---- */
 
-@interface MyssSseStreamDelegate : NSObject <NSURLSessionDataDelegate>
+@interface BloodSnapSseStreamDelegate : NSObject <NSURLSessionDataDelegate>
 @property (nonatomic, assign) uint64_t streamId;
 @property (nonatomic) NSUInteger received;
 @property (nonatomic, strong) NSData *partialUTF8;
@@ -847,9 +847,9 @@ void myss_mac_translate_window_close(void) {
 @end
 
 static pthread_mutex_t g_sse_mu = PTHREAD_MUTEX_INITIALIZER;
-static NSMutableDictionary<NSNumber *, MyssSseStreamDelegate *> *g_sse_streams = nil;
+static NSMutableDictionary<NSNumber *, BloodSnapSseStreamDelegate *> *g_sse_streams = nil;
 
-@implementation MyssSseStreamDelegate
+@implementation BloodSnapSseStreamDelegate
 
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
@@ -886,8 +886,8 @@ didReceiveResponse:(NSURLResponse *)response
             if (!last) return;
             data=[data subdataWithRange:NSMakeRange(0,last)];
         }
-        myss_mac_event_push_bytes(
-            MYSS_EVENT_SSE_CHUNK,
+        bloodsnap_mac_event_push_bytes(
+            BLOODSNAP_EVENT_SSE_CHUNK,
             (int64_t)self.streamId,
             (int64_t)self.statusCode,
             0, 0,
@@ -903,8 +903,8 @@ didCompleteWithError:(NSError *)error {
     (void)task;
     if (error || self.statusCode<200 || self.statusCode>=300 || self.partialUTF8.length) {
         NSData *msg = [[NSString stringWithFormat:@"HTTP %ld",(long)self.statusCode] dataUsingEncoding:NSUTF8StringEncoding];
-        myss_mac_event_push_bytes(
-            MYSS_EVENT_SSE_ERROR,
+        bloodsnap_mac_event_push_bytes(
+            BLOODSNAP_EVENT_SSE_ERROR,
             (int64_t)self.streamId,
             (int64_t)self.statusCode,
             (int64_t)error.code,
@@ -913,7 +913,7 @@ didCompleteWithError:(NSError *)error {
             (uint64_t)msg.length
         );
     } else {
-        myss_mac_event_push(MYSS_EVENT_SSE_DONE, (int64_t)self.streamId, (int64_t)self.statusCode, 0, 0, 0, 0);
+        bloodsnap_mac_event_push(BLOODSNAP_EVENT_SSE_DONE, (int64_t)self.streamId, (int64_t)self.statusCode, 0, 0, 0, 0);
     }
     pthread_mutex_lock(&g_sse_mu);
     if (g_sse_streams[@(self.streamId)]==self) [g_sse_streams removeObjectForKey:@(self.streamId)];
@@ -923,7 +923,7 @@ didCompleteWithError:(NSError *)error {
 
 @end
 
-int32_t myss_mac_http_stream_post_start(
+int32_t bloodsnap_mac_http_stream_post_start(
     uint64_t stream_id,
     const uint8_t *url,
     uint64_t url_len,
@@ -937,7 +937,7 @@ int32_t myss_mac_http_stream_post_start(
         NSString *urlStr = win_copy_utf8(url, url_len);
         NSURL *nsUrl = [NSURL URLWithString:urlStr];
         if (nsUrl == nil || (![nsUrl.scheme isEqualToString:@"https"] && ![nsUrl.scheme isEqualToString:@"http"])) {
-            return MYSS_MAC_ERR_INVALID_URL;
+            return BLOODSNAP_MAC_ERR_INVALID_URL;
         }
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsUrl];
         req.HTTPMethod = @"POST";
@@ -952,7 +952,7 @@ int32_t myss_mac_http_stream_post_start(
             req.HTTPBody = [NSData dataWithBytes:body length:(size_t)body_len];
         }
 
-        MyssSseStreamDelegate *del = [[MyssSseStreamDelegate alloc] init];
+        BloodSnapSseStreamDelegate *del = [[BloodSnapSseStreamDelegate alloc] init];
         del.streamId = stream_id;
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.HTTPShouldSetCookies = NO;
@@ -968,14 +968,14 @@ int32_t myss_mac_http_stream_post_start(
         pthread_mutex_unlock(&g_sse_mu);
 
         [task resume];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_http_stream_cancel(uint64_t stream_id) {
+void bloodsnap_mac_http_stream_cancel(uint64_t stream_id) {
     @autoreleasepool {
         pthread_mutex_lock(&g_sse_mu);
-        MyssSseStreamDelegate *del = g_sse_streams[@(stream_id)];
+        BloodSnapSseStreamDelegate *del = g_sse_streams[@(stream_id)];
         [g_sse_streams removeObjectForKey:@(stream_id)];
         pthread_mutex_unlock(&g_sse_mu);
         if (del != nil) {
@@ -989,7 +989,7 @@ void myss_mac_http_stream_cancel(uint64_t stream_id) {
 
 static AVSpeechSynthesizer *g_tts = nil;
 
-int32_t myss_mac_tts_speak(
+int32_t bloodsnap_mac_tts_speak(
     const uint8_t *text_utf8,
     uint64_t text_len,
     const uint8_t *lang_bcp47,
@@ -997,7 +997,7 @@ int32_t myss_mac_tts_speak(
 ) {
     @autoreleasepool {
         NSString *text = win_copy_utf8(text_utf8, text_len);
-        if (text.length == 0) return MYSS_MAC_ERR_INVALID_ARG;
+        if (text.length == 0) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         if (g_tts == nil) g_tts = [[AVSpeechSynthesizer alloc] init];
         if (g_tts.isSpeaking) [g_tts stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
         AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:text];
@@ -1007,11 +1007,11 @@ int32_t myss_mac_tts_speak(
             if (v != nil) utt.voice = v;
         }
         [g_tts speakUtterance:utt];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_tts_stop(void) {
+void bloodsnap_mac_tts_stop(void) {
     @autoreleasepool {
         if (g_tts != nil) {
             [g_tts stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
@@ -1020,51 +1020,51 @@ void myss_mac_tts_stop(void) {
     }
 }
 
-int32_t myss_mac_nl_detect_language(
+int32_t bloodsnap_mac_nl_detect_language(
     const uint8_t *text_utf8,
     uint64_t text_len,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
     @autoreleasepool {
-        if (out_token == NULL || out_len == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+        if (out_token == NULL || out_len == NULL) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         *out_token = 0u;
         *out_len = 0u;
         NSString *text = win_copy_utf8(text_utf8, text_len);
-        if (text.length == 0) return MYSS_MAC_ERR_INVALID_ARG;
+        if (text.length == 0) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         NLLanguageRecognizer *rec = [[NLLanguageRecognizer alloc] init];
         [rec processString:text];
         NLLanguage dom = rec.dominantLanguage;
         NSString *code = dom ?: @"und";
         NSData *utf8 = [code dataUsingEncoding:NSUTF8StringEncoding];
-        return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
     }
 }
 
 /* ---- Selection Bubble, Extended AX Reader (60ms timeout + AXSecureTextField + dlsym AXTextMarkerRange) ---- */
 
-@interface MyssSelectionBubbleController : NSObject
+@interface BloodSnapSelectionBubbleController : NSObject
 @property (nonatomic, strong) NSPanel *panel;
 @end
 
-@implementation MyssSelectionBubbleController
-- (void)act:(NSButton *)sender { myss_selection_action(sender.tag); }
+@implementation BloodSnapSelectionBubbleController
+- (void)act:(NSButton *)sender { bloodsnap_selection_action(sender.tag); }
 @end
 
-static MyssSelectionBubbleController *g_bubble_ctrl = nil;
+static BloodSnapSelectionBubbleController *g_bubble_ctrl = nil;
 
-int32_t myss_mac_selection_bubble_show(double x, double y, int32_t editable) {
+int32_t bloodsnap_mac_selection_bubble_show(double x, double y, int32_t editable) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        myss_mac_selection_bubble_close();
-        NSArray *order=[NSUserDefaults.standardUserDefaults arrayForKey:@"MySs.actions"] ?: @[@1,@2,@3,@4,@5,@6,@7,@8,@9,@10,@11];
+        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
+        bloodsnap_mac_selection_bubble_close();
+        NSArray *order=[NSUserDefaults.standardUserDefaults arrayForKey:@"BloodSnap.actions"] ?: @[@1,@2,@3,@4,@5,@6,@7,@8,@9,@10,@11];
         NSMutableOrderedSet *visible=[NSMutableOrderedSet orderedSet];
         for (id value in order) {
             if (![value respondsToSelector:@selector(integerValue)]) continue;
             NSInteger i=[value integerValue];
             if (i>=1 && i<=11 && (i!=4 || editable)) [visible addObject:@(i)];
         }
-        if (!visible.count) return MYSS_MAC_OK;
+        if (!visible.count) return BLOODSNAP_MAC_OK;
         CGFloat bw=12+visible.count*34;
         for (NSScreen *screen in NSScreen.screens) if (NSPointInRect(NSEvent.mouseLocation,screen.frame)) {
             NSRect v=screen.visibleFrame;
@@ -1079,10 +1079,10 @@ int32_t myss_mac_selection_bubble_show(double x, double y, int32_t editable) {
         panel.backgroundColor = [NSColor windowBackgroundColor];
         panel.hasShadow = YES;
 
-        MyssSelectionBubbleController *ctrl = [[MyssSelectionBubbleController alloc] init];
+        BloodSnapSelectionBubbleController *ctrl = [[BloodSnapSelectionBubbleController alloc] init];
         NSView *cv = panel.contentView;
         NSArray *icons=@[@"character.bubble",@"book",@"speaker.wave.2",@"arrow.left.arrow.right",@"magnifyingglass",@"link",@"doc.on.doc",@"plus.rectangle",@"text.alignleft",@"tray",@"pin"];
-        NSArray *titles=[myss_ui(@"翻译 词典 朗读 原地替换 搜索 打开 复制 追加复制 单行复制 暂存 贴图",@"翻譯 詞典 朗讀 原地替換 搜尋 開啟 複製 追加複製 單行複製 暫存 貼圖",@"Translate Define Speak Replace Search Open Copy Append Single-line Shelf Pin") componentsSeparatedByString:@" "];
+        NSArray *titles=[bloodsnap_ui(@"翻译 词典 朗读 原地替换 搜索 打开 复制 追加复制 单行复制 暂存 贴图",@"翻譯 詞典 朗讀 原地替換 搜尋 開啟 複製 追加複製 單行複製 暫存 貼圖",@"Translate Define Speak Replace Search Open Copy Append Single-line Shelf Pin") componentsSeparatedByString:@" "];
         NSUInteger xPos=6;
         for (NSNumber *number in visible) {
             NSInteger i=number.integerValue-1;
@@ -1094,13 +1094,13 @@ int32_t myss_mac_selection_bubble_show(double x, double y, int32_t editable) {
         ctrl.panel = panel;
         g_bubble_ctrl = ctrl;
         [panel orderFrontRegardless];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_selection_bubble_close(void) {
+void bloodsnap_mac_selection_bubble_close(void) {
     @autoreleasepool {
-        MyssSelectionBubbleController *ctrl = g_bubble_ctrl;
+        BloodSnapSelectionBubbleController *ctrl = g_bubble_ctrl;
         g_bubble_ctrl = nil;
         if (ctrl != nil) {
             [ctrl.panel orderOut:nil];
@@ -1110,22 +1110,22 @@ void myss_mac_selection_bubble_close(void) {
     }
 }
 
-int32_t myss_mac_frontmost_app_info(int32_t *out_pid, uint64_t *out_token, uint64_t *out_len) {
+int32_t bloodsnap_mac_frontmost_app_info(int32_t *out_pid, uint64_t *out_token, uint64_t *out_len) {
     @autoreleasepool {
-        if (out_pid == NULL || out_token == NULL || out_len == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+        if (out_pid == NULL || out_token == NULL || out_len == NULL) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         *out_pid = 0;
         *out_token = 0u;
         *out_len = 0u;
         NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
-        if (front == nil) return MYSS_MAC_ERR_NOT_FOUND;
+        if (front == nil) return BLOODSNAP_MAC_ERR_NOT_FOUND;
         *out_pid = (int32_t)front.processIdentifier;
         NSString *bid = front.bundleIdentifier ?: @"";
         NSData *utf8 = [bid dataUsingEncoding:NSUTF8StringEncoding];
-        return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
     }
 }
 
-int32_t myss_mac_ax_read_selection_ex(
+int32_t bloodsnap_mac_ax_read_selection_ex(
     int32_t *out_is_secure,
     int32_t *out_is_editable,
     int32_t *out_front_pid,
@@ -1134,7 +1134,7 @@ int32_t myss_mac_ax_read_selection_ex(
 ) {
     @autoreleasepool {
         if (out_is_secure == NULL || out_is_editable == NULL || out_front_pid == NULL || out_token == NULL || out_len == NULL) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         *out_is_secure = 0;
         *out_is_editable = 0;
@@ -1144,16 +1144,16 @@ int32_t myss_mac_ax_read_selection_ex(
 
         NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
         if (front != nil) *out_front_pid = (int32_t)front.processIdentifier;
-        if (!AXIsProcessTrusted()) return MYSS_MAC_ERR_NO_PERMISSION;
+        if (!AXIsProcessTrusted()) return BLOODSNAP_MAC_ERR_NO_PERMISSION;
 
         AXUIElementRef sysWide = AXUIElementCreateSystemWide();
-        if (sysWide == NULL) return MYSS_MAC_ERR_FAILED;
+        if (sysWide == NULL) return BLOODSNAP_MAC_ERR_FAILED;
         AXUIElementSetMessagingTimeout(sysWide, 0.06f); /* 60ms MSnip budget */
 
         CFTypeRef focused = NULL;
         AXError err = AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute, &focused);
         CFRelease(sysWide);
-        if (err != kAXErrorSuccess || focused == NULL) return MYSS_MAC_ERR_NOT_FOUND;
+        if (err != kAXErrorSuccess || focused == NULL) return BLOODSNAP_MAC_ERR_NOT_FOUND;
 
         AXUIElementRef elem = (AXUIElementRef)focused;
         AXUIElementSetMessagingTimeout(elem, 0.06f);
@@ -1165,7 +1165,7 @@ int32_t myss_mac_ax_read_selection_ex(
                 *out_is_secure = 1;
                 CFRelease(roleVal);
                 CFRelease(focused);
-                return MYSS_MAC_ERR_NO_PERMISSION;
+                return BLOODSNAP_MAC_ERR_NO_PERMISSION;
             }
             CFRelease(roleVal);
         }
@@ -1175,7 +1175,7 @@ int32_t myss_mac_ax_read_selection_ex(
                 *out_is_secure = 1;
                 CFRelease(subroleVal);
                 CFRelease(focused);
-                return MYSS_MAC_ERR_NO_PERMISSION;
+                return BLOODSNAP_MAC_ERR_NO_PERMISSION;
             }
             CFRelease(subroleVal);
         }
@@ -1185,7 +1185,7 @@ int32_t myss_mac_ax_read_selection_ex(
         if (protectedValue) {
             BOOL secure=CFEqual(protectedValue,kCFBooleanTrue);
             CFRelease(protectedValue);
-            if (secure) { *out_is_secure=1; CFRelease(focused); return MYSS_MAC_ERR_NO_PERMISSION; }
+            if (secure) { *out_is_secure=1; CFRelease(focused); return BLOODSNAP_MAC_ERR_NO_PERMISSION; }
         }
         Boolean settable = false;
         if (AXUIElementIsAttributeSettable(elem, kAXSelectedTextAttribute, &settable) == kAXErrorSuccess && settable) {
@@ -1236,18 +1236,18 @@ int32_t myss_mac_ax_read_selection_ex(
         }
         CFRelease(focused);
 
-        if (selected == nil || selected.length == 0) return MYSS_MAC_ERR_NOT_FOUND;
+        if (selected == nil || selected.length == 0) return BLOODSNAP_MAC_ERR_NOT_FOUND;
         NSData *utf8 = [selected dataUsingEncoding:NSUTF8StringEncoding];
-        return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
     }
 }
 
-int32_t myss_mac_input_replace_paste_to_pid(int32_t pid, const uint8_t *utf8, uint64_t len) {
+int32_t bloodsnap_mac_input_replace_paste_to_pid(int32_t pid, const uint8_t *utf8, uint64_t len) {
     @autoreleasepool {
-        if (pid <= 0 || utf8 == NULL || len == 0u) return MYSS_MAC_ERR_INVALID_ARG;
+        if (pid <= 0 || utf8 == NULL || len == 0u) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         NSString *text = win_copy_utf8(utf8, len);
-        if (text.length == 0) return MYSS_MAC_ERR_INVALID_ARG;
-        if (!AXIsProcessTrusted() || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid) return MYSS_MAC_ERR_NO_PERMISSION;
+        if (text.length == 0) return BLOODSNAP_MAC_ERR_INVALID_ARG;
+        if (!AXIsProcessTrusted() || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid) return BLOODSNAP_MAC_ERR_NO_PERMISSION;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         // Do not materialize a large image or destroy non-text pasteboard items.
         if (pb.pasteboardItems.count>1 || (pb.types.count && (pb.types.count>1 || ![pb.types containsObject:NSPasteboardTypeString]))) {
@@ -1256,18 +1256,18 @@ int32_t myss_mac_input_replace_paste_to_pid(int32_t pid, const uint8_t *utf8, ui
             AXUIElementSetMessagingTimeout(app,.08);
             AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute,&focus);
             CFRelease(app);
-            if (!focus) return MYSS_MAC_ERR_FAILED;
+            if (!focus) return BLOODSNAP_MAC_ERR_FAILED;
             AXError err=AXUIElementSetAttributeValue((AXUIElementRef)focus,kAXSelectedTextAttribute,(__bridge CFStringRef)text);
             CFRelease(focus);
-            return err==kAXErrorSuccess ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+            return err==kAXErrorSuccess ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
         }
         NSInteger before=pb.changeCount;
         NSString *old=[pb stringForType:NSPasteboardTypeString];
-        if ((pb.types.count && !old) || pb.changeCount!=before || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid) return MYSS_MAC_ERR_FAILED;
+        if ((pb.types.count && !old) || pb.changeCount!=before || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid) return BLOODSNAP_MAC_ERR_FAILED;
         NSInteger cleared=[pb clearContents];
         if (pb.changeCount!=cleared || ![pb setString:text forType:NSPasteboardTypeString]) {
             if (old && pb.changeCount==cleared) [pb setString:old forType:NSPasteboardTypeString];
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         NSInteger change=pb.changeCount;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
@@ -1283,15 +1283,15 @@ int32_t myss_mac_input_replace_paste_to_pid(int32_t pid, const uint8_t *utf8, ui
         if (down != NULL && up != NULL) {
             CGEventSetFlags(down, kCGEventFlagMaskCommand);
             CGEventSetFlags(up, kCGEventFlagMaskCommand);
-            CGEventSetIntegerValueField(down, kCGEventSourceUserData, 0x4D595353LL);
-            CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x4D595353LL);
+            CGEventSetIntegerValueField(down, kCGEventSourceUserData, 0x42534E50LL);
+            CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x42534E50LL);
             CGEventPostToPid((pid_t)pid, down);
             CGEventPostToPid((pid_t)pid, up);
         }
         if (down != NULL) CFRelease(down);
         if (up != NULL) CFRelease(up);
         if (src != NULL) CFRelease(src);
-        return down && up ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+        return down && up ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
     }
 }
 
@@ -1303,33 +1303,33 @@ int32_t myss_mac_input_replace_paste_to_pid(int32_t pid, const uint8_t *utf8, ui
 
 #include "settings_window.h"
 
-int32_t myss_mac_settings_window_show(const uint8_t *config_json, uint64_t config_len) {
+int32_t bloodsnap_mac_settings_window_show(const uint8_t *config_json, uint64_t config_len) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
+        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
         BOOL services=workspace_services_requested;
         workspace_services_requested=NO;
         if (g_settings_ctrl.window.visible) {
             if (services) [g_settings_ctrl selectPage:4];
             win_activate_app();
             [g_settings_ctrl.window makeKeyAndOrderFront:nil];
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
-        myss_mac_settings_window_close();
+        bloodsnap_mac_settings_window_close();
         NSString *json = win_copy_utf8(config_json, config_len);
-        MyssSettingsWindowController *ctrl = win_build_settings_controller(@"zh-Hans", json);
+        BloodSnapSettingsWindowController *ctrl = win_build_settings_controller(@"zh-Hans", json);
         g_settings_ctrl = ctrl;
         if (services) [ctrl selectPage:4];
-        myss_surface(ctrl.window);
+        bloodsnap_surface(ctrl.window);
         win_activate_app();
         [ctrl.window center];
         [ctrl.window makeKeyAndOrderFront:nil];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_settings_window_close(void) {
+void bloodsnap_mac_settings_window_close(void) {
     @autoreleasepool {
-        MyssSettingsWindowController *ctrl = g_settings_ctrl;
+        BloodSnapSettingsWindowController *ctrl = g_settings_ctrl;
         g_settings_ctrl = nil;
         if (ctrl != nil) {
             ctrl.window.delegate = nil;
@@ -1342,16 +1342,16 @@ void myss_mac_settings_window_close(void) {
 
 /* ---- History Preview & QuickAccess Floating Card ---- */
 
-@interface MyssQuickAccessController : NSObject <NSWindowDelegate>
+@interface BloodSnapQuickAccessController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSPanel *panel;
 @property (nonatomic, strong) NSTimer *dismissTimer;
 - (void)cancelTimer;
 @end
 
 static NSPanel *g_quick_panel = nil;
-static MyssQuickAccessController *g_quick_ctrl = nil;
+static BloodSnapQuickAccessController *g_quick_ctrl = nil;
 
-@implementation MyssQuickAccessController
+@implementation BloodSnapQuickAccessController
 - (void)cancelTimer {
     if (self.dismissTimer != nil) {
         [self.dismissTimer invalidate];
@@ -1370,7 +1370,7 @@ static MyssQuickAccessController *g_quick_ctrl = nil;
     self.panel.delegate = nil;
     self.panel.contentView = nil;
     self.panel = nil;
-    myss_mac_reclaim_memory();
+    bloodsnap_mac_reclaim_memory();
 }
 @end
 
@@ -1410,20 +1410,20 @@ static NSImage *win_thumbnail_from_cgimage(CGImageRef src, uint32_t max_edge) {
 }
 
 static int32_t win_quick_access_show_image(NSImage *thumb, NSString *titleStr) {
-    if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-    myss_mac_quick_access_close();
+    if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
+    bloodsnap_mac_quick_access_close();
     NSScreen *screen = [NSScreen mainScreen];
     NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
     NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(vis) - 248.0, NSMinY(vis) + 24.0, 232.0, 160.0)
                                             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskNonactivatingPanel)
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
-    p.title = titleStr ?: @"MySs";
+    p.title = titleStr ?: @"BloodSnap";
     p.level = NSFloatingWindowLevel;
     p.floatingPanel = YES;
     p.releasedWhenClosed = NO;
 
-    MyssQuickAccessController *ctrl = [[MyssQuickAccessController alloc] init];
+    BloodSnapQuickAccessController *ctrl = [[BloodSnapQuickAccessController alloc] init];
     ctrl.panel = p;
     p.delegate = ctrl;
 
@@ -1433,10 +1433,10 @@ static int32_t win_quick_access_show_image(NSImage *thumb, NSString *titleStr) {
     iv.accessibilityLabel = @"Quick access capture thumbnail";
     [p.contentView addSubview:iv];
 
-    __weak MyssQuickAccessController *weakCtrl = ctrl;
+    __weak BloodSnapQuickAccessController *weakCtrl = ctrl;
     ctrl.dismissTimer = [NSTimer scheduledTimerWithTimeInterval:3.5 repeats:NO block:^(__unused NSTimer *timer) {
         @autoreleasepool {
-            MyssQuickAccessController *strongCtrl = weakCtrl;
+            BloodSnapQuickAccessController *strongCtrl = weakCtrl;
             if (strongCtrl == nil) return;
             [strongCtrl cancelTimer];
             NSPanel *panel = strongCtrl.panel;
@@ -1446,7 +1446,7 @@ static int32_t win_quick_access_show_image(NSImage *thumb, NSString *titleStr) {
             } else if (g_quick_ctrl == strongCtrl) {
                 g_quick_ctrl = nil;
                 g_quick_panel = nil;
-                myss_mac_reclaim_memory();
+                bloodsnap_mac_reclaim_memory();
             }
         }
     }];
@@ -1454,23 +1454,23 @@ static int32_t win_quick_access_show_image(NSImage *thumb, NSString *titleStr) {
     g_quick_ctrl = ctrl;
     g_quick_panel = p;
     [p orderFrontRegardless];
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-int32_t myss_mac_quick_access_show_cgimage(
+int32_t bloodsnap_mac_quick_access_show_cgimage(
     void *cgimage_ptr,
     const uint8_t *title_utf8,
     uint64_t title_len
 ) {
     @autoreleasepool {
-        if (cgimage_ptr == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+        if (cgimage_ptr == NULL) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         NSImage *thumb = win_thumbnail_from_cgimage((CGImageRef)cgimage_ptr, 480u);
         NSString *title = win_copy_utf8(title_utf8, title_len);
         return win_quick_access_show_image(thumb, title);
     }
 }
 
-int32_t myss_mac_quick_access_show(
+int32_t bloodsnap_mac_quick_access_show(
     const uint8_t *rgba,
     uint64_t len,
     uint32_t w,
@@ -1485,9 +1485,9 @@ int32_t myss_mac_quick_access_show(
     }
 }
 
-void myss_mac_quick_access_close(void) {
+void bloodsnap_mac_quick_access_close(void) {
     @autoreleasepool {
-        MyssQuickAccessController *ctrl = g_quick_ctrl;
+        BloodSnapQuickAccessController *ctrl = g_quick_ctrl;
         NSPanel *p = g_quick_panel;
         g_quick_ctrl = nil;
         g_quick_panel = nil;
@@ -1507,14 +1507,14 @@ void myss_mac_quick_access_close(void) {
 
 /* ---- Smart Clipboard Projection (`NSPasteboardItemDataProvider` Lazy Promise) ---- */
 
-@interface MyssLazyPngProvider : NSObject <NSPasteboardItemDataProvider>
+@interface BloodSnapLazyPngProvider : NSObject <NSPasteboardItemDataProvider>
 @property (nonatomic, strong) NSData *pngData;
 @property (nonatomic, copy) NSString *filePath;
 @end
 
-static MyssLazyPngProvider *g_lazy_provider = nil;
+static BloodSnapLazyPngProvider *g_lazy_provider = nil;
 
-@implementation MyssLazyPngProvider
+@implementation BloodSnapLazyPngProvider
 - (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
     (void)pasteboard;
     if ([type isEqualToString:NSPasteboardTypePNG] || [type isEqualToString:NSPasteboardTypeTIFF]) {
@@ -1541,18 +1541,18 @@ static MyssLazyPngProvider *g_lazy_provider = nil;
     if (g_lazy_provider == self) {
         g_lazy_provider = nil;
     }
-    myss_mac_reclaim_memory();
+    bloodsnap_mac_reclaim_memory();
 }
 @end
 
-static int myss_projection(NSString *bundle) {
+static int bloodsnap_projection(NSString *bundle) {
     if ([bundle isEqual:@"com.apple.finder"]) return 1;
     if ([@[@"com.apple.Terminal",@"com.googlecode.iterm2",@"dev.warp.Warp-Stable",@"com.mitchellh.ghostty",@"net.kovidgoyal.kitty",@"org.alacritty",@"com.github.wez.wezterm"] containsObject:bundle]) return 2;
     return 3;
 }
 
-static int32_t myss_promise_png(NSPasteboard *pb, NSData *owned, NSString *path, BOOL includeURL) {
-    MyssLazyPngProvider *provider=[MyssLazyPngProvider new];
+static int32_t bloodsnap_promise_png(NSPasteboard *pb, NSData *owned, NSString *path, BOOL includeURL) {
+    BloodSnapLazyPngProvider *provider=[BloodSnapLazyPngProvider new];
     provider.pngData=owned;
     provider.filePath=path;
     NSPasteboardItem *item=[NSPasteboardItem new];
@@ -1565,12 +1565,12 @@ static int32_t myss_promise_png(NSPasteboard *pb, NSData *owned, NSString *path,
     BOOL tiff = w && h && (uint64_t)ntohl(w)*ntohl(h) <= 12000000;
     [item setDataProvider:provider forTypes:tiff ? @[NSPasteboardTypePNG,NSPasteboardTypeTIFF] : @[NSPasteboardTypePNG]];
     if (includeURL) [item setString:[NSURL fileURLWithPath:path].absoluteString forType:NSPasteboardTypeFileURL];
-    if (![pb writeObjects:@[item]]) return MYSS_MAC_ERR_FAILED;
+    if (![pb writeObjects:@[item]]) return BLOODSNAP_MAC_ERR_FAILED;
     g_lazy_provider=provider;
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-static int32_t myss_write_projection(NSPasteboard *pb, NSString *bundle,
+static int32_t bloodsnap_write_projection(NSPasteboard *pb, NSString *bundle,
     const uint8_t *png,
     uint64_t png_len,
     const uint8_t *file_path,
@@ -1578,20 +1578,20 @@ static int32_t myss_write_projection(NSPasteboard *pb, NSString *bundle,
     int32_t mode
 ) {
     @autoreleasepool {
-        if (png == NULL || png_len == 0u || png_len > MYSS_MAC_MAX_BUF_BYTES) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+        if (png == NULL || png_len == 0u || png_len > BLOODSNAP_MAC_MAX_BUF_BYTES) {
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         NSData *pngData = [NSData dataWithBytesNoCopy:(void *)png length:(size_t)png_len freeWhenDone:NO];
         NSString *pathStr = win_copy_utf8(file_path, file_path_len);
         if (mode == 3) {
-            mode = myss_projection(bundle);
+            mode = bloodsnap_projection(bundle);
             if (mode == 3 && !pathStr.length) {
                 NSData *owned = [NSData dataWithBytes:png length:(NSUInteger)png_len];
                 [pb clearContents];
-                return myss_promise_png(pb,owned,nil,NO);
+                return bloodsnap_promise_png(pb,owned,nil,NO);
             }
             if (!pathStr.length) {
-                NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"MySs-Clipboard"];
+                NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"BloodSnap-Clipboard"];
                 NSFileManager *files = NSFileManager.defaultManager;
                 [files createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil];
                 for (NSString *name in [files contentsOfDirectoryAtPath:dir error:nil]) {
@@ -1608,55 +1608,55 @@ static int32_t myss_write_projection(NSPasteboard *pb, NSString *bundle,
 
         if (mode == 2 && pathStr.length > 0) {
             g_lazy_provider = nil;
-            return [pb setString:pathStr forType:NSPasteboardTypeString] ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+            return [pb setString:pathStr forType:NSPasteboardTypeString] ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
         }
-        if (mode==3 || mode==1) return myss_promise_png(pb,nil,pathStr,mode==1);
+        if (mode==3 || mode==1) return bloodsnap_promise_png(pb,nil,pathStr,mode==1);
         g_lazy_provider = nil;
         NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
         [item setData:pngData forType:NSPasteboardTypePNG];
-        return [pb writeObjects:@[item]] ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+        return [pb writeObjects:@[item]] ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
     }
 }
 
-int32_t myss_mac_clipboard_write_smart(const uint8_t *png,uint64_t len,const uint8_t *path,uint64_t pathLen,int32_t mode) {
+int32_t bloodsnap_mac_clipboard_write_smart(const uint8_t *png,uint64_t len,const uint8_t *path,uint64_t pathLen,int32_t mode) {
     NSString *bundle=NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
-    return myss_write_projection(NSPasteboard.generalPasteboard,bundle,png,len,path,pathLen,mode);
+    return bloodsnap_write_projection(NSPasteboard.generalPasteboard,bundle,png,len,path,pathLen,mode);
 }
 
 #include "longshot_process.h"
 
 /* ---- SMAppService Login Item, CopySymbolicHotKeys Conflict Scanner, OS Build & Memory Relief ---- */
 
-int32_t myss_mac_login_item_get(void) {
+int32_t bloodsnap_mac_login_item_get(void) {
     @autoreleasepool {
         SMAppServiceStatus st = [SMAppService mainAppService].status;
         return (st == SMAppServiceStatusEnabled) ? 1 : 0;
     }
 }
 
-int32_t myss_mac_login_item_set(int32_t enabled) {
+int32_t bloodsnap_mac_login_item_set(int32_t enabled) {
     @autoreleasepool {
         NSError *err = nil;
         BOOL ok = (enabled != 0)
             ? [[SMAppService mainAppService] registerAndReturnError:&err]
             : [[SMAppService mainAppService] unregisterAndReturnError:&err];
-        return (ok && err == nil) ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+        return (ok && err == nil) ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
     }
 }
 
-int32_t myss_mac_system_hotkey_conflicts(
+int32_t bloodsnap_mac_system_hotkey_conflicts(
     uint32_t keycode,
     uint32_t modifiers,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
     @autoreleasepool {
-        if (out_token == NULL || out_len == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+        if (out_token == NULL || out_len == NULL) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         *out_token = 0u;
         *out_len = 0u;
         CFArrayRef list = NULL;
         if (CopySymbolicHotKeys(&list) != noErr || list == NULL) {
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
         NSArray *arr = (__bridge_transfer NSArray *)list;
         NSMutableArray<NSString *> *hits = [NSMutableArray array];
@@ -1676,27 +1676,27 @@ int32_t myss_mac_system_hotkey_conflicts(
         }
         NSString *joined = [hits componentsJoinedByString:@"\n"];
         NSData *utf8 = [joined dataUsingEncoding:NSUTF8StringEncoding];
-        return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
     }
 }
 
-int32_t myss_mac_os_build_version(uint64_t *out_token, uint64_t *out_len) {
+int32_t bloodsnap_mac_os_build_version(uint64_t *out_token, uint64_t *out_len) {
     @autoreleasepool {
-        if (out_token == NULL || out_len == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+        if (out_token == NULL || out_len == NULL) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         char buf[128];
         size_t sz = sizeof(buf);
         if (sysctlbyname("kern.osversion", buf, &sz, NULL, 0) != 0 || sz == 0) {
             const char *fb = "unknown";
-            return myss_mac_buf_store_bytes(fb, strlen(fb), out_token, out_len);
+            return bloodsnap_mac_buf_store_bytes(fb, strlen(fb), out_token, out_len);
         }
         size_t n = strnlen(buf, sizeof(buf));
-        return myss_mac_buf_store_bytes(buf, (uint64_t)n, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(buf, (uint64_t)n, out_token, out_len);
     }
 }
 
 static _Atomic bool g_reclaim_scheduled = false;
 
-void myss_mac_reclaim_memory(void) {
+void bloodsnap_mac_reclaim_memory(void) {
     malloc_zone_pressure_relief(NULL, 0);
     bool expected = false;
     if (atomic_compare_exchange_strong(&g_reclaim_scheduled, &expected, true)) {
@@ -1730,29 +1730,29 @@ static void perm_open_settings_pane(NSString *anchor) {
     }
 }
 
-int32_t myss_mac_permission_status(int32_t kind) {
+int32_t bloodsnap_mac_permission_status(int32_t kind) {
     @autoreleasepool {
-        if (kind == MYSS_PERM_SCREEN_RECORDING) {
-            return CGPreflightScreenCaptureAccess() ? MYSS_PERM_STATUS_GRANTED : MYSS_PERM_STATUS_DENIED;
+        if (kind == BLOODSNAP_PERM_SCREEN_RECORDING) {
+            return CGPreflightScreenCaptureAccess() ? BLOODSNAP_PERM_STATUS_GRANTED : BLOODSNAP_PERM_STATUS_DENIED;
         }
-        if (kind == MYSS_PERM_ACCESSIBILITY) {
-            return AXIsProcessTrusted() ? MYSS_PERM_STATUS_GRANTED : MYSS_PERM_STATUS_DENIED;
+        if (kind == BLOODSNAP_PERM_ACCESSIBILITY) {
+            return AXIsProcessTrusted() ? BLOODSNAP_PERM_STATUS_GRANTED : BLOODSNAP_PERM_STATUS_DENIED;
         }
-        if (kind == MYSS_PERM_MICROPHONE) {
+        if (kind == BLOODSNAP_PERM_MICROPHONE) {
             AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-            if (st == AVAuthorizationStatusAuthorized) return MYSS_PERM_STATUS_GRANTED;
-            if (st == AVAuthorizationStatusNotDetermined) return MYSS_PERM_STATUS_NOT_DETERMINED;
-            return MYSS_PERM_STATUS_DENIED;
+            if (st == AVAuthorizationStatusAuthorized) return BLOODSNAP_PERM_STATUS_GRANTED;
+            if (st == AVAuthorizationStatusNotDetermined) return BLOODSNAP_PERM_STATUS_NOT_DETERMINED;
+            return BLOODSNAP_PERM_STATUS_DENIED;
         }
-        if (kind == MYSS_PERM_ALL) {
+        if (kind == BLOODSNAP_PERM_ALL) {
             bool ok = CGPreflightScreenCaptureAccess() && AXIsProcessTrusted();
-            return ok ? MYSS_PERM_STATUS_GRANTED : MYSS_PERM_STATUS_DENIED;
+            return ok ? BLOODSNAP_PERM_STATUS_GRANTED : BLOODSNAP_PERM_STATUS_DENIED;
         }
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
 }
 
-@interface MyssPermissionGuideController : NSObject <NSWindowDelegate>
+@interface BloodSnapPermissionGuideController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSImageView *headerIcon;
 @property (nonatomic, strong) NSTextField *subtitleLabel;
@@ -1779,22 +1779,22 @@ int32_t myss_mac_permission_status(int32_t kind) {
 - (void)stopPolling;
 @end
 
-static MyssPermissionGuideController *g_perm_ctrl = nil;
+static BloodSnapPermissionGuideController *g_perm_ctrl = nil;
 
-int32_t myss_mac_permission_request(int32_t kind) {
+int32_t bloodsnap_mac_permission_request(int32_t kind) {
     @autoreleasepool {
-        if (kind == MYSS_PERM_SCREEN_RECORDING) {
+        if (kind == BLOODSNAP_PERM_SCREEN_RECORDING) {
             (void)CGRequestScreenCaptureAccess();
             perm_open_settings_pane(@"Privacy_ScreenCapture");
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
-        if (kind == MYSS_PERM_ACCESSIBILITY) {
+        if (kind == BLOODSNAP_PERM_ACCESSIBILITY) {
             NSDictionary *opts = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES };
             (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
             perm_open_settings_pane(@"Privacy_Accessibility");
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
-        if (kind == MYSS_PERM_MICROPHONE) {
+        if (kind == BLOODSNAP_PERM_MICROPHONE) {
             AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
             if (st == AVAuthorizationStatusNotDetermined) {
                 [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
@@ -1810,32 +1810,32 @@ int32_t myss_mac_permission_request(int32_t kind) {
             } else if (st != AVAuthorizationStatusAuthorized) {
                 perm_open_settings_pane(@"Privacy_Microphone");
             }
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
 }
 
-int32_t myss_mac_relaunch_app(void) {
+int32_t bloodsnap_mac_relaunch_app(void) {
     @autoreleasepool {
         NSString *bundlePath = [NSBundle mainBundle].bundleURL.path;
         if (bundlePath.length == 0 || ![bundlePath hasSuffix:@".app"]) {
-            return MYSS_MAC_ERR_UNSUPPORTED;
+            return BLOODSNAP_MAC_ERR_UNSUPPORTED;
         }
         if (![[NSFileManager defaultManager] fileExistsAtPath:bundlePath]) {
-            return MYSS_MAC_ERR_NOT_FOUND;
+            return BLOODSNAP_MAC_ERR_NOT_FOUND;
         }
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
-        task.arguments = @[@"-c", @"sleep 0.35 && /usr/bin/open -n \"$1\"", @"myss-relaunch", bundlePath];
+        task.arguments = @[@"-c", @"sleep 0.35 && /usr/bin/open -n \"$1\"", @"bloodsnap-relaunch", bundlePath];
         task.standardInput = [NSFileHandle fileHandleWithNullDevice];
         task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
         task.standardError = [NSFileHandle fileHandleWithNullDevice];
         NSError *err = nil;
         if (![task launchAndReturnError:&err] || err != nil) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
@@ -1853,7 +1853,7 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
     }
 }
 
-@implementation MyssPermissionGuideController
+@implementation BloodSnapPermissionGuideController
 
 - (void)stopPolling {
     if (self.pollTimer != nil) {
@@ -1870,7 +1870,7 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
                      isMic:(BOOL)isMic {
     BOOL isEn = [self.langTag isEqualToString:@"en"];
     BOOL isHant = [self.langTag isEqualToString:@"zh-Hant"];
-    BOOL granted = (st == MYSS_PERM_STATUS_GRANTED);
+    BOOL granted = (st == BLOODSNAP_PERM_STATUS_GRANTED);
 
     if (granted) {
         lbl.stringValue = isEn ? @"● Granted" : (isHant ? @"● 已授權" : @"● 已授权");
@@ -1878,7 +1878,7 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
         btn.title = isEn ? @"Enabled" : (isHant ? @"已開啟" : @"已开启");
         btn.enabled = NO;
         btn.keyEquivalent = @"";
-    } else if (st == MYSS_PERM_STATUS_NOT_DETERMINED && isMic) {
+    } else if (st == BLOODSNAP_PERM_STATUS_NOT_DETERMINED && isMic) {
         lbl.stringValue = isEn ? @"○ Not Asked" : (isHant ? @"○ 未請求" : @"○ 未请求");
         lbl.textColor = [NSColor secondaryLabelColor];
         btn.title = isEn ? @"Allow Access" : (isHant ? @"請求授權" : @"请求授权");
@@ -1897,9 +1897,9 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
 }
 
 - (void)refreshStatus {
-    int32_t scr = myss_mac_permission_status(MYSS_PERM_SCREEN_RECORDING);
-    int32_t ax  = myss_mac_permission_status(MYSS_PERM_ACCESSIBILITY);
-    int32_t mic = myss_mac_permission_status(MYSS_PERM_MICROPHONE);
+    int32_t scr = bloodsnap_mac_permission_status(BLOODSNAP_PERM_SCREEN_RECORDING);
+    int32_t ax  = bloodsnap_mac_permission_status(BLOODSNAP_PERM_ACCESSIBILITY);
+    int32_t mic = bloodsnap_mac_permission_status(BLOODSNAP_PERM_MICROPHONE);
     if (scr == self.lastScr && ax == self.lastAx && mic == self.lastMic && self.focusKind == self.lastFocus) {
         return;
     }
@@ -1908,11 +1908,11 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
     self.lastMic = mic;
     self.lastFocus = self.focusKind;
 
-    BOOL focusScr = (self.focusKind == MYSS_PERM_SCREEN_RECORDING) ||
-                    (self.focusKind == MYSS_PERM_ALL && scr != MYSS_PERM_STATUS_GRANTED);
-    BOOL focusAx  = (self.focusKind == MYSS_PERM_ACCESSIBILITY) ||
-                    (self.focusKind == MYSS_PERM_ALL && scr == MYSS_PERM_STATUS_GRANTED && ax != MYSS_PERM_STATUS_GRANTED);
-    BOOL focusMic = (self.focusKind == MYSS_PERM_MICROPHONE);
+    BOOL focusScr = (self.focusKind == BLOODSNAP_PERM_SCREEN_RECORDING) ||
+                    (self.focusKind == BLOODSNAP_PERM_ALL && scr != BLOODSNAP_PERM_STATUS_GRANTED);
+    BOOL focusAx  = (self.focusKind == BLOODSNAP_PERM_ACCESSIBILITY) ||
+                    (self.focusKind == BLOODSNAP_PERM_ALL && scr == BLOODSNAP_PERM_STATUS_GRANTED && ax != BLOODSNAP_PERM_STATUS_GRANTED);
+    BOOL focusMic = (self.focusKind == BLOODSNAP_PERM_MICROPHONE);
 
     [self applyStatusToLabel:self.screenStatus button:self.screenBtn card:self.screenCard status:scr focused:focusScr isMic:NO];
     [self applyStatusToLabel:self.axStatus     button:self.axBtn     card:self.axCard     status:ax  focused:focusAx  isMic:NO];
@@ -1920,7 +1920,7 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
 
     BOOL isEn = [self.langTag isEqualToString:@"en"];
     BOOL isHant = [self.langTag isEqualToString:@"zh-Hant"];
-    BOOL coreReady = (scr == MYSS_PERM_STATUS_GRANTED && ax == MYSS_PERM_STATUS_GRANTED);
+    BOOL coreReady = (scr == BLOODSNAP_PERM_STATUS_GRANTED && ax == BLOODSNAP_PERM_STATUS_GRANTED);
     if (self.headerIcon != nil) {
         NSString *sym = coreReady ? @"checkmark.shield.fill" : @"lock.shield.fill";
         NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Permission status"];
@@ -1929,12 +1929,12 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
     }
     if (coreReady) {
         self.footerHint.stringValue = isEn
-            ? @"Core permissions are ready. You can start using MySs."
-            : (isHant ? @"核心權限已全部就緒，可直接開始使用 MySs。" : @"核心权限已全部就绪，可直接开始使用 MySs。");
+            ? @"Core permissions are ready. You can start using BloodSnap."
+            : (isHant ? @"核心權限已全部就緒，可直接開始使用 BloodSnap。" : @"核心权限已全部就绪，可直接开始使用 BloodSnap。");
         self.footerHint.textColor = [NSColor systemGreenColor];
         self.closeBtn.title = isEn ? @"Done" : (isHant ? @"開始使用" : @"开始使用");
         self.closeBtn.keyEquivalent = @"\r";
-    } else if (scr == MYSS_PERM_STATUS_GRANTED) {
+    } else if (scr == BLOODSNAP_PERM_STATUS_GRANTED) {
         self.closeBtn.title = isEn ? @"Done" : (isHant ? @"完成" : @"完成");
         self.closeBtn.keyEquivalent = @"";
     } else {
@@ -1947,12 +1947,12 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
 
 - (void)onGrantScreen:(id)sender {
     (void)sender;
-    (void)myss_mac_permission_request(MYSS_PERM_SCREEN_RECORDING);
+    (void)bloodsnap_mac_permission_request(BLOODSNAP_PERM_SCREEN_RECORDING);
     BOOL isEn = [self.langTag isEqualToString:@"en"];
     BOOL isHant = [self.langTag isEqualToString:@"zh-Hant"];
     self.footerHint.stringValue = isEn
-        ? @"Opened Screen Recording settings. Toggle MySs on, then click Relaunch."
-        : (isHant ? @"已開啟螢幕錄製設定。勾選 MySs 後請點擊下方「重啟 MySs」。" : @"已打开录屏与系统录音设置。勾选 MySs 后点击下方「重启 MySs」。");
+        ? @"Opened Screen Recording settings. Toggle BloodSnap on, then click Relaunch."
+        : (isHant ? @"已開啟螢幕錄製設定。勾選 BloodSnap 後請點擊下方「重啟 BloodSnap」。" : @"已打开录屏与系统录音设置。勾选 BloodSnap 后点击下方「重启 BloodSnap」。");
     self.footerHint.textColor = [NSColor controlAccentColor];
     self.footerHint.accessibilityLabel = self.footerHint.stringValue;
     [self refreshStatus];
@@ -1960,12 +1960,12 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
 
 - (void)onGrantAx:(id)sender {
     (void)sender;
-    (void)myss_mac_permission_request(MYSS_PERM_ACCESSIBILITY);
+    (void)bloodsnap_mac_permission_request(BLOODSNAP_PERM_ACCESSIBILITY);
     BOOL isEn = [self.langTag isEqualToString:@"en"];
     BOOL isHant = [self.langTag isEqualToString:@"zh-Hant"];
     self.footerHint.stringValue = isEn
-        ? @"Opened Accessibility settings. Toggle MySs on; status updates automatically."
-        : (isHant ? @"已開啟輔助使用設定。勾選 MySs 後會自動偵測生效。" : @"已打开辅助功能设置。勾选 MySs 后状态会自动更新生效。");
+        ? @"Opened Accessibility settings. Toggle BloodSnap on; status updates automatically."
+        : (isHant ? @"已開啟輔助使用設定。勾選 BloodSnap 後會自動偵測生效。" : @"已打开辅助功能设置。勾选 BloodSnap 后状态会自动更新生效。");
     self.footerHint.textColor = [NSColor controlAccentColor];
     self.footerHint.accessibilityLabel = self.footerHint.stringValue;
     [self refreshStatus];
@@ -1973,7 +1973,7 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
 
 - (void)onGrantMic:(id)sender {
     (void)sender;
-    (void)myss_mac_permission_request(MYSS_PERM_MICROPHONE);
+    (void)bloodsnap_mac_permission_request(BLOODSNAP_PERM_MICROPHONE);
     [self refreshStatus];
 }
 
@@ -1984,7 +1984,7 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
 
 - (void)onRelaunch:(id)sender {
     (void)sender;
-    myss_mac_event_push(MYSS_EVENT_PERMISSION_RELAUNCH, 0, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_PERMISSION_RELAUNCH, 0, 0, 0, 0, 0, 0);
 }
 
 - (void)onClose:(id)sender {
@@ -1996,7 +1996,7 @@ static void perm_style_card(NSView *card, BOOL focused, BOOL granted) {
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     [self stopPolling];
-    myss_mac_event_push(MYSS_EVENT_PERMISSION_CLOSED, 0, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_PERMISSION_CLOSED, 0, 0, 0, 0, 0, 0);
 }
 
 @end
@@ -2054,17 +2054,17 @@ static NSView *perm_build_card(
 }
 
 static NSString *perm_subtitle_for_focus(int32_t focusKind, BOOL isEn, BOOL isHant) {
-    if (focusKind == MYSS_PERM_SCREEN_RECORDING) {
+    if (focusKind == BLOODSNAP_PERM_SCREEN_RECORDING) {
         return isEn
             ? @"Capture and OCR need Screen Recording. Click below to open Settings."
             : (isHant ? @"截圖、錄影與辨識需要螢幕錄製權限，點擊按鈕自動開啟設定。" : @"截图、录屏与识字需要屏幕录制权限，点击按钮自动打开设置。");
     }
-    if (focusKind == MYSS_PERM_ACCESSIBILITY) {
+    if (focusKind == BLOODSNAP_PERM_ACCESSIBILITY) {
         return isEn
             ? @"Auto-scroll and text lookup need Accessibility. Click below to grant."
             : (isHant ? @"自動捲動與劃詞翻譯需要輔助使用權限，點擊按鈕自動開啟設定。" : @"自动滚动与划词翻译需要辅助功能权限，点击按钮自动打开设置。");
     }
-    if (focusKind == MYSS_PERM_MICROPHONE) {
+    if (focusKind == BLOODSNAP_PERM_MICROPHONE) {
         return isEn
             ? @"Voiceover recording needs Microphone access. Click below to allow."
             : (isHant ? @"錄影收音需要麥克風權限，點擊按鈕直接發起系統授權。" : @"录屏收音需要麦克风权限，点击按钮直接发起系统授权。");
@@ -2074,11 +2074,11 @@ static NSString *perm_subtitle_for_focus(int32_t focusKind, BOOL isEn, BOOL isHa
         : (isHant ? @"請按需授權下方權限，點擊按鈕會自動開啟對應系統設定頁。" : @"请按需授权下方权限，点击按钮会自动打开对应系统设置页。");
 }
 
-static MyssPermissionGuideController *win_build_permission_guide_controller(int32_t focusKind, NSString *langTag) {
+static BloodSnapPermissionGuideController *win_build_permission_guide_controller(int32_t focusKind, NSString *langTag) {
     BOOL isEn = [langTag isEqualToString:@"en"];
     BOOL isHant = [langTag isEqualToString:@"zh-Hant"];
 
-    MyssPermissionGuideController *ctrl = [[MyssPermissionGuideController alloc] init];
+    BloodSnapPermissionGuideController *ctrl = [[BloodSnapPermissionGuideController alloc] init];
     ctrl.focusKind = focusKind;
     ctrl.lastScr = -1;
     ctrl.lastAx = -1;
@@ -2086,7 +2086,7 @@ static MyssPermissionGuideController *win_build_permission_guide_controller(int3
     ctrl.lastFocus = -1;
     ctrl.langTag = langTag ?: @"zh-Hans";
 
-    NSString *winTitle = isEn ? @"MySs Permission Guide" : (isHant ? @"MySs 權限引導" : @"MySs 权限引导");
+    NSString *winTitle = isEn ? @"BloodSnap Permission Guide" : (isHant ? @"BloodSnap 權限引導" : @"BloodSnap 权限引导");
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(220, 180, 620, 464)
                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                   backing:NSBackingStoreBuffered
@@ -2124,8 +2124,8 @@ static MyssPermissionGuideController *win_build_permission_guide_controller(int3
         isEn ? @"Screen Recording (Required)" : (isHant ? @"螢幕錄製與系統音訊（必需）" : @"录屏与系统录音（必需）"),
         isEn ? @"Area capture, fullscreen, LongShot, recording, and OCR"
              : (isHant ? @"用於區域截圖、全螢幕、長截圖、錄影與截圖辨識" : @"用于区域截图、全屏截图、长截图、录屏与截图识字"),
-        isEn ? @"Enable MySs in Settings, then click Relaunch below"
-             : (isHant ? @"點擊右側開啟設定並勾選 MySs，再點下方重啟生效" : @"点击右侧打开设置并勾选 MySs，再点下方重启生效"),
+        isEn ? @"Enable BloodSnap in Settings, then click Relaunch below"
+             : (isHant ? @"點擊右側開啟設定並勾選 BloodSnap，再點下方重啟生效" : @"点击右侧打开设置并勾选 BloodSnap，再点下方重启生效"),
         @selector(onGrantScreen:), ctrl, &scrSt, &scrBtn
     );
     [root addSubview:c1];
@@ -2135,8 +2135,8 @@ static MyssPermissionGuideController *win_build_permission_guide_controller(int3
         isEn ? @"Accessibility (Recommended)" : (isHant ? @"輔助使用（推薦）" : @"辅助功能（推荐）"),
         isEn ? @"Auto-scroll LongShot, text selection, and in-place replace"
              : (isHant ? @"用於長截圖自動捲動、劃詞翻譯與原地替換" : @"用于长截图自动滚动、划词翻译与原地替换"),
-        isEn ? @"Enable MySs in Settings; takes effect automatically"
-             : (isHant ? @"點擊右側開啟設定並勾選 MySs，開啟後立即生效" : @"点击右侧打开设置并勾选 MySs，开启后立即生效"),
+        isEn ? @"Enable BloodSnap in Settings; takes effect automatically"
+             : (isHant ? @"點擊右側開啟設定並勾選 BloodSnap，開啟後立即生效" : @"点击右侧打开设置并勾选 BloodSnap，开启后立即生效"),
         @selector(onGrantAx:), ctrl, &axSt, &axBtn
     );
     [root addSubview:c2];
@@ -2165,7 +2165,7 @@ static MyssPermissionGuideController *win_build_permission_guide_controller(int3
     NSString *refreshTitle = isEn ? @"Refresh" : (isHant ? @"重新整理" : @"刷新状态");
     [root addSubview:win_make_button(refreshTitle, refreshTitle, @selector(onRefresh:), ctrl, NSMakeRect(20, 18, 112, 30))];
 
-    NSString *relaunchTitle = isEn ? @"Relaunch MySs" : (isHant ? @"重啟 MySs 生效" : @"重启 MySs 生效");
+    NSString *relaunchTitle = isEn ? @"Relaunch BloodSnap" : (isHant ? @"重啟 BloodSnap 生效" : @"重启 BloodSnap 生效");
     NSButton *relaunchBtn = win_make_button(relaunchTitle, relaunchTitle, @selector(onRelaunch:), ctrl, NSMakeRect(326, 18, 148, 30));
     [root addSubview:relaunchBtn];
 
@@ -2192,13 +2192,13 @@ static MyssPermissionGuideController *win_build_permission_guide_controller(int3
     return ctrl;
 }
 
-int32_t myss_mac_permission_guide_show(
+int32_t bloodsnap_mac_permission_guide_show(
     int32_t focus_kind,
     const uint8_t *lang_tag,
     uint64_t lang_len
 ) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
+        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
         NSString *lang = win_copy_utf8(lang_tag, lang_len);
         if (lang.length == 0) lang = @"zh-Hans";
 
@@ -2213,14 +2213,14 @@ int32_t myss_mac_permission_guide_show(
             [g_perm_ctrl refreshStatus];
             win_activate_app();
             [g_perm_ctrl.window makeKeyAndOrderFront:nil];
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
 
-        MyssPermissionGuideController *ctrl = win_build_permission_guide_controller(focus_kind, lang);
-        __weak MyssPermissionGuideController *weakCtrl = ctrl;
+        BloodSnapPermissionGuideController *ctrl = win_build_permission_guide_controller(focus_kind, lang);
+        __weak BloodSnapPermissionGuideController *weakCtrl = ctrl;
         ctrl.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(__unused NSTimer *timer) {
             @autoreleasepool {
-                MyssPermissionGuideController *strongCtrl = weakCtrl;
+                BloodSnapPermissionGuideController *strongCtrl = weakCtrl;
                 if (strongCtrl == nil) return;
                 [strongCtrl refreshStatus];
             }
@@ -2229,13 +2229,13 @@ int32_t myss_mac_permission_guide_show(
         win_activate_app();
         [ctrl.window center];
         [ctrl.window makeKeyAndOrderFront:nil];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_permission_guide_close(void) {
+void bloodsnap_mac_permission_guide_close(void) {
     @autoreleasepool {
-        MyssPermissionGuideController *ctrl = g_perm_ctrl;
+        BloodSnapPermissionGuideController *ctrl = g_perm_ctrl;
         g_perm_ctrl = nil;
         if (ctrl != nil) {
             [ctrl stopPolling];
@@ -2325,7 +2325,7 @@ static NSImage *audit_make_sample_image(CGFloat w, CGFloat h, BOOL isCollage) {
         NSRectFill(NSMakeRect(0, 0, w, h));
         [[NSColor colorWithCalibratedRed:0.12 green:0.16 blue:0.26 alpha:1.0] setFill];
         NSRectFill(NSMakeRect(0, h - 42.0, w, 42.0));
-        [@"MySs Pure Blood Rewrite" drawAtPoint:NSMakePoint(16.0, h - 30.0)
+        [@"BloodSnap · Built with Blood" drawAtPoint:NSMakePoint(16.0, h - 30.0)
                                 withAttributes:@{
                                     NSFontAttributeName: [NSFont boldSystemFontOfSize:15.0],
                                     NSForegroundColorAttributeName: [NSColor whiteColor]
@@ -2350,7 +2350,7 @@ static NSImage *audit_make_sample_image(CGFloat w, CGFloat h, BOOL isCollage) {
     return img;
 }
 
-int32_t myss_mac_debug_render_audit(
+int32_t bloodsnap_mac_debug_render_audit(
     const uint8_t *out_dir,
     uint64_t out_dir_len,
     const uint8_t *lang_tag,
@@ -2360,14 +2360,14 @@ int32_t myss_mac_debug_render_audit(
         NSString *dir = win_copy_utf8(out_dir, out_dir_len);
         NSString *lang = win_copy_utf8(lang_tag, lang_len);
         if (lang.length == 0) lang = @"zh-Hans";
-        if (dir.length == 0) return MYSS_MAC_ERR_INVALID_ARG;
+        if (dir.length == 0) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 
         // Scope the language override to this debug-render process.
         NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
         NSDictionary *previous=[defaults volatileDomainForName:NSArgumentDomain];
         NSMutableDictionary *args=[previous mutableCopy] ?: [NSMutableDictionary new];
-        args[@"MySs.language"]=[lang hasPrefix:@"en"] ? @"En" : [lang isEqual:@"zh-Hant"] ? @"ZhHant" : @"ZhHans";
+        args[@"BloodSnap.language"]=[lang hasPrefix:@"en"] ? @"En" : [lang isEqual:@"zh-Hant"] ? @"ZhHant" : @"ZhHans";
         [defaults setVolatileDomain:args forName:NSArgumentDomain];
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -2377,35 +2377,35 @@ int32_t myss_mac_debug_render_audit(
         NSMutableArray<NSString *> *leakIssues = [NSMutableArray array];
         bool liveTextOk = true;
 
-        __weak MyssSettingsWindowController *weakSettings = nil;
-        __weak MyssOcrWindowController *weakOcr = nil;
-        __weak MyssTranslateWindowController *weakTrans = nil;
-        __weak MyssCollageWindowController *weakCollage = nil;
-        __weak MyssShelfController *weakShelf = nil;
-        __weak MyssPermissionGuideController *weakPerm = nil;
+        __weak BloodSnapSettingsWindowController *weakSettings = nil;
+        __weak BloodSnapOcrWindowController *weakOcr = nil;
+        __weak BloodSnapTranslateWindowController *weakTrans = nil;
+        __weak BloodSnapCollageWindowController *weakCollage = nil;
+        __weak BloodSnapShelfController *weakShelf = nil;
+        __weak BloodSnapPermissionGuideController *weakPerm = nil;
 
         @autoreleasepool {
             NSImage *ocrSample = audit_make_sample_image(360.0, 220.0, NO);
             NSImage *collageSample = audit_make_sample_image(640.0, 400.0, YES);
             NSArray<NSValue *> *sampleBoxes = @[
-                [NSValue valueWithRect:CGRectMake(0.04, 0.86, 0.51, 0.09)],
+                [NSValue valueWithRect:CGRectMake(0.04, 0.86, 0.59, 0.09)],
                 [NSValue valueWithRect:CGRectMake(0.05, 0.59, 0.86, 0.10)],
                 [NSValue valueWithRect:CGRectMake(0.05, 0.42, 0.72, 0.10)],
                 [NSValue valueWithRect:CGRectMake(0.05, 0.27, 0.84, 0.10)]
             ];
-            NSString *sampleOcrText = @"MySs Pure Blood Rewrite\nLine 1: ScreenCaptureKit + Display P3\nLine 2: Vision OCR 隔离进程识别\nLine 3: 16-Band SIMD Scroll Stitcher";
+            NSString *sampleOcrText = @"BloodSnap · Built with Blood\nLine 1: ScreenCaptureKit + Display P3\nLine 2: Vision OCR 隔离进程识别\nLine 3: 16-Band SIMD Scroll Stitcher";
 
-            MyssSettingsWindowController *sc = win_build_settings_controller(lang, @"{}");
-            MyssOcrWindowController *oc = win_build_ocr_controller(ocrSample, sampleBoxes, sampleOcrText, myss_ui(@"复制文字",@"複製文字",@"Copy Text"),myss_ui(@"翻译",@"翻譯",@"Translate"));
-            MyssTranslateWindowController *tc = win_build_translate_controller(
-                @"MySs is a native macOS screenshot, OCR, and recording tool rewritten in Blood.",
-                @"MySs 是一款使用 Blood 语言重写的原生 macOS 截图、识字与录屏工具。"
+            BloodSnapSettingsWindowController *sc = win_build_settings_controller(lang, @"{}");
+            BloodSnapOcrWindowController *oc = win_build_ocr_controller(ocrSample, sampleBoxes, sampleOcrText, bloodsnap_ui(@"复制文字",@"複製文字",@"Copy Text"),bloodsnap_ui(@"翻译",@"翻譯",@"Translate"));
+            BloodSnapTranslateWindowController *tc = win_build_translate_controller(
+                @"BloodSnap is a native macOS screenshot, OCR, and recording tool rewritten in Blood.",
+                @"BloodSnap 是一款使用 Blood 语言重写的原生 macOS 截图、识字与录屏工具。"
             );
-            MyssCollageWindowController *cc = win_build_collage_controller();
+            BloodSnapCollageWindowController *cc = win_build_collage_controller();
             cc.previewView.image = collageSample;
             cc.status.stringValue = @"640 × 400";
-            MyssShelfController *sh = win_build_shelf_controller(NO);
-            MyssPermissionGuideController *pg = win_build_permission_guide_controller(MYSS_PERM_SCREEN_RECORDING, lang);
+            BloodSnapShelfController *sh = win_build_shelf_controller(NO);
+            BloodSnapPermissionGuideController *pg = win_build_permission_guide_controller(BLOODSNAP_PERM_SCREEN_RECORDING, lang);
             [sh reload];
 
             weakSettings = sc;
@@ -2469,15 +2469,15 @@ int32_t myss_mac_debug_render_audit(
 
             audit_save_window_png(oc.window, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"ocr-livetext-%@.png", lang]]);
             [oc.window setContentSize:NSMakeSize(1088,864)];
-            MyssTextWorkspace *workspace=(MyssTextWorkspace *)oc.window.contentView;
+            BloodSnapTextWorkspace *workspace=(BloodSnapTextWorkspace *)oc.window.contentView;
             [workspace showResult:YES compare:NO];
-            [workspace display:@"MySs 是一款原生截图工具。\n它支持截图识字和滚动长截图。" secondary:NO valid:YES];
-            workspace.state=MyssDone;
+            [workspace display:@"BloodSnap 是一款原生截图工具。\n它支持截图识字和滚动长截图。" secondary:NO valid:YES];
+            workspace.state=BloodSnapDone;
             if (NSHeight(oc.liveView.frame)<740 || NSMaxX(workspace.source.frame)<1070) liveTextOk=false;
             audit_save_window_png(oc.window,[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"ocr-translation-%@.png",lang]]);
-            [workspace.engine selectItemAtIndex:MyssCompare];
+            [workspace.engine selectItemAtIndex:BloodSnapCompare];
             [workspace showResult:YES compare:YES];
-            [workspace display:@"MySs 支持在同一窗口识字和翻译。" secondary:YES valid:YES];
+            [workspace display:@"BloodSnap 支持在同一窗口识字和翻译。" secondary:YES valid:YES];
             audit_save_window_png(oc.window,[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"ocr-compare-%@.png",lang]]);
             audit_save_window_png(tc.panel,  [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"translate-%@.png", lang]]);
             audit_save_window_png(cc.window, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"collage-%@.png", lang]]);
@@ -2488,7 +2488,7 @@ int32_t myss_mac_debug_render_audit(
             NSData *tbPathUtf8 = [tbPath dataUsingEncoding:NSUTF8StringEncoding];
             NSData *langUtf8 = [lang dataUsingEncoding:NSUTF8StringEncoding];
             if (tbPathUtf8 != nil && langUtf8 != nil) {
-                (void)myss_mac_overlay_debug_render_toolbar(
+                (void)bloodsnap_mac_overlay_debug_render_toolbar(
                     (const uint8_t *)tbPathUtf8.bytes,
                     (uint64_t)tbPathUtf8.length,
                     (const uint8_t *)langUtf8.bytes,
@@ -2505,12 +2505,12 @@ int32_t myss_mac_debug_render_audit(
             [pg stopPolling]; pg.window.delegate = nil; [pg.window close]; pg.window = nil;
         }
 
-        if (weakSettings != nil) [leakIssues addObject:@"LEAK: MyssSettingsWindowController retained"];
-        if (weakOcr != nil)      [leakIssues addObject:@"LEAK: MyssOcrWindowController retained"];
-        if (weakTrans != nil)    [leakIssues addObject:@"LEAK: MyssTranslateWindowController retained"];
-        if (weakCollage != nil)  [leakIssues addObject:@"LEAK: MyssCollageWindowController retained"];
-        if (weakShelf != nil)    [leakIssues addObject:@"LEAK: MyssShelfController retained"];
-        if (weakPerm != nil)     [leakIssues addObject:@"LEAK: MyssPermissionGuideController retained"];
+        if (weakSettings != nil) [leakIssues addObject:@"LEAK: BloodSnapSettingsWindowController retained"];
+        if (weakOcr != nil)      [leakIssues addObject:@"LEAK: BloodSnapOcrWindowController retained"];
+        if (weakTrans != nil)    [leakIssues addObject:@"LEAK: BloodSnapTranslateWindowController retained"];
+        if (weakCollage != nil)  [leakIssues addObject:@"LEAK: BloodSnapCollageWindowController retained"];
+        if (weakShelf != nil)    [leakIssues addObject:@"LEAK: BloodSnapShelfController retained"];
+        if (weakPerm != nil)     [leakIssues addObject:@"LEAK: BloodSnapPermissionGuideController retained"];
 
         [[truncIssues componentsJoinedByString:@"\n"]
             writeToFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"truncation-report-%@.txt", lang]]
@@ -2522,7 +2522,7 @@ int32_t myss_mac_debug_render_audit(
             writeToFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"a11y-report-%@.txt", lang]]
              atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-        myss_mac_reclaim_memory();
+        bloodsnap_mac_reclaim_memory();
 
         [defaults setVolatileDomain:previous ?: @{} forName:NSArgumentDomain];
         if (truncIssues.count > 0) return 2;

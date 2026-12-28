@@ -1,5 +1,5 @@
 // swift scripts/measure-longshot.swift [rounds]
-// Run with MySs idle, Accessibility access and an unobstructed main display.
+// Run with BloodSnap idle, Accessibility access and an unobstructed main display.
 import AppKit
 
 func fail(_ message: String) -> Never {
@@ -45,7 +45,7 @@ struct Samples {
 
     mutating func sample(_ parent: pid_t) {
         if worker == nil { worker = workerPID(parent) }
-        guard let main = footprint(parent) else { fail("cannot sample MySs pid \(parent)") }
+        guard let main = footprint(parent) else { fail("cannot sample BloodSnap pid \(parent)") }
         let child = worker.flatMap(footprint) ?? 0
         total = main + child
         totalPeak = max(totalPeak, total)
@@ -86,7 +86,7 @@ func selectArea(_ pid: pid_t) {
     let app = AXUIElementCreateApplication(pid)
     guard let menu = attribute(app, "AXExtrasMenuBar"),
           let icon = children(menu as! AXUIElement).first
-    else { fail("cannot find MySs menu on \(pid)") }
+    else { fail("cannot find BloodSnap menu on \(pid)") }
     // The status item can time out while AppKit tracks the opened menu.
     AXUIElementPerformAction(icon, "AXPress" as CFString)
     settle(0.2)
@@ -235,6 +235,6 @@ settle(0.3)
 if export {
     try checkExport(URL(fileURLWithPath: CommandLine.arguments[2]), page: page)
 } else {
-    guard apps.count == 1, let parent = apps.first?.processIdentifier else { fail("start one MySs instance") }
+    guard apps.count == 1, let parent = apps.first?.processIdentifier else { fail("start one BloodSnap instance") }
     for round in 1...rounds { autoreleasepool { measure(round, parent: parent, page: page) } }
 }

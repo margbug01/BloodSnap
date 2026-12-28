@@ -1,6 +1,6 @@
-MySs 0.1.0 · Windows x64 预览版
+BloodSnap 0.1.0 · Windows x64 预览版
 
-适用于 Windows 10 22H2 和 Windows 11 x64。解压后双击 MySs.exe，无需安装。
+适用于 Windows 10 22H2 和 Windows 11 x64。解压后双击 BloodSnap.exe，无需安装。
 程序没有 Windows 数字签名，系统可能提示发布者未知。请核对来源和 SHA-256。
 
 快捷操作
@@ -28,7 +28,7 @@ MySs 0.1.0 · Windows x64 预览版
 自检
 
   在解压目录的 PowerShell 中执行以下命令。返回 0 表示合成位图的复制、PNG 写入和读回通过。
-  (Start-Process .\MySs.exe -ArgumentList '--self-test' -Wait -PassThru).ExitCode
+  (Start-Process .\BloodSnap.exe -ArgumentList '--self-test' -Wait -PassThru).ExitCode
 
 开发机检查
 

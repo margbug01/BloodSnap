@@ -3,16 +3,16 @@
 #import "../mac/mac_longshot.m"
 #include <assert.h>
 
-int32_t myss_mac_show_toast(const uint8_t *, uint64_t, const uint8_t *, uint64_t, uint32_t) { abort(); }
+int32_t bloodsnap_mac_show_toast(const uint8_t *, uint64_t, const uint8_t *, uint64_t, uint32_t) { abort(); }
 static int trimClosed;
-int32_t myss_mac_event_push(uint32_t kind, int64_t, int64_t, int64_t, int64_t, uint64_t, uint64_t) {
-    assert(kind == MYSS_EVENT_REC_TRIM_CLOSED);
+int32_t bloodsnap_mac_event_push(uint32_t kind, int64_t, int64_t, int64_t, int64_t, uint64_t, uint64_t) {
+    assert(kind == BLOODSNAP_EVENT_REC_TRIM_CLOSED);
     trimClosed++;
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
-int32_t myss_mac_event_push_bytes(uint32_t, int64_t, int64_t, int64_t, int64_t, const uint8_t *, uint64_t) { abort(); }
-int32_t myss_mac_buf_store_bytes(const void *data, uint64_t length, uint64_t *token, uint64_t *size) {
-    assert(data && length); *token = 1; *size = length; return MYSS_MAC_OK;
+int32_t bloodsnap_mac_event_push_bytes(uint32_t, int64_t, int64_t, int64_t, int64_t, const uint8_t *, uint64_t) { abort(); }
+int32_t bloodsnap_mac_buf_store_bytes(const void *data, uint64_t length, uint64_t *token, uint64_t *size) {
+    assert(data && length); *token = 1; *size = length; return BLOODSNAP_MAC_OK;
 }
 
 static void checkLongshotExport(void) {
@@ -26,12 +26,12 @@ static void checkLongshotExport(void) {
     for (int horizontal = 0; horizontal < 2; ++horizontal) {
         const uint8_t *middle = doc + (up + height / 2) * stride;
         const uint8_t *high = doc + (up + down) * stride;
-        assert(!myss_mac_longshot_append(doc + height / 2 * stride, up * stride, doc, frame, 1, width, -up, horizontal));
-        assert(!myss_mac_longshot_append(doc, down * stride, high, frame, 2, width, down, horizontal));
+        assert(!bloodsnap_mac_longshot_append(doc + height / 2 * stride, up * stride, doc, frame, 1, width, -up, horizontal));
+        assert(!bloodsnap_mac_longshot_append(doc, down * stride, high, frame, 2, width, down, horizontal));
         uint8_t *restored = malloc(frame);
-        assert(!myss_mac_longshot_pop(restored, frame) && !memcmp(restored, high, frame));
+        assert(!bloodsnap_mac_longshot_pop(restored, frame) && !memcmp(restored, high, frame));
         free(restored);
-        assert(!myss_mac_longshot_append(middle, down * stride, high, frame, 1, width, down, horizontal));
+        assert(!bloodsnap_mac_longshot_append(middle, down * stride, high, frame, 1, width, down, horizontal));
         LSSelection selection = {doc, high, width, height, up, down, before, length, horizontal};
         int step = 2, sw = (width + 1) / 2, sh = (length + 1) / 2;
         uint8_t *preview = malloc(sw * sh * 4);
@@ -43,11 +43,11 @@ static void checkLongshotExport(void) {
         FILE *png = tmpfile();
         int saved = dup(STDOUT_FILENO);
         assert(png && saved >= 0 && dup2(fileno(png), STDOUT_FILENO) >= 0);
-        assert(!myss_mac_longshot_render(doc, frame, high, frame, width, height, -up, down,
+        assert(!bloodsnap_mac_longshot_render(doc, frame, high, frame, width, height, -up, down,
                                          before, after, horizontal, 2.0, 0, NULL, 0));
         assert(dup2(saved, STDOUT_FILENO) >= 0);
         close(saved);
-        myss_mac_longshot_store_close();
+        bloodsnap_mac_longshot_store_close();
         rewind(png);
         NSData *data = [[[NSFileHandle alloc] initWithFileDescriptor:fileno(png) closeOnDealloc:NO] readDataToEndOfFile];
         fclose(png);
@@ -73,10 +73,10 @@ static void checkLongshotExport(void) {
 #define PATH_ARGS(path) (const uint8_t *)path.fileSystemRepresentation, strlen(path.fileSystemRepresentation)
 static void checkTrim(NSString *path) {
     [NSApplication sharedApplication];
-    __weak MyssTrimWindowController *released;
+    __weak BloodSnapTrimWindowController *released;
     @autoreleasepool {
-        assert(myss_mac_rec_trim_show(PATH_ARGS(path)) == MYSS_MAC_OK);
-        MyssTrimWindowController *trim = g_trim_ctrl;
+        assert(bloodsnap_mac_rec_trim_show(PATH_ARGS(path)) == BLOODSNAP_MAC_OK);
+        BloodSnapTrimWindowController *trim = g_trim_ctrl;
         released = trim;
         NSView *content = trim.window.contentView;
         for (NSValue *size in @[[NSValue valueWithSize:NSMakeSize(951,601)], [NSValue valueWithSize:trim.window.contentMinSize]]) {
@@ -114,7 +114,7 @@ static void checkTrim(NSString *path) {
         assert([trim.rangeLabel.stringValue containsString:@"00:02:02.000"] && [trim.rangeLabel.stringValue hasSuffix:@"2.00 s"]);
         assert(fabs(CMTimeGetSeconds(trim.player.currentItem.forwardPlaybackEndTime)-125) < 0.001);
         NSString *preview = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"preview.gif"];
-        assert(!myss_mac_rec_export_clip(PATH_ARGS(path), PATH_ARGS(preview),121,125,2,0,0,0,0,1));
+        assert(!bloodsnap_mac_rec_export_clip(PATH_ARGS(path), PATH_ARGS(preview),121,125,2,0,0,0,0,1));
         [trim.window close];
         assert(trimClosed == 1 && !trim.player.currentItem);
     }
@@ -144,10 +144,10 @@ static void checkSampler(void) {
     NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, true);
     attachments.firstObject[SCStreamFrameInfoStatus] = @(SCFrameStatusComplete);
     for (int i = 0; i < 24; i++) {
-        __weak MyssLongShotSampler *sampler;
-        __weak MyssLiveRecorder *recorder;
+        __weak BloodSnapLongShotSampler *sampler;
+        __weak BloodSnapLiveRecorder *recorder;
         @autoreleasepool {
-            g_ls_sampler = [[MyssLongShotSampler alloc] initWithWidth:72 height:40];
+            g_ls_sampler = [[BloodSnapLongShotSampler alloc] initWithWidth:72 height:40];
             sampler = g_ls_sampler;
             g_ls_sampler->_horizontal = i%2;
             [g_ls_sampler stream:(id)NSNull.null didOutputSampleBuffer:sample ofType:SCStreamOutputTypeScreen];
@@ -156,10 +156,10 @@ static void checkSampler(void) {
                 const uint8_t *pixel = g_ls_sampler->_latestRGBA + (i%2 ? x*40+y : y*72+x)*4;
                 assert(pixel[0] == x && pixel[2] == y && pixel[3] == 255);
             }
-            myss_mac_longshot_stream_stop();
-            g_recorder = [MyssLiveRecorder new];
+            bloodsnap_mac_longshot_stream_stop();
+            g_recorder = [BloodSnapLiveRecorder new];
             recorder = g_recorder;
-            myss_mac_rec_cancel_live();
+            bloodsnap_mac_rec_cancel_live();
         }
         assert(!sampler && !recorder);
     }
@@ -167,13 +167,13 @@ static void checkSampler(void) {
 }
 
 static void checkInk(void) {
-    for (MyssInkTool tool = InkPen; tool <= InkSpotlight; tool++) @autoreleasepool {
+    for (BloodSnapInkTool tool = InkPen; tool <= InkSpotlight; tool++) @autoreleasepool {
         NSBitmapImageRep *bmp = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:128 pixelsHigh:96 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:512 bitsPerPixel:32];
         [NSGraphicsContext saveGraphicsState];
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:bmp];
         NSRect area = NSMakeRect(0,0,128,96);
         NSRectFillUsingOperation(area, NSCompositingOperationClear);
-        MyssInkStroke *stroke = [MyssInkStroke new];
+        BloodSnapInkStroke *stroke = [BloodSnapInkStroke new];
         stroke.tool = tool;
         stroke.start = NSMakePoint(24,24);
         stroke.end = NSMakePoint(80,70);
@@ -197,25 +197,25 @@ int main(void) {
         NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         NSFileManager *files = NSFileManager.defaultManager;
         assert([files createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:NULL]);
-        if (getenv("MYSS_INK_STRESS")) checkLargeInk(dir);
-        if (getenv("MYSS_GIF_STRESS")) checkLargeGIF(dir);
+        if (getenv("BLOODSNAP_INK_STRESS")) checkLargeInk(dir);
+        if (getenv("BLOODSNAP_GIF_STRESS")) checkLargeGIF(dir);
         checkSyntheticSession(dir, NO);
-        if (getenv("MYSS_RECORDING_STRESS")) checkSyntheticSession(dir, YES);
+        if (getenv("BLOODSNAP_RECORDING_STRESS")) checkSyntheticSession(dir, YES);
         NSString *source = [dir stringByAppendingPathComponent:@"source.mp4"];
         NSString *clip = [dir stringByAppendingPathComponent:@"clip.mp4"];
         NSString *gif = [dir stringByAppendingPathComponent:@"clip.gif"];
         static uint8_t frames[128][48][64][4];
         for (int i = 0; i < 128; i++) memset(frames[i], i, sizeof(frames[i]));
-        assert(myss_mac_rec_encode_mp4_frames((uint8_t *)frames, sizeof(frames), 64, 48, 128, 1, PATH_ARGS(source)) == MYSS_MAC_OK);
+        assert(bloodsnap_mac_rec_encode_mp4_frames((uint8_t *)frames, sizeof(frames), 64, 48, 128, 1, PATH_ARGS(source)) == BLOODSNAP_MAC_OK);
         assert(duration(source) > 125);
         checkTrim(source);
-        assert(myss_mac_rec_export_clip(PATH_ARGS(source), PATH_ARGS(clip), 121, 125, 2, 0,0,0,0,0) == MYSS_MAC_OK);
+        assert(bloodsnap_mac_rec_export_clip(PATH_ARGS(source), PATH_ARGS(clip), 121, 125, 2, 0,0,0,0,0) == BLOODSNAP_MAC_OK);
         assert(fabs(duration(clip) - 2) < 0.05);
         NSData *original = [NSData dataWithContentsOfFile:clip];
-        assert(myss_mac_rec_export_clip(PATH_ARGS(source), PATH_ARGS(clip), 124, 121, 1, 0,0,0,0,0) != MYSS_MAC_OK);
-        assert(myss_mac_rec_export_clip(PATH_ARGS(source), PATH_ARGS(clip), 121, 125, 1, 0,0,0,0,1) != MYSS_MAC_OK);
+        assert(bloodsnap_mac_rec_export_clip(PATH_ARGS(source), PATH_ARGS(clip), 124, 121, 1, 0,0,0,0,0) != BLOODSNAP_MAC_OK);
+        assert(bloodsnap_mac_rec_export_clip(PATH_ARGS(source), PATH_ARGS(clip), 121, 125, 1, 0,0,0,0,1) != BLOODSNAP_MAC_OK);
         assert([original isEqual:[NSData dataWithContentsOfFile:clip]]);
-        assert(myss_mac_rec_export_clip(PATH_ARGS(source), PATH_ARGS(gif), 121, 125, 2, 0,0,0,0,1) == MYSS_MAC_OK);
+        assert(bloodsnap_mac_rec_export_clip(PATH_ARGS(source), PATH_ARGS(gif), 121, 125, 2, 0,0,0,0,1) == BLOODSNAP_MAC_OK);
         CGImageSourceRef images = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:gif],NULL);
         assert(images && CGImageSourceGetCount(images) == 24);
         double time = 0;

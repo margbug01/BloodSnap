@@ -28,13 +28,13 @@ private struct Installer: View {
     var target: Locale.Language
     var lines: [String]
     var body: some View {
-        ProgressView("MySs · Apple Translation").padding(24).translationTask(source: source, target: target) { session in
+        ProgressView("BloodSnap · Apple Translation").padding(24).translationTask(source: source, target: target) { session in
             do { finish(try await translate(lines, with: session)) } catch { exit(3) }
         }
     }
 }
 
-@main struct MySsTranslate {
+@main struct BloodSnapTranslate {
     @MainActor static func main() async {
         guard #available(macOS 15, *) else { exit(5) }
         guard (2...3).contains(CommandLine.arguments.count),
@@ -53,7 +53,7 @@ private struct Installer: View {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let window = NSWindow(contentViewController: NSHostingController(rootView: Installer(source: source, target: target, lines: lines)))
-        window.title = "MySs · Apple Translation"
+        window.title = "BloodSnap · Apple Translation"
         window.center()
         window.makeKeyAndOrderFront(nil)
         app.activate(ignoringOtherApps: true)

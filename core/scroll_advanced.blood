@@ -6,7 +6,7 @@
 /// - `ScrollLayoutGuides`: 3-line non-equidistant horizontal divider matching
 /// - `ScrollContextStitcher`: full-pipeline stitcher integrating plan + advanced verification
 /// - `ScrollReplayJudge`: deterministic pixel RMSE / seam / height oracle for `--longshot-replay`
-namespace myss_core
+namespace bloodsnap_core
 
 pub const LANDMARK_LANES: u32 = 16u32
 pub const LANDMARK_SPAN: u32 = 6u32

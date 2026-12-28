@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace myss::win {
+namespace bloodsnap::win {
 
 struct CaptureOptions { RECT bounds{}; bool includeLayeredWindows = true; };
 
@@ -35,4 +35,4 @@ private:
     UINT fps_ = 0;
 };
 
-} // namespace myss::win
+} // namespace bloodsnap::win

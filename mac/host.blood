@@ -1,7 +1,7 @@
-/// Native macOS host service and C-ABI bindings (`namespace myss_mac`).
+/// Native macOS host service and C-ABI bindings (`namespace bloodsnap_mac`).
 /// Wraps the ARC Objective-C shims (`mac_app.m`, `mac_capture.m`, `mac_overlay.m`,
 /// `mac_vision_net.m`) behind a narrow, leak-free, zero-`unsafe` Blood service API.
-namespace myss_mac
+namespace bloodsnap_mac
 
 priv const MAC_OK: i32 = 0i32
 priv const MAC_CANCELLED: i32 = 1i32
@@ -173,13 +173,13 @@ pub struct VisionOcrResult {
 @derive(Eq)
 pub struct LongShotFrame {
     pub seq: u64
-    pub image: myss_core.PixelBuffer
+    pub image: bloodsnap_core.PixelBuffer
 }
 
 @derive(Eq, Show)
 pub struct RecLiveOptions {
     pub display_id: u32
-    pub bounds: myss_core.Rect
+    pub bounds: bloodsnap_core.Rect
     pub is_gif: bool
     pub fps: u32
     pub capture_sys_audio: bool
@@ -201,7 +201,7 @@ pub struct RecExportSpec {
     pub trim_start_sec: f64
     pub trim_end_sec: f64
     pub speed_mult: f64
-    pub crop: myss_core.IntRect
+    pub crop: bloodsnap_core.IntRect
     pub to_gif: bool
 }
 
@@ -230,13 +230,13 @@ pub struct SsePostSpec {
 
 @target(os: "macos")
 pub extern service MacSys {
-    fn abi_version() -> u32 = "myss_mac_abi_version"
-    fn main_screen_scale() -> f64 = "myss_mac_main_screen_scale"
-    fn has_screen_capture_permission() -> i32 = "myss_mac_has_screen_capture_permission"
-    fn has_tcc_cdhash() -> i32 = "myss_mac_has_tcc_cdhash"
+    fn abi_version() -> u32 = "bloodsnap_mac_abi_version"
+    fn main_screen_scale() -> f64 = "bloodsnap_mac_main_screen_scale"
+    fn has_screen_capture_permission() -> i32 = "bloodsnap_mac_has_screen_capture_permission"
+    fn has_tcc_cdhash() -> i32 = "bloodsnap_mac_has_tcc_cdhash"
 
-    fn buf_copy(token: u64, mut out: [u8]) -> u64 = "myss_mac_buf_copy"
-    fn buf_free(token: u64) = "myss_mac_buf_free"
+    fn buf_copy(token: u64, mut out: [u8]) -> u64 = "bloodsnap_mac_buf_copy"
+    fn buf_free(token: u64) = "bloodsnap_mac_buf_free"
 
     fn event_push_bytes(
         kind: u32,
@@ -245,7 +245,7 @@ pub extern service MacSys {
         param3: i64,
         param4: i64,
         payload: [u8],
-    ) -> i32 = "myss_mac_event_push_bytes"
+    ) -> i32 = "bloodsnap_mac_event_push_bytes"
 
     fn poll_event(
         mut out_kind: u32,
@@ -255,21 +255,21 @@ pub extern service MacSys {
         mut out_param4: i64,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_poll_event"
+    ) -> i32 = "bloodsnap_mac_poll_event"
 
-    fn event_clear() = "myss_mac_event_clear"
+    fn event_clear() = "bloodsnap_mac_event_clear"
 
-    fn longshot_worker_init() -> i32 = "myss_mac_longshot_worker_init"
-    fn longshot_worker_result() -> i32 = "myss_mac_longshot_worker_result"
-    fn app_init() -> i32 = "myss_mac_app_init"
-    fn pump_events(timeout_ms: u32) -> i32 = "myss_mac_pump_events"
-    fn register_hotkey(id: u32, keycode: u32, modifiers: u32) -> i32 = "myss_mac_register_hotkey"
-    fn unregister_hotkey(id: u32) -> i32 = "myss_mac_unregister_hotkey"
-    fn unregister_all_hotkeys() = "myss_mac_unregister_all_hotkeys"
-    fn show_toast(title: [u8], body: [u8], duration_ms: u32) -> i32 = "myss_mac_show_toast"
-    fn save_panel(default_name: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_save_panel"
-    fn open_url(url: [u8]) -> i32 = "myss_mac_open_url"
-    fn reveal_file(path: [u8]) -> i32 = "myss_mac_reveal_file"
+    fn longshot_worker_init() -> i32 = "bloodsnap_mac_longshot_worker_init"
+    fn longshot_worker_result() -> i32 = "bloodsnap_mac_longshot_worker_result"
+    fn app_init() -> i32 = "bloodsnap_mac_app_init"
+    fn pump_events(timeout_ms: u32) -> i32 = "bloodsnap_mac_pump_events"
+    fn register_hotkey(id: u32, keycode: u32, modifiers: u32) -> i32 = "bloodsnap_mac_register_hotkey"
+    fn unregister_hotkey(id: u32) -> i32 = "bloodsnap_mac_unregister_hotkey"
+    fn unregister_all_hotkeys() = "bloodsnap_mac_unregister_all_hotkeys"
+    fn show_toast(title: [u8], body: [u8], duration_ms: u32) -> i32 = "bloodsnap_mac_show_toast"
+    fn save_panel(default_name: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_save_panel"
+    fn open_url(url: [u8]) -> i32 = "bloodsnap_mac_open_url"
+    fn reveal_file(path: [u8]) -> i32 = "bloodsnap_mac_reveal_file"
 
     fn capture_display_rgba(
         display_id: u32,
@@ -279,9 +279,9 @@ pub extern service MacSys {
         mut out_cs: i32,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_capture_display_rgba"
+    ) -> i32 = "bloodsnap_mac_capture_display_rgba"
 
-    fn list_window_rects(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_list_window_rects"
+    fn list_window_rects(mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_list_window_rects"
 
     fn encode_png_rgba(
         rgba: [u8],
@@ -291,7 +291,7 @@ pub extern service MacSys {
         color_space: i32,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_encode_png_rgba"
+    ) -> i32 = "bloodsnap_mac_encode_png_rgba"
 
     fn encode_jpeg_rgba(
         rgba: [u8],
@@ -302,7 +302,7 @@ pub extern service MacSys {
         quality: f64,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_encode_jpeg_rgba"
+    ) -> i32 = "bloodsnap_mac_encode_jpeg_rgba"
 
     fn decode_image_rgba(
         bytes: [u8],
@@ -312,12 +312,12 @@ pub extern service MacSys {
         mut out_cs: i32,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_decode_image_rgba"
+    ) -> i32 = "bloodsnap_mac_decode_image_rgba"
 
-    fn clipboard_write_png(png: [u8]) -> i32 = "myss_mac_clipboard_write_png"
-    fn clipboard_write_text(utf8: [u8]) -> i32 = "myss_mac_clipboard_write_text"
-    fn clipboard_read_png(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_clipboard_read_png"
-    fn clipboard_read_text(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_clipboard_read_text"
+    fn clipboard_write_png(png: [u8]) -> i32 = "bloodsnap_mac_clipboard_write_png"
+    fn clipboard_write_text(utf8: [u8]) -> i32 = "bloodsnap_mac_clipboard_write_text"
+    fn clipboard_read_png(mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_clipboard_read_png"
+    fn clipboard_read_text(mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_clipboard_read_text"
 
     fn render_annotations_rgba(
         base_rgba: [u8],
@@ -327,9 +327,9 @@ pub extern service MacSys {
         cmds_f64: [f64],
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_render_annotations_rgba"
+    ) -> i32 = "bloodsnap_mac_render_annotations_rgba"
 
-    fn capture_and_begin_overlay(display_id: u32, action: u32, lang_tag: [u8]) -> i32 = "myss_mac_capture_and_begin_overlay"
+    fn capture_and_begin_overlay(display_id: u32, action: u32, lang_tag: [u8]) -> i32 = "bloodsnap_mac_capture_and_begin_overlay"
 
     fn overlay_begin(
         rgba: [u8],
@@ -337,9 +337,9 @@ pub extern service MacSys {
         h: u32,
         scale: f64,
         snap_rects_f64: [f64],
-    ) -> i32 = "myss_mac_overlay_begin"
+    ) -> i32 = "bloodsnap_mac_overlay_begin"
 
-    fn overlay_close() = "myss_mac_overlay_close"
+    fn overlay_close() = "bloodsnap_mac_overlay_close"
 
     fn pin_show(
         rgba: [u8],
@@ -349,10 +349,10 @@ pub extern service MacSys {
         x: f64,
         y: f64,
         mut out_pin_id: u32,
-    ) -> i32 = "myss_mac_pin_show"
+    ) -> i32 = "bloodsnap_mac_pin_show"
 
-    fn pin_close(pin_id: u32) -> i32 = "myss_mac_pin_close"
-    fn pin_close_all() = "myss_mac_pin_close_all"
+    fn pin_close(pin_id: u32) -> i32 = "bloodsnap_mac_pin_close"
+    fn pin_close_all() = "bloodsnap_mac_pin_close_all"
 
     fn vision_ocr_rgba(
         rgba: [u8],
@@ -361,10 +361,10 @@ pub extern service MacSys {
         accurate: i32,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_vision_ocr_rgba"
-    fn vision_worker_serve() -> i32 = "myss_mac_vision_worker_serve"
-    fn vision_worker_prewarm() = "myss_mac_vision_worker_prewarm"
-    fn vision_worker_shutdown() = "myss_mac_vision_worker_shutdown"
+    ) -> i32 = "bloodsnap_mac_vision_ocr_rgba"
+    fn vision_worker_serve() -> i32 = "bloodsnap_mac_vision_worker_serve"
+    fn vision_worker_prewarm() = "bloodsnap_mac_vision_worker_prewarm"
+    fn vision_worker_shutdown() = "bloodsnap_mac_vision_worker_shutdown"
     fn vision_ocr_persistent_rgba(
         rgba: [u8],
         w: u32,
@@ -372,8 +372,8 @@ pub extern service MacSys {
         accurate: i32,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_vision_ocr_persistent_rgba"
-    fn ocr_clear_cached_image() = "myss_mac_vision_ocr_clear_cached_cgimage"
+    ) -> i32 = "bloodsnap_mac_vision_ocr_persistent_rgba"
+    fn ocr_clear_cached_image() = "bloodsnap_mac_vision_ocr_clear_cached_cgimage"
 
     fn http_post_json(
         url: [u8],
@@ -383,7 +383,7 @@ pub extern service MacSys {
         mut out_status: i32,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_http_post_json"
+    ) -> i32 = "bloodsnap_mac_http_post_json"
 
     fn http_get(
         url: [u8],
@@ -392,49 +392,49 @@ pub extern service MacSys {
         mut out_status: i32,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_http_get"
+    ) -> i32 = "bloodsnap_mac_http_get"
 
-    fn sha256(data: [u8], mut out_32: [u8]) -> i32 = "myss_mac_sha256"
-    fn hmac_sha256(key: [u8], data: [u8], mut out_32: [u8]) -> i32 = "myss_mac_hmac_sha256"
+    fn sha256(data: [u8], mut out_32: [u8]) -> i32 = "bloodsnap_mac_sha256"
+    fn hmac_sha256(key: [u8], data: [u8], mut out_32: [u8]) -> i32 = "bloodsnap_mac_hmac_sha256"
 
-    fn keychain_set(service_name: [u8], account: [u8], secret: [u8]) -> i32 = "myss_mac_keychain_set"
+    fn keychain_set(service_name: [u8], account: [u8], secret: [u8]) -> i32 = "bloodsnap_mac_keychain_set"
     fn keychain_get(
         service_name: [u8],
         account: [u8],
         mut out: [u8],
         mut out_len: u64,
-    ) -> i32 = "myss_mac_keychain_get"
-    fn keychain_delete(service_name: [u8], account: [u8]) -> i32 = "myss_mac_keychain_delete"
+    ) -> i32 = "bloodsnap_mac_keychain_get"
+    fn keychain_delete(service_name: [u8], account: [u8]) -> i32 = "bloodsnap_mac_keychain_delete"
 
-    fn dict_lookup(word: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_dict_lookup"
-    fn ax_selected_text(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_ax_selected_text"
+    fn dict_lookup(word: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_dict_lookup"
+    fn ax_selected_text(mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_ax_selected_text"
 
     // Wave 2: LongShot SCStream + Synthetic Scroll + Live Preview
-    fn longshot_window(display_id: u32, x: f64, y: f64, w: f64, h: f64, mut wx: f64, mut wy: f64, mut ww: f64, mut wh: f64) -> f64 = "myss_mac_longshot_window"
-    fn longshot_stream_start(display_id: u32, x: f64, y: f64, w: f64, h: f64, fps: u32, horizontal: i32) -> i32 = "myss_mac_longshot_stream_start"
+    fn longshot_window(display_id: u32, x: f64, y: f64, w: f64, h: f64, mut wx: f64, mut wy: f64, mut ww: f64, mut wh: f64) -> f64 = "bloodsnap_mac_longshot_window"
+    fn longshot_stream_start(display_id: u32, x: f64, y: f64, w: f64, h: f64, fps: u32, horizontal: i32) -> i32 = "bloodsnap_mac_longshot_stream_start"
     fn longshot_stream_poll_frame(
         mut out_w: u32,
         mut out_h: u32,
         mut out_seq: u64,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_longshot_stream_poll_frame"
-    fn longshot_stream_stop() = "myss_mac_longshot_stream_stop"
-    fn post_synthetic_scroll(screen_x: f64, screen_y: f64, delta_y: i32, delta_x: i32, scroll_count: u32) -> i32 = "myss_mac_post_synthetic_scroll"
-    fn seconds_since_user_input() -> f64 = "myss_mac_seconds_since_user_input"
-    fn longshot_preview_show(anchor_x: f64, anchor_y: f64) -> i32 = "myss_mac_longshot_preview_show"
-    fn longshot_committed(save: i32) = "myss_mac_longshot_committed"
-    fn longshot_store_close() = "myss_mac_longshot_store_close"
-    fn longshot_pressure() -> i32 = "myss_mac_longshot_pressure"
-    fn longshot_append(strip: [u8], frame: [u8], keep: u64, width: u32, top: i32, horizontal: i32) -> i32 = "myss_mac_longshot_append"
-    fn longshot_pop(mut frame: [u8]) -> i32 = "myss_mac_longshot_pop"
+    ) -> i32 = "bloodsnap_mac_longshot_stream_poll_frame"
+    fn longshot_stream_stop() = "bloodsnap_mac_longshot_stream_stop"
+    fn post_synthetic_scroll(screen_x: f64, screen_y: f64, delta_y: i32, delta_x: i32, scroll_count: u32) -> i32 = "bloodsnap_mac_post_synthetic_scroll"
+    fn seconds_since_user_input() -> f64 = "bloodsnap_mac_seconds_since_user_input"
+    fn longshot_preview_show(anchor_x: f64, anchor_y: f64) -> i32 = "bloodsnap_mac_longshot_preview_show"
+    fn longshot_committed(save: i32) = "bloodsnap_mac_longshot_committed"
+    fn longshot_store_close() = "bloodsnap_mac_longshot_store_close"
+    fn longshot_pressure() -> i32 = "bloodsnap_mac_longshot_pressure"
+    fn longshot_append(strip: [u8], frame: [u8], keep: u64, width: u32, top: i32, horizontal: i32) -> i32 = "bloodsnap_mac_longshot_append"
+    fn longshot_pop(mut frame: [u8]) -> i32 = "bloodsnap_mac_longshot_pop"
     fn longshot_render(low: [u8], high: [u8], width: u32, height: u32, top: i32, bottom: i32,
-        before: u32, after: u32, horizontal: i32, scale: f64, action: i32, status: [u8]) -> i32 = "myss_mac_longshot_render"
-    fn longshot_preview_close() = "myss_mac_longshot_preview_close"
+        before: u32, after: u32, horizontal: i32, scale: f64, action: i32, status: [u8]) -> i32 = "bloodsnap_mac_longshot_render"
+    fn longshot_preview_close() = "bloodsnap_mac_longshot_preview_close"
 
     // Wave 2: Screen Recording (MP4 / SparseGIF / Trim / HUD)
-    fn rec_mic_enabled() -> i32 = "myss_mac_rec_mic_enabled"
-    fn rec_cancel_live() = "myss_mac_rec_cancel_live"
+    fn rec_mic_enabled() -> i32 = "bloodsnap_mac_rec_mic_enabled"
+    fn rec_cancel_live() = "bloodsnap_mac_rec_cancel_live"
     fn rec_start_live(
         display_id: u32,
         x: f64,
@@ -446,14 +446,14 @@ pub extern service MacSys {
         capture_sys_audio: i32,
         capture_mic: i32,
         out_path: [u8],
-    ) -> i32 = "myss_mac_rec_start_live"
-    fn rec_pause_toggle() -> i32 = "myss_mac_rec_pause_toggle"
+    ) -> i32 = "bloodsnap_mac_rec_start_live"
+    fn rec_pause_toggle() -> i32 = "bloodsnap_mac_rec_pause_toggle"
     fn rec_stop_live(
         mut out_frames: u32,
         mut out_duration_sec: f64,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_rec_stop_live"
+    ) -> i32 = "bloodsnap_mac_rec_stop_live"
     fn rec_encode_mp4_frames(
         frames_rgba: [u8],
         width: u32,
@@ -461,7 +461,7 @@ pub extern service MacSys {
         frame_count: u32,
         fps: u32,
         out_path: [u8],
-    ) -> i32 = "myss_mac_rec_encode_mp4_frames"
+    ) -> i32 = "bloodsnap_mac_rec_encode_mp4_frames"
     fn rec_encode_sparse_gif(
         frames_rgba: [u8],
         width: u32,
@@ -470,7 +470,7 @@ pub extern service MacSys {
         delay_cs: u32,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_rec_encode_sparse_gif"
+    ) -> i32 = "bloodsnap_mac_rec_encode_sparse_gif"
     fn rec_export_clip(
         src_path: [u8],
         dst_path: [u8],
@@ -482,73 +482,73 @@ pub extern service MacSys {
         crop_w: i32,
         crop_h: i32,
         to_gif: i32,
-    ) -> i32 = "myss_mac_rec_export_clip"
-    fn rec_hud_show(x: f64, y: f64, w: f64, h: f64, countdown_sec: u32) -> i32 = "myss_mac_rec_hud_show"
-    fn rec_hud_close() = "myss_mac_rec_hud_close"
-    fn rec_trim_show(media_path: [u8]) -> i32 = "myss_mac_rec_trim_show"
-    fn rec_trim_close() = "myss_mac_rec_trim_close"
-    fn rec_recovered_dir(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_rec_recovered_dir"
+    ) -> i32 = "bloodsnap_mac_rec_export_clip"
+    fn rec_hud_show(x: f64, y: f64, w: f64, h: f64, countdown_sec: u32) -> i32 = "bloodsnap_mac_rec_hud_show"
+    fn rec_hud_close() = "bloodsnap_mac_rec_hud_close"
+    fn rec_trim_show(media_path: [u8]) -> i32 = "bloodsnap_mac_rec_trim_show"
+    fn rec_trim_close() = "bloodsnap_mac_rec_trim_close"
+    fn rec_recovered_dir(mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_rec_recovered_dir"
 
     // Wave 3: Full UI Suite, SSE, TTS/NL, Extended AX, Smart Clipboard & Debug Audit
-    fn ocr_window_show(rgba: [u8], w: u32, h: u32, boxes_f64: [f64], text_utf8: [u8], observation_text: [u8]) -> i32 = "myss_mac_ocr_window_show"
-    fn ocr_window_show_cached(boxes_f64: [f64], text_utf8: [u8], observation_text: [u8]) -> i32 = "myss_mac_ocr_window_show_cached"
-    fn ocr_window_close() = "myss_mac_ocr_window_close"
-    fn latex_window_show(latex_utf8: [u8], html_utf8: [u8]) -> i32 = "myss_mac_latex_window_show"
-    fn latex_window_close() = "myss_mac_latex_window_close"
-    fn translate_profile_pending() -> i32 = "myss_mac_translate_profile_pending"
-    fn translate_native(source: [u8], replace: i32, configured: i32) -> i32 = "myss_mac_translate_native"
-    fn translate_window_show(source_utf8: [u8], result_utf8: [u8]) -> i32 = "myss_mac_translate_window_show"
-    fn translate_window_update(result_utf8: [u8], status_utf8: [u8]) -> i32 = "myss_mac_translate_window_update"
-    fn translate_window_close() = "myss_mac_translate_window_close"
+    fn ocr_window_show(rgba: [u8], w: u32, h: u32, boxes_f64: [f64], text_utf8: [u8], observation_text: [u8]) -> i32 = "bloodsnap_mac_ocr_window_show"
+    fn ocr_window_show_cached(boxes_f64: [f64], text_utf8: [u8], observation_text: [u8]) -> i32 = "bloodsnap_mac_ocr_window_show_cached"
+    fn ocr_window_close() = "bloodsnap_mac_ocr_window_close"
+    fn latex_window_show(latex_utf8: [u8], html_utf8: [u8]) -> i32 = "bloodsnap_mac_latex_window_show"
+    fn latex_window_close() = "bloodsnap_mac_latex_window_close"
+    fn translate_profile_pending() -> i32 = "bloodsnap_mac_translate_profile_pending"
+    fn translate_native(source: [u8], replace: i32, configured: i32) -> i32 = "bloodsnap_mac_translate_native"
+    fn translate_window_show(source_utf8: [u8], result_utf8: [u8]) -> i32 = "bloodsnap_mac_translate_window_show"
+    fn translate_window_update(result_utf8: [u8], status_utf8: [u8]) -> i32 = "bloodsnap_mac_translate_window_update"
+    fn translate_window_close() = "bloodsnap_mac_translate_window_close"
     fn http_stream_post_start(
         stream_id: u64,
         url: [u8],
         auth_header: [u8],
         body: [u8],
         timeout_ms: u32,
-    ) -> i32 = "myss_mac_http_stream_post_start"
-    fn http_stream_cancel(stream_id: u64) = "myss_mac_http_stream_cancel"
-    fn tts_speak(text_utf8: [u8], lang_bcp47: [u8]) -> i32 = "myss_mac_tts_speak"
-    fn tts_stop() = "myss_mac_tts_stop"
-    fn nl_detect_language(text_utf8: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_nl_detect_language"
-    fn selection_bubble_show(x: f64, y: f64, editable: i32) -> i32 = "myss_mac_selection_bubble_show"
-    fn selection_bubble_close() = "myss_mac_selection_bubble_close"
+    ) -> i32 = "bloodsnap_mac_http_stream_post_start"
+    fn http_stream_cancel(stream_id: u64) = "bloodsnap_mac_http_stream_cancel"
+    fn tts_speak(text_utf8: [u8], lang_bcp47: [u8]) -> i32 = "bloodsnap_mac_tts_speak"
+    fn tts_stop() = "bloodsnap_mac_tts_stop"
+    fn nl_detect_language(text_utf8: [u8], mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_nl_detect_language"
+    fn selection_bubble_show(x: f64, y: f64, editable: i32) -> i32 = "bloodsnap_mac_selection_bubble_show"
+    fn selection_bubble_close() = "bloodsnap_mac_selection_bubble_close"
     fn ax_read_selection_ex(
         mut out_is_secure: i32,
         mut out_is_editable: i32,
         mut out_front_pid: i32,
         mut out_token: u64,
         mut out_len: u64,
-    ) -> i32 = "myss_mac_ax_read_selection_ex"
-    fn input_replace_paste_to_pid(pid: i32, utf8: [u8]) -> i32 = "myss_mac_input_replace_paste_to_pid"
-    fn frontmost_app_info(mut out_pid: i32, mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_frontmost_app_info"
-    fn collage_window_show() -> i32 = "myss_mac_collage_window_show"
-    fn collage_layout(revision: i64, w: u32, h: u32, cells: [i32]) = "myss_mac_collage_layout"
-    fn collage_window_close() = "myss_mac_collage_window_close"
-    fn shelf_show() -> i32 = "myss_mac_shelf_show"
-    fn history_add(image: [u8]) -> i32 = "myss_mac_history_add"
-    fn history_configure(limit: u32) = "myss_mac_history_configure"
-    fn history_shutdown() = "myss_mac_history_shutdown"
-    fn shelf_close() = "myss_mac_shelf_close"
-    fn settings_window_show(config_json: [u8]) -> i32 = "myss_mac_settings_window_show"
-    fn settings_window_close() = "myss_mac_settings_window_close"
-    fn settings_apply(config_json: [u8]) = "myss_mac_settings_apply"
-    fn history_window_show() -> i32 = "myss_mac_history_window_show"
-    fn history_window_close() = "myss_mac_history_window_close"
-    fn quick_access_show(rgba: [u8], w: u32, h: u32, title_utf8: [u8]) -> i32 = "myss_mac_quick_access_show"
-    fn quick_access_close() = "myss_mac_quick_access_close"
-    fn clipboard_write_smart(png: [u8], file_path: [u8], mode: i32) -> i32 = "myss_mac_clipboard_write_smart"
-    fn login_item_get() -> i32 = "myss_mac_login_item_get"
-    fn login_item_set(enabled: i32) -> i32 = "myss_mac_login_item_set"
-    fn system_hotkey_conflicts(keycode: u32, modifiers: u32, mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_system_hotkey_conflicts"
-    fn os_build_version(mut out_token: u64, mut out_len: u64) -> i32 = "myss_mac_os_build_version"
-    fn reclaim_memory() = "myss_mac_reclaim_memory"
-    fn permission_status(kind: i32) -> i32 = "myss_mac_permission_status"
-    fn permission_request(kind: i32) -> i32 = "myss_mac_permission_request"
-    fn permission_guide_show(focus_kind: i32, lang_tag: [u8]) -> i32 = "myss_mac_permission_guide_show"
-    fn permission_guide_close() = "myss_mac_permission_guide_close"
-    fn relaunch_app() -> i32 = "myss_mac_relaunch_app"
-    fn debug_render_audit(out_dir: [u8], lang_tag: [u8]) -> i32 = "myss_mac_debug_render_audit"
+    ) -> i32 = "bloodsnap_mac_ax_read_selection_ex"
+    fn input_replace_paste_to_pid(pid: i32, utf8: [u8]) -> i32 = "bloodsnap_mac_input_replace_paste_to_pid"
+    fn frontmost_app_info(mut out_pid: i32, mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_frontmost_app_info"
+    fn collage_window_show() -> i32 = "bloodsnap_mac_collage_window_show"
+    fn collage_layout(revision: i64, w: u32, h: u32, cells: [i32]) = "bloodsnap_mac_collage_layout"
+    fn collage_window_close() = "bloodsnap_mac_collage_window_close"
+    fn shelf_show() -> i32 = "bloodsnap_mac_shelf_show"
+    fn history_add(image: [u8]) -> i32 = "bloodsnap_mac_history_add"
+    fn history_configure(limit: u32) = "bloodsnap_mac_history_configure"
+    fn history_shutdown() = "bloodsnap_mac_history_shutdown"
+    fn shelf_close() = "bloodsnap_mac_shelf_close"
+    fn settings_window_show(config_json: [u8]) -> i32 = "bloodsnap_mac_settings_window_show"
+    fn settings_window_close() = "bloodsnap_mac_settings_window_close"
+    fn settings_apply(config_json: [u8]) = "bloodsnap_mac_settings_apply"
+    fn history_window_show() -> i32 = "bloodsnap_mac_history_window_show"
+    fn history_window_close() = "bloodsnap_mac_history_window_close"
+    fn quick_access_show(rgba: [u8], w: u32, h: u32, title_utf8: [u8]) -> i32 = "bloodsnap_mac_quick_access_show"
+    fn quick_access_close() = "bloodsnap_mac_quick_access_close"
+    fn clipboard_write_smart(png: [u8], file_path: [u8], mode: i32) -> i32 = "bloodsnap_mac_clipboard_write_smart"
+    fn login_item_get() -> i32 = "bloodsnap_mac_login_item_get"
+    fn login_item_set(enabled: i32) -> i32 = "bloodsnap_mac_login_item_set"
+    fn system_hotkey_conflicts(keycode: u32, modifiers: u32, mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_system_hotkey_conflicts"
+    fn os_build_version(mut out_token: u64, mut out_len: u64) -> i32 = "bloodsnap_mac_os_build_version"
+    fn reclaim_memory() = "bloodsnap_mac_reclaim_memory"
+    fn permission_status(kind: i32) -> i32 = "bloodsnap_mac_permission_status"
+    fn permission_request(kind: i32) -> i32 = "bloodsnap_mac_permission_request"
+    fn permission_guide_show(focus_kind: i32, lang_tag: [u8]) -> i32 = "bloodsnap_mac_permission_guide_show"
+    fn permission_guide_close() = "bloodsnap_mac_permission_guide_close"
+    fn relaunch_app() -> i32 = "bloodsnap_mac_relaunch_app"
+    fn debug_render_audit(out_dir: [u8], lang_tag: [u8]) -> i32 = "bloodsnap_mac_debug_render_audit"
 }
 
 pub service MacHost {
@@ -572,28 +572,28 @@ pub service MacHost {
     fn open_url(url: str) fails { MacError }
     fn reveal_file(path: str) fails { MacError }
 
-    fn capture_display_rgba(display_id: u32) -> myss_core.PixelBuffer fails { MacError }
-    fn list_window_rects() -> Vec<myss_core.Rect> fails { MacError }
-    fn encode_png(buf: myss_core.PixelBuffer) -> Vec<u8> fails { MacError }
-    fn encode_jpeg(buf: myss_core.PixelBuffer, quality: f64) -> Vec<u8> fails { MacError }
-    fn decode_image(bytes: [u8]) -> myss_core.PixelBuffer fails { MacError }
+    fn capture_display_rgba(display_id: u32) -> bloodsnap_core.PixelBuffer fails { MacError }
+    fn list_window_rects() -> Vec<bloodsnap_core.Rect> fails { MacError }
+    fn encode_png(buf: bloodsnap_core.PixelBuffer) -> Vec<u8> fails { MacError }
+    fn encode_jpeg(buf: bloodsnap_core.PixelBuffer, quality: f64) -> Vec<u8> fails { MacError }
+    fn decode_image(bytes: [u8]) -> bloodsnap_core.PixelBuffer fails { MacError }
 
     fn clipboard_write_png(png: [u8]) fails { MacError }
     fn clipboard_write_text(text: str) fails { MacError }
     fn clipboard_read_png() -> Option<Vec<u8>> fails { MacError }
     fn clipboard_read_text() -> Option<str> fails { MacError }
 
-    fn render_annotations(base: myss_core.PixelBuffer, cmds: [f64]) -> myss_core.PixelBuffer fails { MacError }
+    fn render_annotations(base: bloodsnap_core.PixelBuffer, cmds: [f64]) -> bloodsnap_core.PixelBuffer fails { MacError }
 
     fn capture_and_begin_overlay(display_id: u32, action: u32, lang_tag: str) fails { MacError }
-    fn overlay_begin(backdrop: myss_core.PixelBuffer, snap_rects: [myss_core.Rect]) fails { MacError }
+    fn overlay_begin(backdrop: bloodsnap_core.PixelBuffer, snap_rects: [bloodsnap_core.Rect]) fails { MacError }
     fn overlay_close()
-    fn pin_show(img: myss_core.PixelBuffer, x: f64, y: f64) -> u32 fails { MacError }
+    fn pin_show(img: bloodsnap_core.PixelBuffer, x: f64, y: f64) -> u32 fails { MacError }
     fn pin_close(pin_id: u32) fails { MacError }
     fn pin_close_all()
 
-    fn vision_ocr(img: myss_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError }
-    fn vision_ocr_persistent(img: myss_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError }
+    fn vision_ocr(img: bloodsnap_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError }
+    fn vision_ocr_persistent(img: bloodsnap_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError }
     fn vision_worker_serve() -> i32
     fn vision_worker_prewarm()
     fn vision_worker_shutdown()
@@ -609,18 +609,18 @@ pub service MacHost {
     fn ax_selected_text() -> Option<str> fails { MacError }
 
     // LongShot streaming, synthetic scrolling, live preview
-    fn longshot_plan(display_id: u32, bounds: myss_core.Rect, axis: myss_core.ScrollAxis) -> myss_core.ScrollCapturePlan
-    fn longshot_stream_start(display_id: u32, plan: myss_core.ScrollCapturePlan, fps: u32) fails { MacError }
+    fn longshot_plan(display_id: u32, bounds: bloodsnap_core.Rect, axis: bloodsnap_core.ScrollAxis) -> bloodsnap_core.ScrollCapturePlan
+    fn longshot_stream_start(display_id: u32, plan: bloodsnap_core.ScrollCapturePlan, fps: u32) fails { MacError }
     fn longshot_stream_poll_frame() -> Option<LongShotFrame> fails { MacError }
     fn longshot_stream_stop()
-    fn post_synthetic_scroll(pt: myss_core.Point, delta_y: i32, delta_x: i32, scroll_count: u32) fails { MacError }
+    fn post_synthetic_scroll(pt: bloodsnap_core.Point, delta_y: i32, delta_x: i32, scroll_count: u32) fails { MacError }
     fn seconds_since_user_input() -> f64
-    fn longshot_preview_show(anchor: myss_core.Point) fails { MacError }
+    fn longshot_preview_show(anchor: bloodsnap_core.Point) fails { MacError }
     fn longshot_committed(save: bool)
     fn longshot_store_close()
-    fn longshot_append(mut canvas: myss_core.ScrollPageCanvas, dy: i32, axis: myss_core.ScrollAxis) -> bool
-    fn longshot_restore(mut canvas: myss_core.ScrollPageCanvas) -> bool
-    fn longshot_render(canvas: myss_core.ScrollPageCanvas, plan: myss_core.ScrollCapturePlan, preview: bool, status: str) -> bool
+    fn longshot_append(mut canvas: bloodsnap_core.ScrollPageCanvas, dy: i32, axis: bloodsnap_core.ScrollAxis) -> bool
+    fn longshot_restore(mut canvas: bloodsnap_core.ScrollPageCanvas) -> bool
+    fn longshot_render(canvas: bloodsnap_core.ScrollPageCanvas, plan: bloodsnap_core.ScrollCapturePlan, preview: bool, status: str) -> bool
     fn longshot_preview_close()
 
     // Screen Recording (MP4 / SparseGIF / Trim / HUD)
@@ -632,15 +632,15 @@ pub service MacHost {
     fn rec_encode_mp4_frames(frames_rgba: [u8], width: u32, height: u32, frame_count: u32, fps: u32, out_path: str) fails { MacError }
     fn rec_encode_sparse_gif(frames_rgba: [u8], width: u32, height: u32, frame_count: u32, delay_cs: u32) -> Vec<u8> fails { MacError }
     fn rec_export_clip(spec: RecExportSpec) fails { MacError }
-    fn rec_hud_show(bounds: myss_core.Rect, countdown_sec: u32) fails { MacError }
+    fn rec_hud_show(bounds: bloodsnap_core.Rect, countdown_sec: u32) fails { MacError }
     fn rec_hud_close()
     fn rec_trim_show(media_path: str) fails { MacError }
     fn rec_trim_close()
     fn rec_recovered_dir() -> str fails { MacError }
 
     // Full UI Window Suite, Streaming SSE, TTS/NL, Extended AX, Smart Clipboard & Audit
-    fn ocr_window_show(img: myss_core.PixelBuffer, boxes: [myss_core.Rect], text: str, observation_text: str) fails { MacError }
-    fn ocr_window_show_cached(boxes: [myss_core.Rect], text: str, observation_text: str) fails { MacError }
+    fn ocr_window_show(img: bloodsnap_core.PixelBuffer, boxes: [bloodsnap_core.Rect], text: str, observation_text: str) fails { MacError }
+    fn ocr_window_show_cached(boxes: [bloodsnap_core.Rect], text: str, observation_text: str) fails { MacError }
     fn ocr_window_close()
     fn latex_window_show(latex: str, html: str) fails { MacError }
     fn latex_window_close()
@@ -654,13 +654,13 @@ pub service MacHost {
     fn tts_speak(text: str, lang_bcp47: str) fails { MacError }
     fn tts_stop()
     fn nl_detect_language(text: str) -> str fails { MacError }
-    fn selection_bubble_show(anchor: myss_core.Point, editable: bool) fails { MacError }
+    fn selection_bubble_show(anchor: bloodsnap_core.Point, editable: bool) fails { MacError }
     fn selection_bubble_close()
     fn ax_read_selection_ex() -> AxSelectionResult fails { MacError }
     fn input_replace_paste_to_pid(pid: i32, text: str) fails { MacError }
     fn frontmost_app_info() -> Option<FrontmostAppInfo> fails { MacError }
     fn collage_window_show() fails { MacError }
-    fn collage_layout(revision: i64, w: u32, h: u32, cells: [myss_core.IntRect])
+    fn collage_layout(revision: i64, w: u32, h: u32, cells: [bloodsnap_core.IntRect])
     fn collage_window_close()
     fn shelf_show() fails { MacError }
     fn history_add(image: [u8]) fails { MacError }
@@ -672,9 +672,9 @@ pub service MacHost {
     fn settings_apply(config_json: str)
     fn history_window_show() fails { MacError }
     fn history_window_close()
-    fn quick_access_show(img: myss_core.PixelBuffer, title: str) fails { MacError }
+    fn quick_access_show(img: bloodsnap_core.PixelBuffer, title: str) fails { MacError }
     fn quick_access_close()
-    fn clipboard_write_smart(png: [u8], file_path: str, mode: myss_core.ClipboardProjectionMode) fails { MacError }
+    fn clipboard_write_smart(png: [u8], file_path: str, mode: bloodsnap_core.ClipboardProjectionMode) fails { MacError }
     fn login_item_get() -> bool
     fn login_item_set(enabled: bool) fails { MacError }
     fn system_hotkey_conflicts(keycode: u32, modifiers: u32) -> Vec<str> fails { MacError }
@@ -729,7 +729,7 @@ priv fn status_to_error(code: i32) -> MacError {
     }
 }
 
-priv fn color_space_to_i32(cs: myss_core.ColorSpaceKind) -> i32 {
+priv fn color_space_to_i32(cs: bloodsnap_core.ColorSpaceKind) -> i32 {
     match cs {
         .Srgb => CS_SRGB
         .DisplayP3 => CS_DISPLAY_P3
@@ -737,13 +737,13 @@ priv fn color_space_to_i32(cs: myss_core.ColorSpaceKind) -> i32 {
     }
 }
 
-priv fn i32_to_color_space(tag: i32) -> myss_core.ColorSpaceKind {
+priv fn i32_to_color_space(tag: i32) -> bloodsnap_core.ColorSpaceKind {
     if tag == CS_SRGB {
-        myss_core.ColorSpaceKind.Srgb
+        bloodsnap_core.ColorSpaceKind.Srgb
     } else if tag == CS_DISPLAY_P3 {
-        myss_core.ColorSpaceKind.DisplayP3
+        bloodsnap_core.ColorSpaceKind.DisplayP3
     } else {
-        myss_core.ColorSpaceKind.Unknown
+        bloodsnap_core.ColorSpaceKind.Unknown
     }
 }
 
@@ -798,8 +798,8 @@ pub fn parse_vision_ocr_output(raw: str) -> VisionOcrResult {
     VisionOcrResult { lines, barcodes, raw: raw.clone() }
 }
 
-/// Decodes an overlay or pin image event payload into a `myss_core.PixelBuffer` without cloning `ev.payload`.
-pub fn event_to_pixel_buffer(move ev: HostEvent) -> Option<myss_core.PixelBuffer> {
+/// Decodes an overlay or pin image event payload into a `bloodsnap_core.PixelBuffer` without cloning `ev.payload`.
+pub fn event_to_pixel_buffer(move ev: HostEvent) -> Option<bloodsnap_core.PixelBuffer> {
     if ev.kind == EVENT_OVERLAY_COPY || ev.kind == EVENT_OVERLAY_SAVE ||
        ev.kind == EVENT_OVERLAY_PIN || ev.kind == EVENT_OVERLAY_OCR {
         if ev.param1 <= 0i64 || ev.param2 <= 0i64 {
@@ -813,7 +813,7 @@ pub fn event_to_pixel_buffer(move ev: HostEvent) -> Option<myss_core.PixelBuffer
         }
         let scale = if ev.param3 > 0i64 { ev.param3.to_f64() / 100.0 } else { 2.0 }
         let cs = i32_to_color_space(ev.param4.to_i32())
-        return .Some(myss_core.PixelBuffer {
+        return .Some(bloodsnap_core.PixelBuffer {
             width: w,
             height: h,
             bytes_per_row: w * 4u32,
@@ -833,7 +833,7 @@ pub fn event_to_pixel_buffer(move ev: HostEvent) -> Option<myss_core.PixelBuffer
             return .None
         }
         let scale = if ev.param4 > 0i64 { ev.param4.to_f64() / 100.0 } else { 2.0 }
-        return .Some(myss_core.PixelBuffer {
+        return .Some(bloodsnap_core.PixelBuffer {
             width: w,
             height: h,
             bytes_per_row: w * 4u32,
@@ -954,7 +954,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
-    fn capture_display_rgba(display_id: u32) -> myss_core.PixelBuffer fails { MacError } {
+    fn capture_display_rgba(display_id: u32) -> bloodsnap_core.PixelBuffer fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let w: u32 = 0u32
         let h: u32 = 0u32
@@ -966,7 +966,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         defer MacSys.buf_free(token)
         if rc != MAC_OK { fail status_to_error(rc) }
         let data = copy_token_bytes(token, n)?
-        myss_core.PixelBuffer {
+        bloodsnap_core.PixelBuffer {
             width: w,
             height: h,
             bytes_per_row: w * 4u32,
@@ -976,7 +976,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         }
     }
 
-    fn list_window_rects() -> Vec<myss_core.Rect> fails { MacError } {
+    fn list_window_rects() -> Vec<bloodsnap_core.Rect> fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let token: u64 = 0u64
         let n: u64 = 0u64
@@ -987,19 +987,19 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if (n % 32u64) != 0u64 { fail .Failed }
         let bytes = copy_token_bytes(token, n)?
         let count = n / 32u64
-        let out = Vec.with_capacity<myss_core.Rect>(count)
+        let out = Vec.with_capacity<bloodsnap_core.Rect>(count)
         for i in 0..count {
             let off = i * 32u64
             let x = std.f64.from_bits(std.bytes.load_u64_le(bytes, off))
             let y = std.f64.from_bits(std.bytes.load_u64_le(bytes, off + 8u64))
             let w = std.f64.from_bits(std.bytes.load_u64_le(bytes, off + 16u64))
             let h = std.f64.from_bits(std.bytes.load_u64_le(bytes, off + 24u64))
-            out.push(myss_core.rect(x, y, w, h))
+            out.push(bloodsnap_core.rect(x, y, w, h))
         }
         out
     }
 
-    fn encode_png(buf: myss_core.PixelBuffer) -> Vec<u8> fails { MacError } {
+    fn encode_png(buf: bloodsnap_core.PixelBuffer) -> Vec<u8> fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let token: u64 = 0u64
         let n: u64 = 0u64
@@ -1017,7 +1017,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         copy_token_bytes(token, n)?
     }
 
-    fn encode_jpeg(buf: myss_core.PixelBuffer, quality: f64) -> Vec<u8> fails { MacError } {
+    fn encode_jpeg(buf: bloodsnap_core.PixelBuffer, quality: f64) -> Vec<u8> fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let token: u64 = 0u64
         let n: u64 = 0u64
@@ -1036,7 +1036,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         copy_token_bytes(token, n)?
     }
 
-    fn decode_image(bytes: [u8]) -> myss_core.PixelBuffer fails { MacError } {
+    fn decode_image(bytes: [u8]) -> bloodsnap_core.PixelBuffer fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let w: u32 = 0u32
         let h: u32 = 0u32
@@ -1048,7 +1048,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         defer MacSys.buf_free(token)
         if rc != MAC_OK { fail status_to_error(rc) }
         let data = copy_token_bytes(token, n)?
-        myss_core.PixelBuffer {
+        bloodsnap_core.PixelBuffer {
             width: w,
             height: h,
             bytes_per_row: w * 4u32,
@@ -1093,7 +1093,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         .Some(bytes_to_str(bytes)?)
     }
 
-    fn render_annotations(base: myss_core.PixelBuffer, cmds: [f64]) -> myss_core.PixelBuffer fails { MacError } {
+    fn render_annotations(base: bloodsnap_core.PixelBuffer, cmds: [f64]) -> bloodsnap_core.PixelBuffer fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let token: u64 = 0u64
         let n: u64 = 0u64
@@ -1109,7 +1109,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         defer MacSys.buf_free(token)
         if rc != MAC_OK { fail status_to_error(rc) }
         let data = copy_token_bytes(token, n)?
-        myss_core.PixelBuffer {
+        bloodsnap_core.PixelBuffer {
             width: base.width,
             height: base.height,
             bytes_per_row: base.width * 4u32,
@@ -1125,7 +1125,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
-    fn overlay_begin(backdrop: myss_core.PixelBuffer, snap_rects: [myss_core.Rect]) fails { MacError } {
+    fn overlay_begin(backdrop: bloodsnap_core.PixelBuffer, snap_rects: [bloodsnap_core.Rect]) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let flat = Vec.with_capacity<f64>(snap_rects.len() * 4u64)
         for i in 0..snap_rects.len() {
@@ -1144,7 +1144,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         MacSys.overlay_close()
     }
 
-    fn pin_show(img: myss_core.PixelBuffer, x: f64, y: f64) -> u32 fails { MacError } {
+    fn pin_show(img: bloodsnap_core.PixelBuffer, x: f64, y: f64) -> u32 fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let pin_id: u32 = 0u32
         let rc = MacSys.pin_show(img.data, img.width, img.height, img.scale, x, y, mut pin_id)
@@ -1163,7 +1163,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         MacSys.pin_close_all()
     }
 
-    fn vision_ocr(img: myss_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError } {
+    fn vision_ocr(img: bloodsnap_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let token: u64 = 0u64
         let n: u64 = 0u64
@@ -1179,7 +1179,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         parse_vision_ocr_output(raw)
     }
 
-    fn vision_ocr_persistent(img: myss_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError } {
+    fn vision_ocr_persistent(img: bloodsnap_core.PixelBuffer, accurate: bool) -> VisionOcrResult fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let token: u64 = 0u64
         let n: u64 = 0u64
@@ -1317,13 +1317,13 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         .Some(bytes_to_str(bytes)?)
     }
 
-    fn longshot_plan(display_id: u32, bounds: myss_core.Rect, axis: myss_core.ScrollAxis) -> myss_core.ScrollCapturePlan {
+    fn longshot_plan(display_id: u32, bounds: bloodsnap_core.Rect, axis: bloodsnap_core.ScrollAxis) -> bloodsnap_core.ScrollCapturePlan {
         let window = bounds
         let scale = MacSys.longshot_window(display_id, bounds.x, bounds.y, bounds.w, bounds.h, mut window.x, mut window.y, mut window.w, mut window.h)
-        myss_core.plan_scroll_capture(bounds, window, scale, axis)
+        bloodsnap_core.plan_scroll_capture(bounds, window, scale, axis)
     }
 
-    fn longshot_stream_start(display_id: u32, plan: myss_core.ScrollCapturePlan, fps: u32) fails { MacError } {
+    fn longshot_stream_start(display_id: u32, plan: bloodsnap_core.ScrollCapturePlan, fps: u32) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let bounds = plan.capture_rect
         let rc = MacSys.longshot_stream_start(display_id, bounds.x, bounds.y, bounds.w, bounds.h, fps, if plan.axis is .Horizontal { 1i32 } else { 0i32 })
@@ -1344,7 +1344,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         let data = copy_token_bytes(token, n)?
         .Some(LongShotFrame {
             seq,
-            image: myss_core.PixelBuffer {
+            image: bloodsnap_core.PixelBuffer {
                 width: w,
                 height: h,
                 bytes_per_row: w * 4u32,
@@ -1360,7 +1360,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         MacSys.longshot_stream_stop()
     }
 
-    fn post_synthetic_scroll(pt: myss_core.Point, delta_y: i32, delta_x: i32, scroll_count: u32) fails { MacError } {
+    fn post_synthetic_scroll(pt: bloodsnap_core.Point, delta_y: i32, delta_x: i32, scroll_count: u32) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let rc = MacSys.post_synthetic_scroll(pt.x, pt.y, delta_y, delta_x, scroll_count)
         if rc != MAC_OK { fail status_to_error(rc) }
@@ -1371,7 +1371,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         MacSys.seconds_since_user_input()
     }
 
-    fn longshot_preview_show(anchor: myss_core.Point) fails { MacError } {
+    fn longshot_preview_show(anchor: bloodsnap_core.Point) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let rc = MacSys.longshot_preview_show(anchor.x, anchor.y)
         if rc != MAC_OK { fail status_to_error(rc) }
@@ -1380,23 +1380,23 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
     fn longshot_committed(save: bool) { MacSys.longshot_committed(if save { 1i32 } else { 0i32 }) }
     fn longshot_store_close() { MacSys.longshot_store_close() }
 
-    fn longshot_append(mut canvas: myss_core.ScrollPageCanvas, dy: i32, axis: myss_core.ScrollAxis) -> bool {
+    fn longshot_append(mut canvas: bloodsnap_core.ScrollPageCanvas, dy: i32, axis: bloodsnap_core.ScrollAxis) -> bool {
         let top = if dy < 0 { canvas.low_top } else { canvas.high_top }
-        let (strip, frame, keep) = myss_core.scroll_take_extension(mut canvas, MacSys.longshot_pressure() != 0i32)
+        let (strip, frame, keep) = bloodsnap_core.scroll_take_extension(mut canvas, MacSys.longshot_pressure() != 0i32)
         let ok = MacSys.longshot_append(strip, frame, keep, canvas.width, top, if axis is .Horizontal { 1i32 } else { 0i32 }) == MAC_OK
-        if !ok { myss_core.scroll_restore_undo_pixels(mut canvas, move frame) }
+        if !ok { bloodsnap_core.scroll_restore_undo_pixels(mut canvas, move frame) }
         ok
     }
 
-    fn longshot_restore(mut canvas: myss_core.ScrollPageCanvas) -> bool {
-        if !myss_core.scroll_canvas_can_undo(canvas) { return true }
+    fn longshot_restore(mut canvas: bloodsnap_core.ScrollPageCanvas) -> bool {
+        if !bloodsnap_core.scroll_canvas_can_undo(canvas) { return true }
         let pixels = Vec.filled<u8>(canvas.width.to_u64() * canvas.frame_height.to_u64() * 4u64, 0u8)
         if MacSys.longshot_pop(mut pixels) != MAC_OK { return false }
-        myss_core.scroll_restore_undo_pixels(mut canvas, move pixels)
+        bloodsnap_core.scroll_restore_undo_pixels(mut canvas, move pixels)
         true
     }
 
-    fn longshot_render(canvas: myss_core.ScrollPageCanvas, plan: myss_core.ScrollCapturePlan, preview: bool, status: str) -> bool {
+    fn longshot_render(canvas: bloodsnap_core.ScrollPageCanvas, plan: bloodsnap_core.ScrollCapturePlan, preview: bool, status: str) -> bool {
         MacSys.longshot_render(canvas.low_frame.data, canvas.high_frame.data, canvas.width, canvas.frame_height,
             canvas.low_top, canvas.high_top, plan.selection_start_px, plan.total_length_px - plan.selection_end_px,
             if plan.axis is .Horizontal { 1i32 } else { 0i32 }, canvas.scale, if preview { -1i32 } else { 0i32 }, status) == MAC_OK
@@ -1479,7 +1479,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
-    fn rec_hud_show(bounds: myss_core.Rect, countdown_sec: u32) fails { MacError } {
+    fn rec_hud_show(bounds: bloodsnap_core.Rect, countdown_sec: u32) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let rc = MacSys.rec_hud_show(bounds.x, bounds.y, bounds.w, bounds.h, countdown_sec)
         if rc != MAC_OK { fail status_to_error(rc) }
@@ -1512,7 +1512,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         bytes_to_str(bytes)?
     }
 
-    fn ocr_window_show(img: myss_core.PixelBuffer, boxes: [myss_core.Rect], text: str, observation_text: str) fails { MacError } {
+    fn ocr_window_show(img: bloodsnap_core.PixelBuffer, boxes: [bloodsnap_core.Rect], text: str, observation_text: str) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let flat = Vec.with_capacity<f64>(boxes.len() * 4u64)
         for i in 0..boxes.len() {
@@ -1525,7 +1525,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
-    fn ocr_window_show_cached(boxes: [myss_core.Rect], text: str, observation_text: str) fails { MacError } {
+    fn ocr_window_show_cached(boxes: [bloodsnap_core.Rect], text: str, observation_text: str) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let flat = Vec.with_capacity<f64>(boxes.len() * 4u64)
         for i in 0..boxes.len() {
@@ -1608,7 +1608,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         bytes_to_str(bytes)?
     }
 
-    fn selection_bubble_show(anchor: myss_core.Point, editable: bool) fails { MacError } {
+    fn selection_bubble_show(anchor: bloodsnap_core.Point, editable: bool) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let rc = MacSys.selection_bubble_show(anchor.x, anchor.y, if editable { 1i32 } else { 0i32 })
         if rc != MAC_OK { fail status_to_error(rc) }
@@ -1671,7 +1671,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
-    fn collage_layout(revision: i64, w: u32, h: u32, cells: [myss_core.IntRect]) {
+    fn collage_layout(revision: i64, w: u32, h: u32, cells: [bloodsnap_core.IntRect]) {
         if !(std.os.target() is .MacOs) { return }
         let packed: Vec<i32> = []
         for i in 0..cells.len() {
@@ -1739,7 +1739,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         MacSys.history_window_close()
     }
 
-    fn quick_access_show(img: myss_core.PixelBuffer, title: str) fails { MacError } {
+    fn quick_access_show(img: bloodsnap_core.PixelBuffer, title: str) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let rc = MacSys.quick_access_show(img.data, img.width, img.height, title)
         if rc != MAC_OK { fail status_to_error(rc) }
@@ -1750,7 +1750,7 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         MacSys.quick_access_close()
     }
 
-    fn clipboard_write_smart(png: [u8], file_path: str, mode: myss_core.ClipboardProjectionMode) fails { MacError } {
+    fn clipboard_write_smart(png: [u8], file_path: str, mode: bloodsnap_core.ClipboardProjectionMode) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
         let m: i32 = match mode {
             .ImageOnly => 0i32,
@@ -1862,15 +1862,15 @@ pub layer MacHost.Stub: MacHost {
     fn open_url(_url: str) fails { MacError } {}
     fn reveal_file(_path: str) fails { MacError } {}
 
-    fn capture_display_rgba(_display_id: u32) -> myss_core.PixelBuffer fails { MacError } {
-        myss_core.pixel_buffer_blank(4u32, 4u32, myss_core.rgba(32u8, 64u8, 96u8, 255u8), 2.0)
+    fn capture_display_rgba(_display_id: u32) -> bloodsnap_core.PixelBuffer fails { MacError } {
+        bloodsnap_core.pixel_buffer_blank(4u32, 4u32, bloodsnap_core.rgba(32u8, 64u8, 96u8, 255u8), 2.0)
     }
 
-    fn list_window_rects() -> Vec<myss_core.Rect> fails { MacError } { [] }
-    fn encode_png(_buf: myss_core.PixelBuffer) -> Vec<u8> fails { MacError } { [] }
-    fn encode_jpeg(_buf: myss_core.PixelBuffer, _quality: f64) -> Vec<u8> fails { MacError } { [] }
-    fn decode_image(_bytes: [u8]) -> myss_core.PixelBuffer fails { MacError } {
-        myss_core.pixel_buffer_blank(1u32, 1u32, myss_core.rgba(0u8, 0u8, 0u8, 255u8), 1.0)
+    fn list_window_rects() -> Vec<bloodsnap_core.Rect> fails { MacError } { [] }
+    fn encode_png(_buf: bloodsnap_core.PixelBuffer) -> Vec<u8> fails { MacError } { [] }
+    fn encode_jpeg(_buf: bloodsnap_core.PixelBuffer, _quality: f64) -> Vec<u8> fails { MacError } { [] }
+    fn decode_image(_bytes: [u8]) -> bloodsnap_core.PixelBuffer fails { MacError } {
+        bloodsnap_core.pixel_buffer_blank(1u32, 1u32, bloodsnap_core.rgba(0u8, 0u8, 0u8, 255u8), 1.0)
     }
 
     fn clipboard_write_png(_png: [u8]) fails { MacError } {}
@@ -1878,8 +1878,8 @@ pub layer MacHost.Stub: MacHost {
     fn clipboard_read_png() -> Option<Vec<u8>> fails { MacError } { .None }
     fn clipboard_read_text() -> Option<str> fails { MacError } { .None }
 
-    fn render_annotations(base: myss_core.PixelBuffer, _cmds: [f64]) -> myss_core.PixelBuffer fails { MacError } {
-        myss_core.PixelBuffer {
+    fn render_annotations(base: bloodsnap_core.PixelBuffer, _cmds: [f64]) -> bloodsnap_core.PixelBuffer fails { MacError } {
+        bloodsnap_core.PixelBuffer {
             width: base.width,
             height: base.height,
             bytes_per_row: base.bytes_per_row,
@@ -1890,16 +1890,16 @@ pub layer MacHost.Stub: MacHost {
     }
 
     fn capture_and_begin_overlay(_display_id: u32, _action: u32, _lang_tag: str) fails { MacError } {}
-    fn overlay_begin(_backdrop: myss_core.PixelBuffer, _snap_rects: [myss_core.Rect]) fails { MacError } {}
+    fn overlay_begin(_backdrop: bloodsnap_core.PixelBuffer, _snap_rects: [bloodsnap_core.Rect]) fails { MacError } {}
     fn overlay_close() {}
-    fn pin_show(_img: myss_core.PixelBuffer, _x: f64, _y: f64) -> u32 fails { MacError } { 1u32 }
+    fn pin_show(_img: bloodsnap_core.PixelBuffer, _x: f64, _y: f64) -> u32 fails { MacError } { 1u32 }
     fn pin_close(_pin_id: u32) fails { MacError } {}
     fn pin_close_all() {}
 
-    fn vision_ocr(_img: myss_core.PixelBuffer, _accurate: bool) -> VisionOcrResult fails { MacError } {
+    fn vision_ocr(_img: bloodsnap_core.PixelBuffer, _accurate: bool) -> VisionOcrResult fails { MacError } {
         VisionOcrResult { lines: [], barcodes: [], raw: "" }
     }
-    fn vision_ocr_persistent(_img: myss_core.PixelBuffer, _accurate: bool) -> VisionOcrResult fails { MacError } {
+    fn vision_ocr_persistent(_img: bloodsnap_core.PixelBuffer, _accurate: bool) -> VisionOcrResult fails { MacError } {
         VisionOcrResult { lines: [], barcodes: [], raw: "" }
     }
     fn vision_worker_serve() -> i32 { 0i32 }
@@ -1923,20 +1923,20 @@ pub layer MacHost.Stub: MacHost {
     fn dict_lookup(_word: str) -> Option<str> fails { MacError } { .None }
     fn ax_selected_text() -> Option<str> fails { MacError } { .None }
 
-    fn longshot_plan(_display_id: u32, bounds: myss_core.Rect, axis: myss_core.ScrollAxis) -> myss_core.ScrollCapturePlan {
-        myss_core.plan_scroll_capture(bounds, bounds, 1.0, axis)
+    fn longshot_plan(_display_id: u32, bounds: bloodsnap_core.Rect, axis: bloodsnap_core.ScrollAxis) -> bloodsnap_core.ScrollCapturePlan {
+        bloodsnap_core.plan_scroll_capture(bounds, bounds, 1.0, axis)
     }
-    fn longshot_stream_start(_display_id: u32, _plan: myss_core.ScrollCapturePlan, _fps: u32) fails { MacError } {}
+    fn longshot_stream_start(_display_id: u32, _plan: bloodsnap_core.ScrollCapturePlan, _fps: u32) fails { MacError } {}
     fn longshot_stream_poll_frame() -> Option<LongShotFrame> fails { MacError } { .None }
     fn longshot_stream_stop() {}
-    fn post_synthetic_scroll(_pt: myss_core.Point, _delta_y: i32, _delta_x: i32, _scroll_count: u32) fails { MacError } {}
+    fn post_synthetic_scroll(_pt: bloodsnap_core.Point, _delta_y: i32, _delta_x: i32, _scroll_count: u32) fails { MacError } {}
     fn seconds_since_user_input() -> f64 { 0.0 }
-    fn longshot_preview_show(_anchor: myss_core.Point) fails { MacError } {}
+    fn longshot_preview_show(_anchor: bloodsnap_core.Point) fails { MacError } {}
     fn longshot_committed(_save: bool) {}
     fn longshot_store_close() {}
-    fn longshot_append(mut _canvas: myss_core.ScrollPageCanvas, _dy: i32, _axis: myss_core.ScrollAxis) -> bool { true }
-    fn longshot_restore(mut _canvas: myss_core.ScrollPageCanvas) -> bool { true }
-    fn longshot_render(_canvas: myss_core.ScrollPageCanvas, _plan: myss_core.ScrollCapturePlan, _preview: bool, _status: str) -> bool { true }
+    fn longshot_append(mut _canvas: bloodsnap_core.ScrollPageCanvas, _dy: i32, _axis: bloodsnap_core.ScrollAxis) -> bool { true }
+    fn longshot_restore(mut _canvas: bloodsnap_core.ScrollPageCanvas) -> bool { true }
+    fn longshot_render(_canvas: bloodsnap_core.ScrollPageCanvas, _plan: bloodsnap_core.ScrollCapturePlan, _preview: bool, _status: str) -> bool { true }
     fn longshot_preview_close() {}
 
     fn rec_mic_enabled() -> bool { false }
@@ -1949,14 +1949,14 @@ pub layer MacHost.Stub: MacHost {
     fn rec_encode_mp4_frames(_frames_rgba: [u8], _width: u32, _height: u32, _frame_count: u32, _fps: u32, _out_path: str) fails { MacError } {}
     fn rec_encode_sparse_gif(_frames_rgba: [u8], _width: u32, _height: u32, _frame_count: u32, _delay_cs: u32) -> Vec<u8> fails { MacError } { [] }
     fn rec_export_clip(_spec: RecExportSpec) fails { MacError } {}
-    fn rec_hud_show(_bounds: myss_core.Rect, _countdown_sec: u32) fails { MacError } {}
+    fn rec_hud_show(_bounds: bloodsnap_core.Rect, _countdown_sec: u32) fails { MacError } {}
     fn rec_hud_close() {}
     fn rec_trim_show(_media_path: str) fails { MacError } {}
     fn rec_trim_close() {}
-    fn rec_recovered_dir() -> str fails { MacError } { "/tmp/myss-recovered" }
+    fn rec_recovered_dir() -> str fails { MacError } { "/tmp/bloodsnap-recovered" }
 
-    fn ocr_window_show(_img: myss_core.PixelBuffer, _boxes: [myss_core.Rect], _text: str, _observation_text: str) fails { MacError } {}
-    fn ocr_window_show_cached(_boxes: [myss_core.Rect], _text: str, _observation_text: str) fails { MacError } {}
+    fn ocr_window_show(_img: bloodsnap_core.PixelBuffer, _boxes: [bloodsnap_core.Rect], _text: str, _observation_text: str) fails { MacError } {}
+    fn ocr_window_show_cached(_boxes: [bloodsnap_core.Rect], _text: str, _observation_text: str) fails { MacError } {}
     fn ocr_window_close() {}
     fn latex_window_show(_latex: str, _html: str) fails { MacError } {}
     fn latex_window_close() {}
@@ -1970,7 +1970,7 @@ pub layer MacHost.Stub: MacHost {
     fn tts_speak(_text: str, _lang_bcp47: str) fails { MacError } {}
     fn tts_stop() {}
     fn nl_detect_language(_text: str) -> str fails { MacError } { "en" }
-    fn selection_bubble_show(_anchor: myss_core.Point, _editable: bool) fails { MacError } {}
+    fn selection_bubble_show(_anchor: bloodsnap_core.Point, _editable: bool) fails { MacError } {}
     fn selection_bubble_close() {}
     fn ax_read_selection_ex() -> AxSelectionResult fails { MacError } {
         AxSelectionResult { is_secure: false, is_editable: false, front_pid: 0i32, text: .None }
@@ -1978,7 +1978,7 @@ pub layer MacHost.Stub: MacHost {
     fn input_replace_paste_to_pid(_pid: i32, _text: str) fails { MacError } {}
     fn frontmost_app_info() -> Option<FrontmostAppInfo> fails { MacError } { .None }
     fn collage_window_show() fails { MacError } {}
-    fn collage_layout(_revision: i64, _w: u32, _h: u32, _cells: [myss_core.IntRect]) {}
+    fn collage_layout(_revision: i64, _w: u32, _h: u32, _cells: [bloodsnap_core.IntRect]) {}
     fn collage_window_close() {}
     fn shelf_show() fails { MacError } {}
     fn history_add(_image: [u8]) fails { MacError } {}
@@ -1990,9 +1990,9 @@ pub layer MacHost.Stub: MacHost {
     fn settings_apply(_config_json: str) {}
     fn history_window_show() fails { MacError } {}
     fn history_window_close() {}
-    fn quick_access_show(_img: myss_core.PixelBuffer, _title: str) fails { MacError } {}
+    fn quick_access_show(_img: bloodsnap_core.PixelBuffer, _title: str) fails { MacError } {}
     fn quick_access_close() {}
-    fn clipboard_write_smart(_png: [u8], _file_path: str, _mode: myss_core.ClipboardProjectionMode) fails { MacError } {}
+    fn clipboard_write_smart(_png: [u8], _file_path: str, _mode: bloodsnap_core.ClipboardProjectionMode) fails { MacError } {}
     fn login_item_get() -> bool { false }
     fn login_item_set(_enabled: bool) fails { MacError } {}
     fn system_hotkey_conflicts(_keycode: u32, _modifiers: u32) -> Vec<str> fails { MacError } { [] }

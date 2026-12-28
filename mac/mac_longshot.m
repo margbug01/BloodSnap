@@ -25,7 +25,7 @@
 #endif
 
 static NSString *ls_copy_utf8(const uint8_t *ptr, uint64_t len) {
-    if (ptr == NULL || len == 0u || len > MYSS_MAC_MAX_TEXT_BYTES) {
+    if (ptr == NULL || len == 0u || len > BLOODSNAP_MAC_MAX_TEXT_BYTES) {
         return @"";
     }
     return [[NSString alloc] initWithBytes:ptr length:(NSUInteger)len encoding:NSUTF8StringEncoding] ?: @"";
@@ -33,7 +33,7 @@ static NSString *ls_copy_utf8(const uint8_t *ptr, uint64_t len) {
 
 /* ---- Latest-frame slot shared by the sample queue and main-thread poller ---- */
 
-@interface MyssLongShotSampler : NSObject <SCStreamOutput, SCStreamDelegate> {
+@interface BloodSnapLongShotSampler : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
     bool _failed;
     bool _horizontal;
@@ -47,7 +47,7 @@ static NSString *ls_copy_utf8(const uint8_t *ptr, uint64_t len) {
 - (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height;
 @end
 
-@implementation MyssLongShotSampler
+@implementation BloodSnapLongShotSampler
 
 - (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height {
     self = [super init];
@@ -122,7 +122,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 @end
 
-@interface MyssLongShotPreviewController : NSObject <NSWindowDelegate>
+@interface BloodSnapLongShotPreviewController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSPanel *panel;
 @property (nonatomic, strong) NSImageView *imageView;
 @property (nonatomic, strong) NSTextField *statusLabel;
@@ -135,17 +135,17 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 // Keep only the last bounded preview when finishing. Never decode the full PNG for history.
 static NSImage *ls_export_preview;
-void *myss_mac_longshot_take_thumbnail(void) {
+void *bloodsnap_mac_longshot_take_thumbnail(void) {
     CGImageRef image=[ls_export_preview CGImageForProposedRect:NULL context:nil hints:nil];
     if (image) CGImageRetain(image);
     ls_export_preview=nil;
     return image;
 }
-static MyssLongShotPreviewController *g_ls_preview = nil;
-static MyssLongShotSampler *g_ls_sampler = nil;
+static BloodSnapLongShotPreviewController *g_ls_preview = nil;
+static BloodSnapLongShotSampler *g_ls_sampler = nil;
 static SCStream *g_ls_stream = nil;
 
-double myss_mac_longshot_window(uint32_t display, double x, double y, double w, double h,
+double bloodsnap_mac_longshot_window(uint32_t display, double x, double y, double w, double h,
                                 double *wx, double *wy, double *ww, double *wh) {
     @autoreleasepool {
         CGRect selection = CGRectMake(x,y,w,h), screen = CGDisplayBounds(display);
@@ -169,7 +169,7 @@ double myss_mac_longshot_window(uint32_t display, double x, double y, double w, 
     }
 }
 
-int32_t myss_mac_longshot_stream_start(
+int32_t bloodsnap_mac_longshot_stream_start(
     uint32_t display_id,
     double x,
     double y,
@@ -180,12 +180,12 @@ int32_t myss_mac_longshot_stream_start(
 ) {
     @autoreleasepool {
         if (w < 16.0 || h < 16.0 || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         if (!CGPreflightScreenCaptureAccess()) {
-            return MYSS_MAC_ERR_NO_PERMISSION;
+            return BLOODSNAP_MAC_ERR_NO_PERMISSION;
         }
-        myss_mac_longshot_stream_stop();
+        bloodsnap_mac_longshot_stream_stop();
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block SCShareableContent *shareable = nil;
@@ -199,10 +199,10 @@ int32_t myss_mac_longshot_stream_start(
             dispatch_semaphore_signal(sem);
         }];
         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
-            return MYSS_MAC_ERR_TIMEOUT;
+            return BLOODSNAP_MAC_ERR_TIMEOUT;
         }
         if (shareable == nil || contentErr != nil || shareable.displays.count == 0) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         SCDisplay *targetDisplay = shareable.displays.firstObject;
@@ -215,7 +215,7 @@ int32_t myss_mac_longshot_stream_start(
             }
         }
 
-        if (display_id && targetDisplay.displayID != display_id) return MYSS_MAC_ERR_FAILED;
+        if (display_id && targetDisplay.displayID != display_id) return BLOODSNAP_MAC_ERR_FAILED;
         CGRect screen = CGDisplayBounds(targetDisplay.displayID);
         SCWindow *preview = nil;
         if (g_ls_preview.panel) {
@@ -226,20 +226,20 @@ int32_t myss_mac_longshot_stream_start(
                     break;
                 }
             }
-            if (!preview) return MYSS_MAC_ERR_FAILED;
+            if (!preview) return BLOODSNAP_MAC_ERR_FAILED;
         }
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
                                                          excludingWindows:preview ? @[preview] : @[]];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         double scale = filter.pointPixelScale;
         if (!isfinite(scale) || scale <= 0 || w * scale > 16384 || h * scale > 16384) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         size_t pxW = (size_t)llround(w * scale);
         size_t pxH = (size_t)llround(h * scale);
         if (pxW < 16) pxW = 16;
         if (pxH < 16) pxH = 16;
-        if (pxW * pxH * 4u > MYSS_MAC_MAX_BUF_BYTES) return MYSS_MAC_ERR_INVALID_ARG;
+        if (pxW * pxH * 4u > BLOODSNAP_MAC_MAX_BUF_BYTES) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         cfg.sourceRect = CGRectMake(x - screen.origin.x, y - screen.origin.y, w, h);
         cfg.width = pxW;
         cfg.height = pxH;
@@ -249,15 +249,15 @@ int32_t myss_mac_longshot_stream_start(
         uint32_t clampedFps = (fps < 5u) ? 5u : ((fps > 60u) ? 60u : fps);
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
 
-        MyssLongShotSampler *sampler = [[MyssLongShotSampler alloc] initWithWidth:(uint32_t)pxW height:(uint32_t)pxH];
-        if (!sampler) return MYSS_MAC_ERR_FAILED;
+        BloodSnapLongShotSampler *sampler = [[BloodSnapLongShotSampler alloc] initWithWidth:(uint32_t)pxW height:(uint32_t)pxH];
+        if (!sampler) return BLOODSNAP_MAC_ERR_FAILED;
         sampler->_horizontal = horizontal != 0;
         g_ls_preview.axis.selectedSegment = horizontal ? 1 : 0;
-        dispatch_queue_t queue = dispatch_queue_create("local.myss.longshot.sampler", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_t queue = dispatch_queue_create("local.bloodsnap.longshot.sampler", DISPATCH_QUEUE_SERIAL);
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:sampler];
         NSError *addErr = nil;
         if (![stream addStreamOutput:sampler type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&addErr]) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         __block NSError *startErr = nil;
@@ -270,16 +270,16 @@ int32_t myss_mac_longshot_stream_start(
         if (timedOut || startErr != nil) {
             [stream removeStreamOutput:sampler type:SCStreamOutputTypeScreen error:NULL];
             if (timedOut) [stream stopCaptureWithCompletionHandler:nil];
-            return timedOut ? MYSS_MAC_ERR_TIMEOUT : MYSS_MAC_ERR_FAILED;
+            return timedOut ? BLOODSNAP_MAC_ERR_TIMEOUT : BLOODSNAP_MAC_ERR_FAILED;
         }
 
         g_ls_stream = stream;
         g_ls_sampler = sampler;
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-int32_t myss_mac_longshot_stream_poll_frame(
+int32_t bloodsnap_mac_longshot_stream_poll_frame(
     uint32_t *out_w,
     uint32_t *out_h,
     uint64_t *out_seq,
@@ -287,7 +287,7 @@ int32_t myss_mac_longshot_stream_poll_frame(
     uint64_t *out_len
 ) {
     if (out_w == NULL || out_h == NULL || out_seq == NULL || out_token == NULL || out_len == NULL) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_w = 0u;
     *out_h = 0u;
@@ -295,27 +295,27 @@ int32_t myss_mac_longshot_stream_poll_frame(
     *out_token = 0u;
     *out_len = 0u;
 
-    MyssLongShotSampler *sampler = g_ls_sampler;
+    BloodSnapLongShotSampler *sampler = g_ls_sampler;
     if (sampler == nil) {
-        return MYSS_MAC_ERR_NOT_FOUND;
+        return BLOODSNAP_MAC_ERR_NOT_FOUND;
     }
 
     @synchronized (sampler) {
-        if (sampler->_failed) return MYSS_MAC_ERR_FAILED;
-        if (sampler->_seq == sampler->_lastPolledSeq) return MYSS_MAC_ERR_NOT_FOUND;
-        int32_t rc = myss_mac_buf_store_bytes(sampler->_latestRGBA, sampler->_latestLen, out_token, out_len);
-        if (rc != MYSS_MAC_OK) return rc;
+        if (sampler->_failed) return BLOODSNAP_MAC_ERR_FAILED;
+        if (sampler->_seq == sampler->_lastPolledSeq) return BLOODSNAP_MAC_ERR_NOT_FOUND;
+        int32_t rc = bloodsnap_mac_buf_store_bytes(sampler->_latestRGBA, sampler->_latestLen, out_token, out_len);
+        if (rc != BLOODSNAP_MAC_OK) return rc;
         sampler->_lastPolledSeq = sampler->_seq;
         *out_w = sampler->_horizontal ? sampler->_latestH : sampler->_latestW;
         *out_h = sampler->_horizontal ? sampler->_latestW : sampler->_latestH;
         *out_seq = sampler->_seq;
     }
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-void myss_mac_longshot_stream_stop(void) {
+void bloodsnap_mac_longshot_stream_stop(void) {
     @autoreleasepool {
-        MyssLongShotSampler *sampler = g_ls_sampler;
+        BloodSnapLongShotSampler *sampler = g_ls_sampler;
         SCStream *stream = g_ls_stream;
         g_ls_sampler = nil;
         g_ls_stream = nil;
@@ -336,9 +336,9 @@ void myss_mac_longshot_stream_stop(void) {
 
 /* ---- 60Hz CGEvent synthetic scroll with scrollCount tagging + input idle clock ---- */
 
-static const int64_t MYSS_SYNTHETIC_SCROLL_MAGIC = 0x4D595353LL; /* 'MYSS' */
+static const int64_t BLOODSNAP_SYNTHETIC_SCROLL_MAGIC = 0x42534E50LL; /* 'BSNP' */
 
-int32_t myss_mac_post_synthetic_scroll(
+int32_t bloodsnap_mac_post_synthetic_scroll(
     double screen_x,
     double screen_y,
     int32_t delta_y,
@@ -346,7 +346,7 @@ int32_t myss_mac_post_synthetic_scroll(
     uint32_t scroll_count
 ) {
     if (!isfinite(screen_x) || !isfinite(screen_y)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     CGEventRef ev = CGEventCreateScrollWheelEvent(
         NULL,
@@ -356,18 +356,18 @@ int32_t myss_mac_post_synthetic_scroll(
         delta_x
     );
     if (ev == NULL) {
-        return MYSS_MAC_ERR_FAILED;
+        return BLOODSNAP_MAC_ERR_FAILED;
     }
     CGEventSetLocation(ev, CGPointMake(screen_x, screen_y));
-    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, MYSS_SYNTHETIC_SCROLL_MAGIC);
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, BLOODSNAP_SYNTHETIC_SCROLL_MAGIC);
     /* Tag scrollCount for Mos / smooth-scroller compatibility */
     CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollCount, (int64_t)(scroll_count > 0u ? scroll_count : 1u));
     CGEventPost(kCGHIDEventTap, ev);
     CFRelease(ev);
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-double myss_mac_seconds_since_user_input(void) {
+double bloodsnap_mac_seconds_since_user_input(void) {
     double sWheel = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventScrollWheel);
     double sKey   = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
     double sDrag  = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventLeftMouseDragged);
@@ -379,46 +379,46 @@ double myss_mac_seconds_since_user_input(void) {
 
 /* ---- Live Floating LongShot Preview NSPanel ---- */
 
-@protocol MyssLongshotExport
+@protocol BloodSnapLongshotExport
 + (BOOL)chooseFile;
 + (NSFileHandle *)rawFile;
 + (void)ioError:(int)error;
 @end
 // The standalone sampler can run without the application window module.
 static BOOL ls_save_pending;
-static Class<MyssLongshotExport> ls_exporter(void) {
-    return NSClassFromString(@"MyssLongshotExporter");
+static Class<BloodSnapLongshotExport> ls_exporter(void) {
+    return NSClassFromString(@"BloodSnapLongshotExporter");
 }
-@implementation MyssLongShotPreviewController
+@implementation BloodSnapLongShotPreviewController
 
 - (void)onAxis:(NSSegmentedControl *)sender {
     if (!g_ls_sampler || sender.selectedSegment == g_ls_sampler->_horizontal) return;
-    myss_mac_event_push(MYSS_EVENT_LONGSHOT_AXIS, sender.selectedSegment, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_LONGSHOT_AXIS, sender.selectedSegment, 0, 0, 0, 0, 0);
 }
 - (void)onAuto:(id)sender {
     (void)sender;
     self.watchingInput = YES;
-    myss_mac_event_push(MYSS_EVENT_LONGSHOT_AUTO, 0, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_LONGSHOT_AUTO, 0, 0, 0, 0, 0, 0);
 }
 - (void)onManual:(id)sender {
     (void)sender;
     self.watchingInput = NO;
-    myss_mac_event_push(MYSS_EVENT_LONGSHOT_MANUAL, 0, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_LONGSHOT_MANUAL, 0, 0, 0, 0, 0, 0);
 }
-- (void)onUndo:(id)sender { (void)sender; myss_mac_event_push(MYSS_EVENT_LONGSHOT_UNDO, 0, 0, 0, 0, 0, 0); }
-- (void)onCopy:(id)sender { (void)sender; myss_mac_event_push(MYSS_EVENT_LONGSHOT_COPY, 0, 0, 0, 0, 0, 0); }
+- (void)onUndo:(id)sender { (void)sender; bloodsnap_mac_event_push(BLOODSNAP_EVENT_LONGSHOT_UNDO, 0, 0, 0, 0, 0, 0); }
+- (void)onCopy:(id)sender { (void)sender; bloodsnap_mac_event_push(BLOODSNAP_EVENT_LONGSHOT_COPY, 0, 0, 0, 0, 0, 0); }
 - (void)onSave:(id)sender {
     (void)sender;
-    ls_save_pending = myss_mac_event_push(MYSS_EVENT_LONGSHOT_SAVE, 0, 0, 0, 0, 0, 0) == MYSS_MAC_OK;
+    ls_save_pending = bloodsnap_mac_event_push(BLOODSNAP_EVENT_LONGSHOT_SAVE, 0, 0, 0, 0, 0, 0) == BLOODSNAP_MAC_OK;
 }
-- (void)onStop:(id)sender { (void)sender; myss_mac_event_push(MYSS_EVENT_LONGSHOT_STOP, 0, 0, 0, 0, 0, 0); }
+- (void)onStop:(id)sender { (void)sender; bloodsnap_mac_event_push(BLOODSNAP_EVENT_LONGSHOT_STOP, 0, 0, 0, 0, 0, 0); }
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     self.panel.delegate = nil;
     self.imageView.image = nil;
     self.panel = nil;
-    myss_mac_event_push(MYSS_EVENT_LONGSHOT_STOP, 0, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_LONGSHOT_STOP, 0, 0, 0, 0, 0, 0);
 }
 
 @end
@@ -434,14 +434,14 @@ static NSButton *ls_make_button(NSString *title, SEL sel, id target, NSRect fram
     return b;
 }
 
-int32_t myss_mac_longshot_preview_show(double anchor_x, double anchor_y) {
+int32_t bloodsnap_mac_longshot_preview_show(double anchor_x, double anchor_y) {
     @autoreleasepool {
         if (NSApp == nil) {
-            return MYSS_MAC_ERR_NO_APP;
+            return BLOODSNAP_MAC_ERR_NO_APP;
         }
-        myss_mac_longshot_preview_close();
+        bloodsnap_mac_longshot_preview_close();
 
-        MyssLongShotPreviewController *ctrl = [[MyssLongShotPreviewController alloc] init];
+        BloodSnapLongShotPreviewController *ctrl = [[BloodSnapLongShotPreviewController alloc] init];
         CGFloat panelW = 310.0;
         CGFloat panelH = 480.0;
         NSScreen *screen = NSScreen.mainScreen;
@@ -461,7 +461,7 @@ int32_t myss_mac_longshot_preview_show(double anchor_x, double anchor_y) {
                                                     styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskNonactivatingPanel)
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
-        panel.title = myss_ui(@"长截图", @"長截圖", @"Scrolling capture");
+        panel.title = bloodsnap_ui(@"长截图", @"長截圖", @"Scrolling capture");
         panel.releasedWhenClosed = NO;
         panel.level = NSFloatingWindowLevel;
         panel.floatingPanel = YES;
@@ -471,11 +471,11 @@ int32_t myss_mac_longshot_preview_show(double anchor_x, double anchor_y) {
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
 
         NSView *root = panel.contentView;
-        NSTextField *status = [NSTextField labelWithString:myss_ui(@"滚动以拼接", @"捲動以拼接", @"Scroll to stitch")];
+        NSTextField *status = [NSTextField labelWithString:bloodsnap_ui(@"滚动以拼接", @"捲動以拼接", @"Scroll to stitch")];
         status.frame = NSMakeRect(12, panelH - 32, panelW - 24, 20);
         status.font = [NSFont monospacedDigitSystemFontOfSize:14.0 weight:NSFontWeightSemibold];
         status.alignment = NSTextAlignmentCenter;
-        ctrl.hint = [NSTextField labelWithString:myss_ui(@"自动滚动时可随时手动接管", @"自動捲動時可隨時手動接管", @"Scroll manually at any time to take over")];
+        ctrl.hint = [NSTextField labelWithString:bloodsnap_ui(@"自动滚动时可随时手动接管", @"自動捲動時可隨時手動接管", @"Scroll manually at any time to take over")];
         ctrl.hint.frame = NSMakeRect(10, panelH - 53, panelW - 20, 18);
         ctrl.hint.font = [NSFont systemFontOfSize:11];
         ctrl.hint.textColor = NSColor.secondaryLabelColor;
@@ -484,13 +484,13 @@ int32_t myss_mac_longshot_preview_show(double anchor_x, double anchor_y) {
         status.accessibilityLabel = panel.title;
         [root addSubview:status];
 
-        ctrl.axis = [NSSegmentedControl segmentedControlWithLabels:@[myss_ui(@"纵向", @"縱向", @"Vertical"), myss_ui(@"横向", @"橫向", @"Horizontal")] trackingMode:NSSegmentSwitchTrackingSelectOne target:ctrl action:@selector(onAxis:)];
+        ctrl.axis = [NSSegmentedControl segmentedControlWithLabels:@[bloodsnap_ui(@"纵向", @"縱向", @"Vertical"), bloodsnap_ui(@"横向", @"橫向", @"Horizontal")] trackingMode:NSSegmentSwitchTrackingSelectOne target:ctrl action:@selector(onAxis:)];
         ctrl.axis.frame = NSMakeRect(12, 74, panelW - 24, 26);
-        ctrl.axis.toolTip = myss_ui(@"切换方向会重新开始拼接", @"切換方向會重新開始拼接", @"Switching direction restarts capture");
+        ctrl.axis.toolTip = bloodsnap_ui(@"切换方向会重新开始拼接", @"切換方向會重新開始拼接", @"Switching direction restarts capture");
         [root addSubview:ctrl.axis];
         ctrl.inputMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskScrollWheel | NSEventMaskLeftMouseDragged handler:^(NSEvent *event) {
             if (!g_ls_preview.watchingInput) return;
-            if (!event.CGEvent || CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUserData) != MYSS_SYNTHETIC_SCROLL_MAGIC)
+            if (!event.CGEvent || CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUserData) != BLOODSNAP_SYNTHETIC_SCROLL_MAGIC)
                 [g_ls_preview onManual:nil];
         }];
         NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 108, panelW - 24, panelH - 170)];
@@ -501,20 +501,20 @@ int32_t myss_mac_longshot_preview_show(double anchor_x, double anchor_y) {
         iv.layer.backgroundColor = NSColor.underPageBackgroundColor.CGColor;
         iv.layer.borderWidth = 1.0;
         iv.layer.borderColor = [NSColor separatorColor].CGColor;
-        iv.accessibilityLabel = myss_ui(@"拼接预览", @"拼接預覽", @"Stitched preview");
+        iv.accessibilityLabel = bloodsnap_ui(@"拼接预览", @"拼接預覽", @"Stitched preview");
         [root addSubview:iv];
 
-        ctrl.autoButton = ls_make_button(myss_ui(@"自动", @"自動", @"Auto"), @selector(onAuto:), ctrl, NSMakeRect(12, 42, 68, 26));
-        ctrl.undoButton = ls_make_button(myss_ui(@"撤销", @"復原", @"Undo"), @selector(onUndo:), ctrl, NSMakeRect(158, 42, 68, 26));
-        ctrl.clipboardButton = ls_make_button(myss_ui(@"复制", @"複製", @"Copy"), @selector(onCopy:), ctrl, NSMakeRect(12, 10, 140, 28));
-        ctrl.saveButton = ls_make_button(myss_ui(@"保存", @"儲存", @"Save"), @selector(onSave:), ctrl, NSMakeRect(158, 10, 140, 28));
+        ctrl.autoButton = ls_make_button(bloodsnap_ui(@"自动", @"自動", @"Auto"), @selector(onAuto:), ctrl, NSMakeRect(12, 42, 68, 26));
+        ctrl.undoButton = ls_make_button(bloodsnap_ui(@"撤销", @"復原", @"Undo"), @selector(onUndo:), ctrl, NSMakeRect(158, 42, 68, 26));
+        ctrl.clipboardButton = ls_make_button(bloodsnap_ui(@"复制", @"複製", @"Copy"), @selector(onCopy:), ctrl, NSMakeRect(12, 10, 140, 28));
+        ctrl.saveButton = ls_make_button(bloodsnap_ui(@"保存", @"儲存", @"Save"), @selector(onSave:), ctrl, NSMakeRect(158, 10, 140, 28));
         ctrl.clipboardButton.bezelColor = NSColor.controlAccentColor;
         for (NSButton *button in @[ctrl.autoButton,ctrl.undoButton,ctrl.clipboardButton,ctrl.saveButton]) {
             button.enabled = NO;
             [root addSubview:button];
         }
-        [root addSubview:ls_make_button(myss_ui(@"手动", @"手動", @"Manual"), @selector(onManual:), ctrl, NSMakeRect(84, 42, 70, 26))];
-        [root addSubview:ls_make_button(myss_ui(@"停止", @"停止", @"Stop"), @selector(onStop:), ctrl, NSMakeRect(230, 42, 68, 26))];
+        [root addSubview:ls_make_button(bloodsnap_ui(@"手动", @"手動", @"Manual"), @selector(onManual:), ctrl, NSMakeRect(84, 42, 70, 26))];
+        [root addSubview:ls_make_button(bloodsnap_ui(@"停止", @"停止", @"Stop"), @selector(onStop:), ctrl, NSMakeRect(230, 42, 68, 26))];
 
         ctrl.panel = panel;
         ctrl.imageView = iv;
@@ -523,11 +523,11 @@ int32_t myss_mac_longshot_preview_show(double anchor_x, double anchor_y) {
         ls_save_pending=NO;
         g_ls_preview = ctrl;
         [panel orderFrontRegardless];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-int32_t myss_mac_longshot_preview_update(
+int32_t bloodsnap_mac_longshot_preview_update(
     const uint8_t *rgba,
     uint64_t len,
     uint32_t w,
@@ -536,9 +536,9 @@ int32_t myss_mac_longshot_preview_update(
     uint64_t status_len
 ) {
     @autoreleasepool {
-        MyssLongShotPreviewController *ctrl = g_ls_preview;
+        BloodSnapLongShotPreviewController *ctrl = g_ls_preview;
         if (ctrl == nil || ctrl.panel == nil) {
-            return MYSS_MAC_ERR_NOT_FOUND;
+            return BLOODSNAP_MAC_ERR_NOT_FOUND;
         }
         NSString *statusText = ls_copy_utf8(status_utf8, status_len);
         if (statusText.length > 0) {
@@ -565,13 +565,13 @@ int32_t myss_mac_longshot_preview_update(
                 CGImageRelease(cg);
             }
         }
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_longshot_preview_close(void) {
+void bloodsnap_mac_longshot_preview_close(void) {
     @autoreleasepool {
-        MyssLongShotPreviewController *ctrl = g_ls_preview;
+        BloodSnapLongShotPreviewController *ctrl = g_ls_preview;
         g_ls_preview = nil;
         if (ctrl.inputMonitor) [NSEvent removeMonitor:ctrl.inputMonitor];
         if (ctrl != nil && ctrl.panel != nil) {

@@ -16,7 +16,7 @@
 #include <memory>
 #include <string>
 
-namespace MySsOcr {
+namespace BloodSnapOcr {
 using Microsoft::WRL::ComPtr;
 using namespace ABI::Windows::Graphics::Imaging;
 using namespace ABI::Windows::Storage::Streams;
@@ -52,7 +52,7 @@ struct EngineStatics : IInspectable {
 }
 
 namespace {
-using namespace MySsOcr;
+using namespace BloodSnapOcr;
 constexpr IID engineStaticsId = {0x5bffa85a, 0x3384, 0x3540, {0x99,0x40,0x69,0x91,0x20,0xd4,0x28,0xa8}};
 
 void check(HRESULT hr) {
@@ -219,12 +219,12 @@ LRESULT CALLBACK procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 void showOcr(HWND owner, HBITMAP cropped) {
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"MySs.Ocr";
+    wc.lpszClassName = L"BloodSnap.Ocr";
     wc.lpfnWndProc = procedure;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
     if (!cropped || (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) ||
-        !CreateWindowW(wc.lpszClassName, L"MySs · 本地识字", WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
+        !CreateWindowW(wc.lpszClassName, L"BloodSnap · 本地识字", WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
                        CW_USEDEFAULT, CW_USEDEFAULT, 600, 420, owner, nullptr, wc.hInstance, cropped))
-        MessageBoxW(owner, L"无法打开识字窗口。", L"MySs", MB_ICONERROR);
+        MessageBoxW(owner, L"无法打开识字窗口。", L"BloodSnap", MB_ICONERROR);
 }

@@ -2,7 +2,7 @@
 #import <Vision/Vision.h>
 #import <Accelerate/Accelerate.h>
 
-static NSArray<NSRegularExpression *> *myss_sensitive_rules(void) {
+static NSArray<NSRegularExpression *> *bloodsnap_sensitive_rules(void) {
     static NSArray *rules;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -23,7 +23,7 @@ static NSArray<NSRegularExpression *> *myss_sensitive_rules(void) {
     return rules;
 }
 
-static void myss_merge_sensitive_box(NSMutableArray<NSValue *> *boxes, CGRect box) {
+static void bloodsnap_merge_sensitive_box(NSMutableArray<NSValue *> *boxes, CGRect box) {
     for (NSUInteger i = 0; i < boxes.count;) {
         CGRect other = boxes[i].rectValue, intersection = CGRectIntersection(box, other);
         CGFloat smaller = MIN(box.size.width * box.size.height, other.size.width * other.size.height);
@@ -36,7 +36,7 @@ static void myss_merge_sensitive_box(NSMutableArray<NSValue *> *boxes, CGRect bo
     [boxes addObject:[NSValue valueWithRect:box]];
 }
 
-static NSArray<NSValue *> *myss_sensitive_boxes(NSArray<VNRecognizedTextObservation *> *observations, NSUInteger enhancedCount, CGRect content, CGFloat w, CGFloat h) {
+static NSArray<NSValue *> *bloodsnap_sensitive_boxes(NSArray<VNRecognizedTextObservation *> *observations, NSUInteger enhancedCount, CGRect content, CGFloat w, CGFloat h) {
     NSMutableArray<NSValue *> *boxes = [NSMutableArray array];
     NSMutableSet<NSString *> *names = [NSMutableSet set];
     NSMutableArray<VNRecognizedText *> *lines = [NSMutableArray array];
@@ -53,7 +53,7 @@ static NSArray<NSValue *> *myss_sensitive_boxes(NSArray<VNRecognizedTextObservat
         [lines addObject:line];
         NSMutableIndexSet *ranges = [NSMutableIndexSet indexSet];
         [matches addObject:ranges];
-        for (NSRegularExpression *rule in myss_sensitive_rules()) {
+        for (NSRegularExpression *rule in bloodsnap_sensitive_rules()) {
             for (NSTextCheckingResult *hit in [rule matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
                 NSString *value = [text substringWithRange:hit.range];
                 if ([value isEqualToString:@"127.0.0.1"] || [value isEqualToString:@"0.0.0.0"]) continue;
@@ -93,13 +93,13 @@ static NSArray<NSValue *> *myss_sensitive_boxes(NSArray<VNRecognizedTextObservat
             if (box.size.width <= .002 || box.size.height <= .002) return;
             box.origin.y = 1 - CGRectGetMaxY(box);
             box = CGRectIntersection(CGRectInset(box, -3 / w, -2 / h), CGRectMake(0, 0, 1, 1));
-            if (!CGRectIsEmpty(box)) myss_merge_sensitive_box(boxes, box);
+            if (!CGRectIsEmpty(box)) bloodsnap_merge_sensitive_box(boxes, box);
         }];
     }
     return boxes.copy;
 }
 
-static CGImageRef myss_new_ocr_detail(CGImageRef crop, CGRect *content) {
+static CGImageRef bloodsnap_new_ocr_detail(CGImageRef crop, CGRect *content) {
     size_t w = CGImageGetWidth(crop), h = CGImageGetHeight(crop), small = MIN(w,h), large = MAX(w,h);
     if (small < 4 || w*h > 32*1024*1024) return NULL;
     CGFloat scale = small < 90 || large < 420 ? 2.5 : small < 280 || large < 1100 ? 2 : large < 1700 ? 1.5 : 1;
@@ -144,7 +144,7 @@ static CGImageRef myss_new_ocr_detail(CGImageRef crop, CGRect *content) {
     return result;
 }
 
-static NSArray<VNRecognizedTextObservation *> *myss_read_sensitive_lines(CGImageRef image) {
+static NSArray<VNRecognizedTextObservation *> *bloodsnap_read_sensitive_lines(CGImageRef image) {
     VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
     request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
     request.usesLanguageCorrection = NO;
@@ -155,15 +155,15 @@ static NSArray<VNRecognizedTextObservation *> *myss_read_sensitive_lines(CGImage
 }
 
 // Only normalized top-left rectangles leave the local Vision worker.
-static NSArray<NSValue *> *myss_sensitive_regions(CGImageRef crop, CGFloat scale) {
+static NSArray<NSValue *> *bloodsnap_sensitive_regions(CGImageRef crop, CGFloat scale) {
     CGRect content = CGRectMake(0,0,1,1);
     NSArray *enhanced;
     @autoreleasepool {
-        CGImageRef detail = myss_new_ocr_detail(crop,&content);
-        enhanced = detail ? myss_read_sensitive_lines(detail) : nil;
+        CGImageRef detail = bloodsnap_new_ocr_detail(crop,&content);
+        enhanced = detail ? bloodsnap_read_sensitive_lines(detail) : nil;
         CGImageRelease(detail);
     }
-    NSArray *original = myss_read_sensitive_lines(crop);
+    NSArray *original = bloodsnap_read_sensitive_lines(crop);
     NSArray *lines = enhanced ? [enhanced arrayByAddingObjectsFromArray:original ?: @[]] : original;
-    return lines ? myss_sensitive_boxes(lines, enhanced.count, content, CGImageGetWidth(crop) / scale, CGImageGetHeight(crop) / scale) : nil;
+    return lines ? bloodsnap_sensitive_boxes(lines, enhanced.count, content, CGImageGetWidth(crop) / scale, CGImageGetHeight(crop) / scale) : nil;
 }

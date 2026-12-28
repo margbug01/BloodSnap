@@ -1,11 +1,11 @@
-// MyssPinView interactions. All OCR geometry is normalized so zoom never starts another request.
+// BloodSnapPinView interactions. All OCR geometry is normalized so zoom never starts another request.
 - (void)readText {
     if (!_image || _lines || _reading) return;
     _reading=YES;
-    __weak MyssPinView *weakSelf=self;
+    __weak BloodSnapPinView *weakSelf=self;
     NSUInteger generation=_generation;
-    myss_read_pin_lines(_image,^(NSArray<MyssTextLine *> *lines){
-        MyssPinView *view=weakSelf;
+    bloodsnap_read_pin_lines(_image,^(NSArray<BloodSnapTextLine *> *lines){
+        BloodSnapPinView *view=weakSelf;
         if (!view || view->_generation!=generation) return;
         view->_reading=NO;
         view->_lines=lines;
@@ -21,9 +21,9 @@
     _barPanel=nil;
 }
 - (void)deferHideBar {
-    __weak MyssPinView *weakSelf=self;
+    __weak BloodSnapPinView *weakSelf=self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
-        MyssPinView *view=weakSelf;
+        BloodSnapPinView *view=weakSelf;
         if (!view || !view->_barPanel) return;
         NSPoint pt=NSEvent.mouseLocation;
         if (!NSPointInRect(pt,view.window.frame) && !NSPointInRect(pt,view->_barPanel.frame)) [view hideBar];
@@ -42,7 +42,7 @@
     if (!_image || !self.window.visible || self.pinPanel.isClickThrough) return;
     [self readText];
     if (_barPanel) return;
-    MyssPinBar *bar=[MyssPinBar new];
+    BloodSnapPinBar *bar=[BloodSnapPinBar new];
     bar.pin=self;
     _barPanel=[[NSPanel alloc] initWithContentRect:bar.bounds styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
     _barPanel.opaque=NO;
@@ -60,31 +60,31 @@
     switch (index) {
         case 1: [self onMenuEdit:nil]; break;
         case 2: [self onMenuOcr:nil]; break;
-        case 3: myss_language_image(_image,self.pinPanel.imgScale,3,self.window.frame); break;
+        case 3: bloodsnap_language_image(_image,self.pinPanel.imgScale,3,self.window.frame); break;
         case 4: [self onMenuCopy:nil]; break;
         case 5: {
-            NSURL *folder=myss_save_directory();
-            NSString *name=[NSString stringWithFormat:@"MySs-%@.png",NSUUID.UUID.UUIDString];
-            if ((flags & NSEventModifierFlagShift) || !myss_overlay_write_cgimage_file(_image,self.pinPanel.imgScale,[folder URLByAppendingPathComponent:name],NO)) [self onMenuSave:nil];
+            NSURL *folder=bloodsnap_save_directory();
+            NSString *name=[NSString stringWithFormat:@"BloodSnap-%@.png",NSUUID.UUID.UUIDString];
+            if ((flags & NSEventModifierFlagShift) || !bloodsnap_overlay_write_cgimage_file(_image,self.pinPanel.imgScale,[folder URLByAppendingPathComponent:name],NO)) [self onMenuSave:nil];
             else {
-                NSData *msg=[[myss_ui(@"已保存到 ",@"已儲存至 ",@"Saved to ") stringByAppendingString:folder.lastPathComponent] dataUsingEncoding:NSUTF8StringEncoding];
-                myss_mac_show_toast((const uint8_t *)"MySs",4,msg.bytes,msg.length,1200);
+                NSData *msg=[[bloodsnap_ui(@"已保存到 ",@"已儲存至 ",@"Saved to ") stringByAppendingString:folder.lastPathComponent] dataUsingEncoding:NSUTF8StringEncoding];
+                bloodsnap_mac_show_toast(BLOODSNAP_TOAST_TITLE(""),msg.bytes,msg.length,1200);
             }
             break;
         }
         case 6: [self onMenuClose:nil]; break;
         case 7:
-            if (flags & NSEventModifierFlagShift) myss_restore_pin_interaction();
+            if (flags & NSEventModifierFlagShift) bloodsnap_restore_pin_interaction();
             else [self.pinPanel toggleClickThrough];
             break;
     }
 }
 
-- (NSRect)lineRect:(MyssTextLine *)line {
+- (NSRect)lineRect:(BloodSnapTextLine *)line {
     return CGRectApplyAffineTransform(line.box,CGAffineTransformMakeScale(NSWidth(self.bounds),NSHeight(self.bounds)));
 }
 - (void)resetCursorRects {
-    for (MyssTextLine *line in _lines) [self addCursorRect:[self lineRect:line] cursor:NSCursor.IBeamCursor];
+    for (BloodSnapTextLine *line in _lines) [self addCursorRect:[self lineRect:line] cursor:NSCursor.IBeamCursor];
 }
 
 - (NSUInteger)lineAt:(NSPoint)point nearest:(BOOL)nearest {
@@ -109,7 +109,7 @@
 
 // Interpolate Core Text advances between measured word edges. Ignore
 // overlapping Vision boxes that would invert a selection.
-static CGFloat pin_offset(MyssTextLine *line, CTLineRef run, CGFloat value, BOOL toText) {
+static CGFloat pin_offset(BloodSnapTextLine *line, CTLineRef run, CGFloat value, BOOL toText) {
     CGFloat width = MAX(1,CTLineGetTypographicBounds(run,NULL,NULL,NULL));
     CGFloat a = 0, b = 0;
     for (NSNumber *key in [line.wordEdges.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
@@ -132,9 +132,9 @@ static CGFloat pin_offset(MyssTextLine *line, CTLineRef run, CGFloat value, BOOL
     NSMutableArray *parts=[NSMutableArray array];
     CGMutablePathRef path=CGPathCreateMutable();
     for (NSUInteger i=first;i<=last;i++) {
-        MyssTextLine *line=_lines[i];
+        BloodSnapTextLine *line=_lines[i];
         NSRect r=[self lineRect:line];
-        CTLineRef run=myss_fx_line(line.text,[NSFont systemFontOfSize:16],NSColor.blackColor);
+        CTLineRef run=bloodsnap_fx_line(line.text,[NSFont systemFontOfSize:16],NSColor.blackColor);
         CGFloat width=MAX(1,CTLineGetTypographicBounds(run,NULL,NULL,NULL));
         CGFloat x0=i==first ? (reverse?point.x:_anchorX) : NSMinX(r);
         CGFloat x1=i==last ? (reverse?_anchorX:point.x) : NSMaxX(r);
@@ -163,11 +163,11 @@ static CGFloat pin_offset(MyssTextLine *line, CTLineRef run, CGFloat value, BOOL
 - (void)copySelection:(__unused id)sender {
     if (!_selectedText.length) return;
     NSData *data=[_selectedText dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_clipboard_write_text(data.bytes,data.length);
+    bloodsnap_mac_clipboard_write_text(data.bytes,data.length);
 }
 
 - (void)onMenuEdit:(__unused id)sender {
-    MyssPinPanel *pin=self.pinPanel;
+    BloodSnapPinPanel *pin=self.pinPanel;
     if (!_image || !pin || captureSession) return;
     [self clearSelection];
     NSScreen *screen=pin.screen ?: NSScreen.mainScreen;
@@ -178,7 +178,7 @@ static CGFloat pin_offset(MyssTextLine *line, CTLineRef run, CGFloat value, BOOL
     rect.size.height*=fit;
     rect.origin.x=MAX(0,MIN(rect.origin.x,NSWidth(frame)-NSWidth(rect)));
     rect.origin.y=MAX(0,MIN(rect.origin.y,NSHeight(frame)-NSHeight(rect)));
-    MyssOverlayPanel *panel=[[MyssOverlayPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+    BloodSnapOverlayPanel *panel=[[BloodSnapOverlayPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
     panel.opaque=NO;
     panel.backgroundColor=NSColor.clearColor;
     panel.level=NSFloatingWindowLevel+1;
@@ -186,18 +186,18 @@ static CGFloat pin_offset(MyssTextLine *line, CTLineRef run, CGFloat value, BOOL
     panel.hidesOnDeactivate=NO;
     panel.acceptsMouseMovedEvents=YES;
     panel.releasedWhenClosed=NO;
-    NSData *tag=[myss_ui(@"zh-Hans",@"zh-Hant",@"en") dataUsingEncoding:NSUTF8StringEncoding];
-    MyssOverlayLang lang=myss_overlay_parse_lang(tag.bytes,tag.length);
-    MyssOverlayView *view=[[MyssOverlayView alloc] initWithFrame:NSMakeRect(0,0,NSWidth(frame),NSHeight(frame)) cgImage:_image scale:screen.backingScaleFactor colorSpace:0 lang:lang snapRects:@[]];
+    NSData *tag=[bloodsnap_ui(@"zh-Hans",@"zh-Hant",@"en") dataUsingEncoding:NSUTF8StringEncoding];
+    BloodSnapOverlayLang lang=bloodsnap_overlay_parse_lang(tag.bytes,tag.length);
+    BloodSnapOverlayView *view=[[BloodSnapOverlayView alloc] initWithFrame:NSMakeRect(0,0,NSWidth(frame),NSHeight(frame)) cgImage:_image scale:screen.backingScaleFactor colorSpace:0 lang:lang snapRects:@[]];
     panel.contentView=view;
-    captureSession=[MyssCaptureSession new];
+    captureSession=[BloodSnapCaptureSession new];
     captureSession.panels=[NSMutableArray arrayWithObject:panel];
     captureSession.active=view;
     _editor=view;
-    __weak MyssPinView *weakSelf=self;
+    __weak BloodSnapPinView *weakSelf=self;
     [view editPinInRect:rect completion:^(CGImageRef image) {
-        MyssPinView *target=weakSelf;
-        MyssPinPanel *p=target.pinPanel;
+        BloodSnapPinView *target=weakSelf;
+        BloodSnapPinPanel *p=target.pinPanel;
         if (!target || !p.pinView) return;
         target->_editor=nil;
         if (image) {
@@ -215,8 +215,8 @@ static CGFloat pin_offset(MyssTextLine *line, CTLineRef run, CGFloat value, BOOL
     [self hideBar];
     [pin orderOut:nil];
     captureSession.observer=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
-        MyssPinView *owner=weakSelf;
-        if (owner && owner->_editor && owner->_editor==captureSession.active) myss_close_overlay_on_main();
+        BloodSnapPinView *owner=weakSelf;
+        if (owner && owner->_editor && owner->_editor==captureSession.active) bloodsnap_close_overlay_on_main();
     }];
     [panel makeKeyAndOrderFront:nil];
     [panel makeFirstResponder:view];
@@ -227,10 +227,10 @@ static CGFloat pin_offset(MyssTextLine *line, CTLineRef run, CGFloat value, BOOL
 }
 - (void)dragPNG:(NSEvent *)event {
     if (!_image) return;
-    MyssPinExport *export=[MyssPinExport new];
+    BloodSnapPinExport *export=[BloodSnapPinExport new];
     export.image=(__bridge id)_image;
     export.scale=self.pinPanel.imgScale;
-    MyssPinPromise *promise=[[MyssPinPromise alloc] initWithFileType:UTTypePNG.identifier delegate:export];
+    BloodSnapPinPromise *promise=[[BloodSnapPinPromise alloc] initWithFileType:UTTypePNG.identifier delegate:export];
     promise.sourceImage=export.image;
     promise.sourceScale=export.scale;
     promise.userInfo=export;

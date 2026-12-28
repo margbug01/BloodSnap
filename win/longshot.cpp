@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <string>
 
-namespace myss::win {
+namespace bloodsnap::win {
 class LongshotSession {
 public:
     enum class State { Ready, Capturing, Paused, Finished, Failed };
@@ -35,4 +35,4 @@ private:
     static void cleanup(HDC d,HDC a,HDC c){if(a)DeleteDC(a);if(c)DeleteDC(c);if(d)ReleaseDC(nullptr,d);}
     void reset(){if(stitched_)DeleteObject(stitched_);stitched_=nullptr;height_=0;state_=State::Ready;}
 };
-} // namespace myss::win
+} // namespace bloodsnap::win

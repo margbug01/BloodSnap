@@ -22,19 +22,19 @@ int main(void) { @autoreleasepool {
     drawCode(ctx,@"https://example.invalid/hello",64);
     drawCode(ctx,@"WIFI:T:WPA;S:Test\\;Network;P:demo\\;value;;",480);
     uint64_t token=0,n=0;
-    assert(myss_mac_vision_ocr_rgba(CGBitmapContextGetData(ctx),832*416*4,832,416,0,&token,&n)==MYSS_MAC_OK);
+    assert(bloodsnap_mac_vision_ocr_rgba(CGBitmapContextGetData(ctx),832*416*4,832,416,0,&token,&n)==BLOODSNAP_MAC_OK);
     CGContextRelease(ctx);
     NSMutableData *data = [NSMutableData dataWithLength:n];
-    assert(myss_mac_buf_copy(token,data.mutableBytes,n)==n);
-    myss_mac_buf_free(token);
-    NSArray *codes = myss_qr_parse([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+    assert(bloodsnap_mac_buf_copy(token,data.mutableBytes,n)==n);
+    bloodsnap_mac_buf_free(token);
+    NSArray *codes = bloodsnap_qr_parse([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
     assert(codes.count == 2);
-    myss_qr_present(codes,NSScreen.mainScreen.visibleFrame);
-    assert(myss_code_panels.count == 2 && !NSIntersectsRect(myss_code_panels[0].frame,myss_code_panels[1].frame));
+    bloodsnap_qr_present(codes,NSScreen.mainScreen.visibleFrame);
+    assert(bloodsnap_code_panels.count == 2 && !NSIntersectsRect(bloodsnap_code_panels[0].frame,bloodsnap_code_panels[1].frame));
     BOOL sawURL = NO, sawWiFi = NO;
     NSPasteboard *pb = NSPasteboard.pasteboardWithUniqueName;
-    for (MyssCodePanel *panel in myss_code_panels) {
-        MyssCodeAction *code = panel.code;
+    for (BloodSnapCodePanel *panel in bloodsnap_code_panels) {
+        BloodSnapCodeAction *code = panel.code;
         if (code.network) {
             sawWiFi = YES;
             assert([code.network isEqual:@"Test;Network"] && ![code.label containsString:@"demo"]);
@@ -49,9 +49,9 @@ int main(void) { @autoreleasepool {
     }
     [pb releaseGlobally];
     assert(sawURL && sawWiFi);
-    assert(!myss_qr_parse(@"BARCODE\tQR\tfile:///demo").firstObject.url);
-    myss_qr_dismiss();
-    assert(!myss_code_timeout && !myss_code_panels.count);
+    assert(!bloodsnap_qr_parse(@"BARCODE\tQR\tfile:///demo").firstObject.url);
+    bloodsnap_qr_dismiss();
+    assert(!bloodsnap_code_timeout && !bloodsnap_code_panels.count);
     puts("Multi-code Vision, position, link, Wi-Fi actions and dismissal passed");
     return 0;
 } }

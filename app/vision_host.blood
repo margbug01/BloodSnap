@@ -2,7 +2,7 @@
 /// Manages cold/warm timeout persistence (`VisionModelPrepRecord`), oversized
 /// strip splitting (`plan_ocr_strips` + `dedup_ocr_strip_observations`), and
 /// full-duplex binary `'MSVW'`/`'MSVR'` pipe communication via `std.sys.spawn_io`.
-namespace myss
+namespace bloodsnap
 
 @derive(Copy, Eq, Show)
 pub enum VisionAccuracy {
@@ -11,26 +11,26 @@ pub enum VisionAccuracy {
 }
 
 pub struct VisionHostResult {
-    pub observations: Vec<myss_core.OcrLineObservation>
-    pub barcodes: Vec<myss_core.DetectedBarcode>
+    pub observations: Vec<bloodsnap_core.OcrLineObservation>
+    pub barcodes: Vec<bloodsnap_core.DetectedBarcode>
     pub used_worker: bool
     pub timeout_ms: u64
 }
 
-/// Returns `~/.cache/myss/vision-prep.json`.
+/// Returns `~/.cache/bloodsnap/vision-prep.json`.
 pub fn vision_prep_cache_path(home: str) -> str {
-    std.path.join(home, ".cache/myss/vision-prep.json")
+    std.path.join(home, ".cache/bloodsnap/vision-prep.json")
 }
 
 /// Loads the persisted Vision model warm-up record if present and valid.
-pub fn load_vision_prep_record(home: str) -> Option<myss_core.VisionModelPrepRecord> needs { std.sys.Fs } {
+pub fn load_vision_prep_record(home: str) -> Option<bloodsnap_core.VisionModelPrepRecord> needs { std.sys.Fs } {
     let path = vision_prep_cache_path(home)
     let raw = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return .None
         std.Malformed { .. } => return .None
     }
     try {
-        let rec = std.json.decode<myss_core.VisionModelPrepRecord>(raw)?
+        let rec = std.json.decode<bloodsnap_core.VisionModelPrepRecord>(raw)?
         .Some(rec)
     } catch {
         std.json.Bad { .. } => .None
@@ -44,11 +44,11 @@ pub fn save_vision_prep_record(
     now_ms: i64,
     accuracy: VisionAccuracy,
 ) needs { std.sys.Fs } {
-    let dir = std.path.join(home, ".cache/myss")
+    let dir = std.path.join(home, ".cache/bloodsnap")
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
         std.sys.IoError { .. } => return
     }
-    let rec = myss_core.VisionModelPrepRecord {
+    let rec = bloodsnap_core.VisionModelPrepRecord {
         macos_build: macos_build.clone(),
         prepared_at_ms: now_ms,
         accurate_ready: accuracy is .Accurate,
@@ -60,23 +60,23 @@ pub fn save_vision_prep_record(
     }
 }
 
-/// Resolves the `MySs` executable path for `--vision-worker` subprocess isolation.
-/// Checks `MYSS_VISION_WORKER_BIN` first, then `argv[0]` or `Process.self_path()` when running as `MySs`.
+/// Resolves the `BloodSnap` executable path for `--vision-worker` subprocess isolation.
+/// Checks `BLOODSNAP_VISION_WORKER_BIN` first, then `argv[0]` or `Process.self_path()` when running as `BloodSnap`.
 pub fn resolve_worker_exe_path() -> Option<str> needs { std.sys.Env, std.sys.Process } {
-    if std.sys.Env.var("MYSS_VISION_WORKER_BIN") is .Some(explicit) {
+    if std.sys.Env.var("BLOODSNAP_VISION_WORKER_BIN") is .Some(explicit) {
         if !explicit.is_empty() {
             return .Some(explicit)
         }
     }
     if std.os.argv0_bytes() is .Some(argv0_b) {
         if (try argv0_b.to_str()).ok() is .Some(argv0) {
-            if argv0 == "MySs" || argv0.ends_with("/MySs") {
+            if argv0 == "BloodSnap" || argv0.ends_with("/BloodSnap") {
                 return .Some(argv0)
             }
         }
     }
     if (try std.sys.Process.self_path()).ok() is .Some(self_p) {
-        if self_p.ends_with("/MySs") {
+        if self_p.ends_with("/BloodSnap") {
             return .Some(self_p)
         }
     }
@@ -89,14 +89,14 @@ pub fn run_vision_worker_subprocess(
     exe_path: str,
     req_wire: [u8],
     timeout_ms: u64,
-) -> Option<myss_core.VisionWorkerResponse> needs { std.sys.Process } {
-    if exe_path.is_empty() || req_wire.len() < myss_core.VISION_REQ_HEADER_BYTES {
+) -> Option<bloodsnap_core.VisionWorkerResponse> needs { std.sys.Process } {
+    if exe_path.is_empty() || req_wire.len() < bloodsnap_core.VISION_REQ_HEADER_BYTES {
         return .None
     }
     let timeout_ns = if timeout_ms > 0u64 {
         timeout_ms * 1_000_000u64
     } else {
-        myss_core.VISION_WORKER_WARM_TIMEOUT_MS * 1_000_000u64
+        bloodsnap_core.VISION_WORKER_WARM_TIMEOUT_MS * 1_000_000u64
     }
     let cmd = std.sys.command(exe_path)
     cmd.args.push("--vision-worker")
@@ -125,7 +125,7 @@ pub fn run_vision_worker_subprocess(
         if got == 0u64 {
             break true
         }
-        if resp_bytes.len() > myss_core.VISION_MAX_RESP_PAYLOAD {
+        if resp_bytes.len() > bloodsnap_core.VISION_MAX_RESP_PAYLOAD {
             break false
         }
         continue()
@@ -140,7 +140,7 @@ pub fn run_vision_worker_subprocess(
     if !(exit is .Code { code: 0u8 }) {
         return .None
     }
-    let .Some((status, resp)) = myss_core.decode_vision_response(resp_bytes.view_of()) else {
+    let .Some((status, resp)) = bloodsnap_core.decode_vision_response(resp_bytes.view_of()) else {
         return .None
     }
     if status != 0u32 {
@@ -150,23 +150,23 @@ pub fn run_vision_worker_subprocess(
 }
 
 priv fn convert_host_ocr_observations(
-    res: myss_mac.VisionOcrResult,
-) -> (Vec<myss_core.OcrLineObservation>, Vec<myss_core.DetectedBarcode>) {
-    let obs: Vec<myss_core.OcrLineObservation> = []
+    res: bloodsnap_mac.VisionOcrResult,
+) -> (Vec<bloodsnap_core.OcrLineObservation>, Vec<bloodsnap_core.DetectedBarcode>) {
+    let obs: Vec<bloodsnap_core.OcrLineObservation> = []
     for i in 0..res.lines.len() {
         let line = res.lines[i]
-        obs.push(myss_core.OcrLineObservation {
-            box_norm: myss_core.rect(line.x, line.y, line.w, line.h),
+        obs.push(bloodsnap_core.OcrLineObservation {
+            box_norm: bloodsnap_core.rect(line.x, line.y, line.w, line.h),
             text: line.text.clone(),
             char_edges: [],
         })
     }
-    let barcodes: Vec<myss_core.DetectedBarcode> = []
+    let barcodes: Vec<bloodsnap_core.DetectedBarcode> = []
     for i in 0..res.barcodes.len() {
         let hit = res.barcodes[i]
-        barcodes.push(myss_core.DetectedBarcode {
+        barcodes.push(bloodsnap_core.DetectedBarcode {
             payload: hit.payload.clone(),
-            box_norm: myss_core.rect(0.0, 0.0, 1.0, 1.0),
+            box_norm: bloodsnap_core.rect(0.0, 0.0, 1.0, 1.0),
             is_qr_code: hit.symbology.contains("QR"),
         })
     }
@@ -174,30 +174,30 @@ priv fn convert_host_ocr_observations(
 }
 
 priv fn ocr_single_tile(
-    tile: myss_core.PixelBuffer,
+    tile: bloodsnap_core.PixelBuffer,
     accuracy: VisionAccuracy,
     timeout_ms: u64,
     worker_exe: Option<str>,
-) -> (Vec<myss_core.OcrLineObservation>, Vec<myss_core.DetectedBarcode>, bool)
-    needs { myss_mac.MacHost, std.sys.Process }
-    fails { myss_mac.MacError }
+) -> (Vec<bloodsnap_core.OcrLineObservation>, Vec<bloodsnap_core.DetectedBarcode>, bool)
+    needs { bloodsnap_mac.MacHost, std.sys.Process }
+    fails { bloodsnap_mac.MacError }
 {
     let accurate = accuracy is .Accurate
     if worker_exe is .Some(exe) {
-        if myss_core.vision_can_transfer(tile.width, tile.height) {
-            if (try myss_mac.MacHost.vision_ocr_persistent(tile, accurate)).ok() is .Some(pers_res) {
+        if bloodsnap_core.vision_can_transfer(tile.width, tile.height) {
+            if (try bloodsnap_mac.MacHost.vision_ocr_persistent(tile, accurate)).ok() is .Some(pers_res) {
                 let (obs, barcodes) = convert_host_ocr_observations(pers_res)
                 return (obs, barcodes, true)
             }
-            let op = if accurate { myss_core.VisionWorkerOp.Ocr } else { myss_core.VisionWorkerOp.Barcodes }
-            if myss_core.encode_vision_request(op, false, true, false, tile) is .Some(wire) {
+            let op = if accurate { bloodsnap_core.VisionWorkerOp.Ocr } else { bloodsnap_core.VisionWorkerOp.Barcodes }
+            if bloodsnap_core.encode_vision_request(op, false, true, false, tile) is .Some(wire) {
                 if run_vision_worker_subprocess(exe, wire, timeout_ms) is .Some(resp) {
                     return (resp.observations, resp.barcode_items, true)
                 }
             }
         }
     }
-    let host_res = myss_mac.MacHost.vision_ocr(tile, accurate)?
+    let host_res = bloodsnap_mac.MacHost.vision_ocr(tile, accurate)?
     let (obs, barcodes) = convert_host_ocr_observations(host_res)
     (obs, barcodes, false)
 }
@@ -206,28 +206,28 @@ priv fn ocr_single_tile(
 /// timeout adaptation, isolated `--vision-worker` execution, and in-process fallback.
 pub fn vision_ocr_isolated(
     home: str,
-    img: myss_core.PixelBuffer,
+    img: bloodsnap_core.PixelBuffer,
     accuracy: VisionAccuracy,
     now_ms: i64,
 ) -> VisionHostResult
-    needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { myss_mac.MacError }
+    needs { bloodsnap_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { bloodsnap_mac.MacError }
 {
-    let os_build = (try myss_mac.MacHost.os_build_version()).ok() ?? "unknown"
+    let os_build = (try bloodsnap_mac.MacHost.os_build_version()).ok() ?? "unknown"
     let prep = load_vision_prep_record(home)
     let accurate = accuracy is .Accurate
-    let timeout_ms = myss_core.vision_request_timeout_ms(prep, os_build, accurate)
+    let timeout_ms = bloodsnap_core.vision_request_timeout_ms(prep, os_build, accurate)
     let worker_exe = resolve_worker_exe_path()
 
     let vertical = img.height >= img.width
     let long_len = if vertical { img.height } else { img.width }
     let cross_len = if vertical { img.width } else { img.height }
-    let strips = myss_core.plan_ocr_strips(long_len, cross_len, myss_core.OCR_DEFAULT_OVERLAP)
+    let strips = bloodsnap_core.plan_ocr_strips(long_len, cross_len, bloodsnap_core.OCR_DEFAULT_OVERLAP)
 
-    let all_barcodes: Vec<myss_core.DetectedBarcode> = []
+    let all_barcodes: Vec<bloodsnap_core.DetectedBarcode> = []
     let used_worker = false
 
-    let final_obs: Vec<myss_core.OcrLineObservation> = if strips.len() <= 1u64 {
+    let final_obs: Vec<bloodsnap_core.OcrLineObservation> = if strips.len() <= 1u64 {
         let (obs, bcs, from_worker) = ocr_single_tile(img, accuracy, timeout_ms, worker_exe)?
         used_worker = from_worker
         for i in 0..bcs.len() {
@@ -235,25 +235,25 @@ pub fn vision_ocr_isolated(
         }
         obs
     } else {
-        let per_strip: Vec<Vec<myss_core.OcrLineObservation>> = []
+        let per_strip: Vec<Vec<bloodsnap_core.OcrLineObservation>> = []
         for s_idx in 0..strips.len() {
             let st = strips[s_idx]
             let crop_rect = if vertical {
-                myss_core.IntRect {
+                bloodsnap_core.IntRect {
                     x: 0i32,
                     y: st.range_start.to_i32(),
                     w: img.width.to_i32(),
                     h: (st.range_end - st.range_start).to_i32(),
                 }
             } else {
-                myss_core.IntRect {
+                bloodsnap_core.IntRect {
                     x: st.range_start.to_i32(),
                     y: 0i32,
                     w: (st.range_end - st.range_start).to_i32(),
                     h: img.height.to_i32(),
                 }
             }
-            let tile = myss_core.pixel_buffer_crop(img, crop_rect)
+            let tile = bloodsnap_core.pixel_buffer_crop(img, crop_rect)
             let (obs, bcs, from_worker) = ocr_single_tile(tile, accuracy, timeout_ms, worker_exe)?
             if from_worker {
                 used_worker = true
@@ -263,13 +263,13 @@ pub fn vision_ocr_isolated(
                 all_barcodes.push(bcs[b_idx].clone())
             }
         }
-        myss_core.dedup_ocr_strip_observations(per_strip, strips, long_len, vertical)
+        bloodsnap_core.dedup_ocr_strip_observations(per_strip, strips, long_len, vertical)
     }
 
     save_vision_prep_record(home, os_build, now_ms, accuracy)
     VisionHostResult {
         observations: final_obs,
-        barcodes: myss_core.dedup_barcodes(all_barcodes),
+        barcodes: bloodsnap_core.dedup_barcodes(all_barcodes),
         used_worker,
         timeout_ms,
     }

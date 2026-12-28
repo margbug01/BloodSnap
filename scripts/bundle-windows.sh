@@ -4,15 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v x86_64-w64-mingw32-g++ >/dev/null || { echo 'missing x86_64-w64-mingw32-g++' >&2; exit 2; }
 command -v x86_64-w64-mingw32-windres >/dev/null || { echo 'missing x86_64-w64-mingw32-windres' >&2; exit 2; }
-command -v sips >/dev/null || { echo 'missing sips for icon generation' >&2; exit 2; }
-work=$(mktemp -d "${TMPDIR:-/tmp}/myss-win.XXXXXX")
+command -v clang >/dev/null || { echo 'missing clang for icon generation' >&2; exit 2; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-win.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 prefix=x86_64-w64-mingw32
-name=MySs-0.1.0-windows-x64-preview
+name=BloodSnap-0.1.0-windows-x64-preview
 mkdir -p dist "$work/$name"
-for n in 16 24 32 48 64 128 256; do
-    sips -z "$n" "$n" Resources/Icon.png --out "$work/$n.png" >/dev/null
-done
+bash scripts/generate-icon.sh --windows "$work"
 python3 - "$work" <<'PY'
 import sys,struct,pathlib
 work=pathlib.Path(sys.argv[1])
@@ -25,10 +23,10 @@ for path in images:
     assert png[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('>II',png[16:24])==(n,n)
     header+=struct.pack('<BBBBHHII',n%256,n%256,0,0,1,32,len(png),6+16*len(images)+len(body))
     body+=png
-(work/'MySs.ico').write_bytes(header+body)
+(work/'BloodSnap.ico').write_bytes(header+body)
 PY
-"$prefix-windres" -I win -I "$work" win/MySs.rc -O coff -o "$work/resource.o"
-exe="$work/$name/MySs.exe"
+"$prefix-windres" -I win -I "$work" win/BloodSnap.rc -O coff -o "$work/resource.o"
+exe="$work/$name/BloodSnap.exe"
 "$prefix-g++" -std=c++17 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -municode -mwindows -s \
     -Wl,--dynamicbase,--nxcompat,--high-entropy-va,--no-insert-timestamp \
     win/main.cpp win/editor.cpp win/ocr.cpp win/capture.cpp win/longshot.cpp win/recording.cpp win/history.cpp win/workspace.cpp win/collage.cpp win/settings.cpp win/translation.cpp "$work/resource.o" \
@@ -44,8 +42,8 @@ assert {'user32.dll','gdiplus.dll','gdi32.dll','shell32.dll'}<=libs
 for lib in libs:
     if not lib.startswith('api-ms-win-') and lib not in {'comdlg32.dll','dwmapi.dll','gdi32.dll','gdiplus.dll','kernel32.dll','msimg32.dll','shell32.dll','user32.dll','ole32.dll','mfplat.dll','mfreadwrite.dll','mf.dll','mfplat.dll','mfreadwrite.dll','msvcrt.dll','ucrtbase.dll'}:
         raise SystemExit('Unexpected dependency '+lib)
-exe=(folder/'MySs.exe').read_bytes()
-manifest=pathlib.Path('win/MySs.manifest').read_bytes()
+exe=(folder/'BloodSnap.exe').read_bytes()
+manifest=pathlib.Path('win/BloodSnap.manifest').read_bytes()
 assert b'PerMonitorV2' in manifest and b'level="asInvoker"' in manifest
 assert manifest in exe
 for icon in work.glob('*.png'):
@@ -57,8 +55,8 @@ with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
     for f in sorted(folder.iterdir()):
         z.writestr(f.name,f.read_bytes())
 with zipfile.ZipFile(archive) as z:
-    assert z.testzip() is None and z.read('MySs.exe')==exe
-    assert sorted(z.namelist())==['CHECKS-WINDOWS.txt','LICENSE.txt','MySs.exe','README.txt']
+    assert z.testzip() is None and z.read('BloodSnap.exe')==exe
+    assert sorted(z.namelist())==['BloodSnap.exe','CHECKS-WINDOWS.txt','LICENSE.txt','README.txt']
 assert b'Windows OCR' in exe or b'Windows' in exe
 print('PASS GUI x64, manifest, icons, system DLLs and ZIP contents')
 print('EXE SHA256',hashlib.sha256(exe).hexdigest())

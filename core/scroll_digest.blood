@@ -1,7 +1,7 @@
 /// Pure Blood 16-band SIMD row digest and overlap displacement search for scrolling capture.
 /// Matches MSnip's ScrollFrameDigest, ScrollOverlapVerifier, and ScrollStaticMask semantics
 /// with zero FFI and zero heap allocations in the hot row-difference path.
-namespace myss_core
+namespace bloodsnap_core
 
 @derive(Eq)
 pub struct ScrollRowDigest {

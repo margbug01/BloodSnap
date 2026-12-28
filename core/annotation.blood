@@ -1,6 +1,6 @@
 /// 12-tool annotation model, pure bounding boxes, hit-testing, handle resizing,
 /// incremental stroke extension, and segmented eraser splitting.
-namespace myss_core
+namespace bloodsnap_core
 
 @derive(Copy, Eq, Show)
 pub enum ArrowHeadStyle {

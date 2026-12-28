@@ -1,10 +1,11 @@
+#import "legacy_storage.h"
 // An index exists only after consent. No shelf text, OCR text or external URLs are stored.
 static NSURL *history_root(void) {
-#ifdef MYSS_HISTORY_TEST_ROOT
-    return MYSS_HISTORY_TEST_ROOT;
+#ifdef BLOODSNAP_HISTORY_TEST_ROOT
+    return BLOODSNAP_HISTORY_TEST_ROOT;
 #else
     NSURL *base = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
-    return [base URLByAppendingPathComponent:@"MySs/CaptureHistory" isDirectory:YES];
+    return bloodsnap_support_directory(base, @"CaptureHistory");
 #endif
 }
 static BOOL history_enabled, history_error;
@@ -36,12 +37,12 @@ static BOOL history_write(void) {
     if (![dir setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil]) return NO;
     NSMutableArray *records = [NSMutableArray array];
     NSMutableSet *keep = [NSMutableSet setWithObject:history_index];
-    for (MyssCapture *item in capture_history) {
+    for (BloodSnapCapture *item in capture_history) {
         [keep addObject:item.identifier];
         [records addObject:@{@"id":item.identifier,@"date":item.date,@"star":@(item.favorite)}];
     }
     if (!history_prune(dir,keep)) return NO;
-    for (MyssCapture *item in capture_history) {
+    for (BloodSnapCapture *item in capture_history) {
         NSURL *url = [dir URLByAppendingPathComponent:item.identifier];
         NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
         if (attrs && (![attrs.fileType isEqual:NSFileTypeRegular] || attrs.fileOwnerAccountID.unsignedIntValue != geteuid())) return NO;
@@ -89,7 +90,7 @@ static void history_load(void) {
         NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
         if (![attrs.fileType isEqual:NSFileTypeRegular] || attrs.fileSize > MIN(remaining,128*1024*1024)) continue;
         NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedAlways error:nil];
-        MyssCapture *item = [MyssCapture capture:data mappedPreview:nil owned:YES];
+        BloodSnapCapture *item = [BloodSnapCapture capture:data mappedPreview:nil owned:YES];
         if (!item || item.data.length > remaining) continue;
         item.identifier = name;
         item.favorite = [record[@"star"] boolValue];

@@ -1,11 +1,11 @@
-/// MySs main macOS application executable (`namespace myss`, entry `myss.main`).
+/// BloodSnap main macOS application executable (`namespace bloodsnap`, entry `bloodsnap.main`).
 Package {
-    name: "myss"
+    name: "bloodsnap"
     version: "0.1.0"
     src: "."
-    entry: "myss.main"
+    entry: "bloodsnap.main"
     deps: [
-        Dep { name: "myss_core" }
-        Dep { name: "myss_mac", allow_ffi: true }
+        Dep { name: "bloodsnap_core" }
+        Dep { name: "bloodsnap_mac", allow_ffi: true }
     ]
 }

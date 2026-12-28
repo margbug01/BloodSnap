@@ -1,7 +1,7 @@
 /// Unit tests for `core/annotation.blood` and `core/document.blood`:
 /// all 12 annotation tools, hit-testing, handle resizing, segmented eraser,
 /// 100-step undo/redo eviction, and flat 12-f64 command serialization.
-namespace myss_core
+namespace bloodsnap_core
 
 test "all 12 annotation tools construct, compute bounds, hit-test, and move" {
     let style = annotation_style_default()

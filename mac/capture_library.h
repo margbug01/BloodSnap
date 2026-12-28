@@ -18,7 +18,7 @@ static NSData *capture_snapshot(NSData *data) {
     }];
 }
 
-@interface MyssCapture : NSObject
+@interface BloodSnapCapture : NSObject
 @property(nonatomic,strong) NSData *data;
 @property(nonatomic,strong) NSImage *thumbnail;
 @property(nonatomic,copy) NSString *title, *text;
@@ -31,7 +31,7 @@ static NSData *capture_snapshot(NSData *data) {
 - (CGImageRef)imageAtSize:(CGFloat)edge CF_RETURNS_RETAINED;
 @end
 
-@implementation MyssCapture
+@implementation BloodSnapCapture
 - (CGImageRef)imageAtSize:(CGFloat)edge {
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)_data, NULL);
     if (!source) return NULL;
@@ -61,7 +61,7 @@ static NSData *capture_snapshot(NSData *data) {
     CFRelease(source);
     double w = [p[(id)kCGImagePropertyPixelWidth] doubleValue], h = [p[(id)kCGImagePropertyPixelHeight] doubleValue];
     if (w < 1 || h < 1 || w > 65535 || h > 65535 || w*h > 128e6) return nil;
-    MyssCapture *item = [self new];
+    BloodSnapCapture *item = [self new];
     item.pixels = [p[(id)kCGImagePropertyOrientation] integerValue] >= 5 ? NSMakeSize(h,w) : NSMakeSize(w,h);
     item.png = png;
     item.data = owned ? data : capture_snapshot(data);
@@ -87,20 +87,20 @@ static NSData *capture_snapshot(NSData *data) {
     int32_t rc;
     if (_text) {
         NSData *utf8 = [_text dataUsingEncoding:NSUTF8StringEncoding];
-        rc = myss_mac_clipboard_write_text(utf8.bytes, utf8.length);
+        rc = bloodsnap_mac_clipboard_write_text(utf8.bytes, utf8.length);
     } else {
         NSData *png = _data;
         if (!_png) {
             NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:_data];
             png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
         }
-        rc = myss_mac_clipboard_write_png(png.bytes, png.length);
+        rc = bloodsnap_mac_clipboard_write_png(png.bytes, png.length);
     }
-    if (rc != MYSS_MAC_OK) NSBeep();
+    if (rc != BLOODSNAP_MAC_OK) NSBeep();
 }
 @end
 
-static NSMutableArray<MyssCapture *> *capture_history, *capture_shelf;
+static NSMutableArray<BloodSnapCapture *> *capture_history, *capture_shelf;
 static NSUInteger capture_limit;
 #include "history_store.h"
 static __weak NSMenu *capture_menu;
@@ -111,12 +111,12 @@ static NSTimer *shelf_timer;
 static void capture_refresh_menu(void) {
     NSMenu *menu = capture_menu;
     if (!menu) return;
-    capture_menu_item.title = myss_ui(@"最近截图",@"最近截圖",@"Recent Captures");
+    capture_menu_item.title = bloodsnap_ui(@"最近截图",@"最近截圖",@"Recent Captures");
     [menu removeAllItems];
     if (!capture_history.count) {
-        [menu addItemWithTitle:myss_ui(@"暂无截图",@"暫無截圖",@"No captures yet") action:nil keyEquivalent:@""].enabled = NO;
+        [menu addItemWithTitle:bloodsnap_ui(@"暂无截图",@"暫無截圖",@"No captures yet") action:nil keyEquivalent:@""].enabled = NO;
     }
-    for (MyssCapture *item in capture_history) {
+    for (BloodSnapCapture *item in capture_history) {
         NSMenuItem *entry = [menu addItemWithTitle:item.title action:@selector(restore:) keyEquivalent:@""];
         entry.target = item;
         if (item.favorite) entry.title = [@"★  " stringByAppendingString:item.title];
@@ -128,8 +128,8 @@ static void capture_refresh_menu(void) {
     }
 }
 
-void myss_mac_history_menu(NSMenu *menu) {
-    NSString *title = myss_ui(@"最近截图",@"最近截圖",@"Recent Captures");
+void bloodsnap_mac_history_menu(NSMenu *menu) {
+    NSString *title = bloodsnap_ui(@"最近截图",@"最近截圖",@"Recent Captures");
     NSMenuItem *entry = [menu addItemWithTitle:title action:nil keyEquivalent:@""];
     entry.submenu = [[NSMenu alloc] initWithTitle:title];
     capture_menu_item = entry;
@@ -143,28 +143,28 @@ static NSButton *capture_button(NSString *title, id target, SEL action, NSRect f
 
 #include "collage_studio.h"
 
-@interface MyssCaptureGrid : NSView
+@interface BloodSnapCaptureGrid : NSView
 @end
-@implementation MyssCaptureGrid
+@implementation BloodSnapCaptureGrid
 - (BOOL)isFlipped { return YES; }
 @end
 
-@interface MyssShelfController : NSObject <NSWindowDelegate, NSSearchFieldDelegate>
+@interface BloodSnapShelfController : NSObject <NSWindowDelegate, NSSearchFieldDelegate>
 @property(nonatomic,strong) NSSearchField *search;
 @property(nonatomic,strong) NSSegmentedControl *filter;
 @property(nonatomic,strong) NSButton *star, *storage, *all;
 @property(nonatomic,strong) NSTextField *hint;
-@property(nonatomic,strong) NSArray<MyssCapture *> *items;
+@property(nonatomic,strong) NSArray<BloodSnapCapture *> *items;
 @property(nonatomic,strong) NSPanel *panel;
 @property(nonatomic,strong) NSScrollView *scroll;
 @property(nonatomic,strong) NSButton *combine, *remove;
-@property(nonatomic,strong) NSMutableOrderedSet<MyssCapture *> *selection;
+@property(nonatomic,strong) NSMutableOrderedSet<BloodSnapCapture *> *selection;
 @property BOOL history;
 - (void)reload;
 @end
-static MyssShelfController *g_shelf_ctrl, *g_history_ctrl;
+static BloodSnapShelfController *g_shelf_ctrl, *g_history_ctrl;
 
-@implementation MyssShelfController
+@implementation BloodSnapShelfController
 - (void)controlTextDidChange:(__unused NSNotification *)note { [self filterChanged:nil]; }
 - (void)filterChanged:(__unused id)sender {
     [self reload];
@@ -176,21 +176,21 @@ static MyssShelfController *g_shelf_ctrl, *g_history_ctrl;
     [self reload];
 }
 - (BOOL)allFavorites {
-    for (MyssCapture *item in _selection) if (!item.favorite) return NO;
+    for (BloodSnapCapture *item in _selection) if (!item.favorite) return NO;
     return _selection.count > 0;
 }
 - (void)toggleFavorite:(__unused id)sender {
     BOOL star = ![self allFavorites];
-    for (MyssCapture *item in _selection) item.favorite = star;
+    for (BloodSnapCapture *item in _selection) item.favorite = star;
     capture_refresh();
 }
 - (void)toggleStorage:(__unused id)sender {
     BOOL enable = !history_enabled && !history_error;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = enable ? myss_ui(@"在本机保留截图历史？",@"在本機保留截圖歷史？",@"Keep captures on this Mac?") : myss_ui(@"关闭并删除本机历史？",@"關閉並刪除本機歷史？",@"Turn off storage and delete local history?");
-    alert.informativeText = enable ? myss_ui(@"当前和后续截图将以未加密文件保存在本机用户目录，最多 40 张、256 MiB。收藏也受上限约束。关闭后删除磁盘副本。",@"目前與之後的截圖將以未加密檔案保存在本機使用者目錄，最多 40 張、256 MiB。收藏也受上限約束。關閉後刪除磁碟副本。",@"Current and future captures will be stored unencrypted in your user folder. The limits of 40 images and 256 MiB include favorites. Turning this off deletes the saved copies.") : myss_ui(@"本次会话仍可使用当前截图。",@"本次工作階段仍可使用目前截圖。",@"Your current captures stay available until you quit.");
-    [alert addButtonWithTitle:myss_ui(@"取消",@"取消",@"Cancel")];
-    [alert addButtonWithTitle:enable ? myss_ui(@"开启",@"開啟",@"Enable") : myss_ui(@"删除",@"刪除",@"Delete")];
+    alert.messageText = enable ? bloodsnap_ui(@"在本机保留截图历史？",@"在本機保留截圖歷史？",@"Keep captures on this Mac?") : bloodsnap_ui(@"关闭并删除本机历史？",@"關閉並刪除本機歷史？",@"Turn off storage and delete local history?");
+    alert.informativeText = enable ? bloodsnap_ui(@"当前和后续截图将以未加密文件保存在本机用户目录，最多 40 张、256 MiB。收藏也受上限约束。关闭后删除磁盘副本。",@"目前與之後的截圖將以未加密檔案保存在本機使用者目錄，最多 40 張、256 MiB。收藏也受上限約束。關閉後刪除磁碟副本。",@"Current and future captures will be stored unencrypted in your user folder. The limits of 40 images and 256 MiB include favorites. Turning this off deletes the saved copies.") : bloodsnap_ui(@"本次会话仍可使用当前截图。",@"本次工作階段仍可使用目前截圖。",@"Your current captures stay available until you quit.");
+    [alert addButtonWithTitle:bloodsnap_ui(@"取消",@"取消",@"Cancel")];
+    [alert addButtonWithTitle:enable ? bloodsnap_ui(@"开启",@"開啟",@"Enable") : bloodsnap_ui(@"删除",@"刪除",@"Delete")];
     [alert beginSheetModalForWindow:_panel completionHandler:^(NSModalResponse result) {
         if (result == NSAlertSecondButtonReturn) history_set_enabled(enable);
         [self reload];
@@ -219,9 +219,9 @@ static MyssShelfController *g_shelf_ctrl, *g_history_ctrl;
     [self layoutGrid];
 }
 - (void)reload {
-    NSMutableArray<MyssCapture *> *items = [NSMutableArray array];
+    NSMutableArray<BloodSnapCapture *> *items = [NSMutableArray array];
     NSString *query = [_search.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    for (MyssCapture *item in (_history ? capture_history : capture_shelf)) {
+    for (BloodSnapCapture *item in (_history ? capture_history : capture_shelf)) {
         if (_filter.selectedSegment == 1 && !item.favorite) continue;
         if (query.length && ![item.title localizedStandardContainsString:query]) continue;
         [items addObject:item];
@@ -231,25 +231,25 @@ static MyssShelfController *g_shelf_ctrl, *g_history_ctrl;
     _remove.enabled = _selection.count > 0;
     _star.enabled = _remove.enabled;
     _all.enabled = items.count > 0;
-    _all.title = items.count && _selection.count == items.count ? myss_ui(@"取消全选",@"取消全選",@"Deselect All") : myss_ui(@"全选",@"全選",@"Select All");
+    _all.title = items.count && _selection.count == items.count ? bloodsnap_ui(@"取消全选",@"取消全選",@"Deselect All") : bloodsnap_ui(@"全选",@"全選",@"Select All");
     _star.image = [NSImage imageWithSystemSymbolName:[self allFavorites] ? @"star.fill" : @"star" accessibilityDescription:nil];
-    _star.title = [self allFavorites] ? myss_ui(@"取消收藏",@"取消收藏",@"Unfavorite") : myss_ui(@"收藏",@"收藏",@"Favorite");
+    _star.title = [self allFavorites] ? bloodsnap_ui(@"取消收藏",@"取消收藏",@"Unfavorite") : bloodsnap_ui(@"收藏",@"收藏",@"Favorite");
     _storage.state = history_enabled || history_error ? NSControlStateValueOn : NSControlStateValueOff;
     _storage.enabled = capture_limit > 0 || history_enabled || history_error;
-    _hint.stringValue = _selection.count ? [NSString stringWithFormat:myss_ui(@"已选 %lu 项",@"已選 %lu 項",@"%lu selected"),(unsigned long)_selection.count] : _hint.toolTip;
-    if (_history && history_error) _hint.stringValue = myss_ui(@"本机存储失败，请关闭后重试",@"本機儲存失敗，請關閉後重試",@"Storage failed. Turn off and retry.");
+    _hint.stringValue = _selection.count ? [NSString stringWithFormat:bloodsnap_ui(@"已选 %lu 项",@"已選 %lu 項",@"%lu selected"),(unsigned long)_selection.count] : _hint.toolTip;
+    if (_history && history_error) _hint.stringValue = bloodsnap_ui(@"本机存储失败，请关闭后重试",@"本機儲存失敗，請關閉後重試",@"Storage failed. Turn off and retry.");
     _combine.enabled = _selection.count > 0 && _selection.count <= collage_limit;
-    for (MyssCapture *item in _selection) if (item.text) _combine.enabled = NO;
-    MyssCaptureGrid *grid = [MyssCaptureGrid new];
+    for (BloodSnapCapture *item in _selection) if (item.text) _combine.enabled = NO;
+    BloodSnapCaptureGrid *grid = [BloodSnapCaptureGrid new];
     if (!items.count) {
-        NSTextField *label = [NSTextField labelWithString:(_history && capture_history.count) ? myss_ui(@"没有符合条件的截图",@"沒有符合條件的截圖",@"No matching captures") : myss_ui(@"暂无截图",@"暫無截圖",@"No captures yet")];
+        NSTextField *label = [NSTextField labelWithString:(_history && capture_history.count) ? bloodsnap_ui(@"没有符合条件的截图",@"沒有符合條件的截圖",@"No matching captures") : bloodsnap_ui(@"暂无截图",@"暫無截圖",@"No captures yet")];
         label.textColor = NSColor.secondaryLabelColor;
         label.alignment = NSTextAlignmentCenter;
         label.accessibilityLabel = label.stringValue;
         [grid addSubview:label];
     }
     for (NSUInteger i=0; i<items.count; i++) {
-        MyssCapture *item = items[i];
+        BloodSnapCapture *item = items[i];
         NSButton *button = capture_button(item.title,self,@selector(choose:),NSZeroRect);
         if (item.favorite) button.title = [@"★  " stringByAppendingString:item.title];
         button.toolTip = button.accessibilityLabel = button.title;
@@ -279,7 +279,7 @@ static MyssShelfController *g_shelf_ctrl, *g_history_ctrl;
 }
 - (void)choose:(NSButton *)button modifiers:(NSEventModifierFlags)flags {
     if ((NSUInteger)button.tag >= _items.count || button.superview != _scroll.documentView) return;
-    MyssCapture *item = self.items[button.tag];
+    BloodSnapCapture *item = self.items[button.tag];
     if (flags & NSEventModifierFlagCommand) {
         if ([_selection containsObject:item]) [_selection removeObject:item];
         else [_selection addObject:item];
@@ -303,14 +303,14 @@ static MyssShelfController *g_shelf_ctrl, *g_history_ctrl;
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
     _panel.delegate = nil;
-    myss_mac_event_push(_history ? MYSS_EVENT_HISTORY_CLOSED : MYSS_EVENT_SHELF_CLOSED,0,0,0,0,0,0);
+    bloodsnap_mac_event_push(_history ? BLOODSNAP_EVENT_HISTORY_CLOSED : BLOODSNAP_EVENT_SHELF_CLOSED,0,0,0,0,0,0);
     if (self == g_shelf_ctrl) g_shelf_ctrl = nil;
     if (self == g_history_ctrl) g_history_ctrl = nil;
 }
 @end
 
-static MyssShelfController *win_build_shelf_controller(BOOL history) {
-    MyssShelfController *c = [MyssShelfController new];
+static BloodSnapShelfController *win_build_shelf_controller(BOOL history) {
+    BloodSnapShelfController *c = [BloodSnapShelfController new];
     c.history = history;
     c.selection = [NSMutableOrderedSet orderedSet];
     CGFloat height = history ? 448 : 194;
@@ -323,20 +323,20 @@ static MyssShelfController *win_build_shelf_controller(BOOL history) {
     panel.releasedWhenClosed = NO;
     panel.hidesOnDeactivate = NO;
     panel.sharingType = NSWindowSharingNone;
-    panel.title = history ? myss_ui(@"截图历史",@"截圖歷史",@"Capture History") : myss_ui(@"暂存架",@"暫存架",@"Shelf");
+    panel.title = history ? bloodsnap_ui(@"截图历史",@"截圖歷史",@"Capture History") : bloodsnap_ui(@"暂存架",@"暫存架",@"Shelf");
     panel.floatingPanel = !history;
     if (!history) panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
     if (history) {
         c.search = [[NSSearchField alloc] initWithFrame:NSMakeRect(16,height-40,294,26)];
-        c.search.placeholderString = myss_ui(@"搜索日期、时间或尺寸",@"搜尋日期、時間或尺寸",@"Date, time or size");
+        c.search.placeholderString = bloodsnap_ui(@"搜索日期、时间或尺寸",@"搜尋日期、時間或尺寸",@"Date, time or size");
         c.search.delegate = c;
         c.search.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
         [panel.contentView addSubview:c.search];
-        c.filter = [NSSegmentedControl segmentedControlWithLabels:@[myss_ui(@"全部",@"全部",@"All"),myss_ui(@"收藏",@"收藏",@"Favorites")] trackingMode:NSSegmentSwitchTrackingSelectOne target:c action:@selector(filterChanged:)];
+        c.filter = [NSSegmentedControl segmentedControlWithLabels:@[bloodsnap_ui(@"全部",@"全部",@"All"),bloodsnap_ui(@"收藏",@"收藏",@"Favorites")] trackingMode:NSSegmentSwitchTrackingSelectOne target:c action:@selector(filterChanged:)];
         c.filter.frame = NSMakeRect(320,height-41,142,28);
         c.filter.selectedSegment = 0;
         c.all = capture_button(@"",c,@selector(toggleAll:),NSMakeRect(468,height-41,108,28));
-        c.storage = [NSButton checkboxWithTitle:myss_ui(@"保存在本机",@"保存在本機",@"Save on this Mac") target:c action:@selector(toggleStorage:)];
+        c.storage = [NSButton checkboxWithTitle:bloodsnap_ui(@"保存在本机",@"保存在本機",@"Save on this Mac") target:c action:@selector(toggleStorage:)];
         c.storage.frame = NSMakeRect(588,height-40,130,26);
         for (NSControl *control in @[c.filter,c.all,c.storage]) {
             control.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
@@ -354,7 +354,7 @@ static MyssShelfController *win_build_shelf_controller(BOOL history) {
     c.scroll.hasHorizontalScroller = !history;
     c.scroll.drawsBackground = NO;
     [panel.contentView addSubview:c.scroll];
-    NSString *help = myss_ui(@"点击复制 · ⌘ 点选多项",@"點擊複製 · ⌘ 點選多項",@"Click to copy · ⌘-click to select multiple items");
+    NSString *help = bloodsnap_ui(@"点击复制 · ⌘ 点选多项",@"點擊複製 · ⌘ 點選多項",@"Click to copy · ⌘-click to select multiple items");
     NSTextField *hint = [NSTextField labelWithString:help];
     c.hint = hint;
     hint.toolTip = help;
@@ -365,8 +365,8 @@ static MyssShelfController *win_build_shelf_controller(BOOL history) {
     hint.autoresizingMask = NSViewWidthSizable;
     hint.lineBreakMode = NSLineBreakByTruncatingTail;
     [panel.contentView addSubview:hint];
-    c.remove = capture_button(myss_ui(@"移除所选",@"移除所選",@"Remove"),c,@selector(remove:),NSMakeRect(450,12,120,28));
-    c.combine = capture_button(myss_ui(@"加入拼图",@"加入拼圖",@"Add to Collage"),c,@selector(combine:),NSMakeRect(576,12,140,28));
+    c.remove = capture_button(bloodsnap_ui(@"移除所选",@"移除所選",@"Remove"),c,@selector(remove:),NSMakeRect(450,12,120,28));
+    c.combine = capture_button(bloodsnap_ui(@"加入拼图",@"加入拼圖",@"Add to Collage"),c,@selector(combine:),NSMakeRect(576,12,140,28));
     c.remove.image = [NSImage imageWithSystemSymbolName:@"trash" accessibilityDescription:nil];
     c.combine.image = [NSImage imageWithSystemSymbolName:@"square.grid.2x2" accessibilityDescription:nil];
     c.remove.imagePosition = c.combine.imagePosition = NSImageLeading;
@@ -392,34 +392,34 @@ static void shelf_show_on_screen(NSScreen *screen) {
     [panel setFrameTopLeftPoint:shelf_origin(screen.visibleFrame,top,NSWidth(panel.frame))];
     [panel orderFrontRegardless];
 }
-int32_t myss_mac_shelf_show(void) {
-    if (!NSApp) return MYSS_MAC_ERR_NO_APP;
+int32_t bloodsnap_mac_shelf_show(void) {
+    if (!NSApp) return BLOODSNAP_MAC_ERR_NO_APP;
     for (NSScreen *screen in NSScreen.screens) {
-        if (NSPointInRect(NSEvent.mouseLocation,screen.frame)) { shelf_show_on_screen(screen); return MYSS_MAC_OK; }
+        if (NSPointInRect(NSEvent.mouseLocation,screen.frame)) { shelf_show_on_screen(screen); return BLOODSNAP_MAC_OK; }
     }
     shelf_show_on_screen(NSScreen.mainScreen);
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
-void myss_mac_shelf_close(void) { [g_shelf_ctrl.panel close]; }
-int32_t myss_mac_history_window_show(void) {
-    if (!NSApp) return MYSS_MAC_ERR_NO_APP;
+void bloodsnap_mac_shelf_close(void) { [g_shelf_ctrl.panel close]; }
+int32_t bloodsnap_mac_history_window_show(void) {
+    if (!NSApp) return BLOODSNAP_MAC_ERR_NO_APP;
     if (!g_history_ctrl) {
         g_history_ctrl = win_build_shelf_controller(YES);
         [g_history_ctrl.panel center];
     }
     win_activate_app();
     [g_history_ctrl.panel makeKeyAndOrderFront:nil];
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
-void myss_mac_history_window_close(void) { [g_history_ctrl.panel close]; }
+void bloodsnap_mac_history_window_close(void) { [g_history_ctrl.panel close]; }
 
 static void shelf_update_timer(void);
 static void capture_refresh(void) {
     NSUInteger bytes = 0;
-    for (MyssCapture *item in capture_history) bytes += item.data.length;
+    for (BloodSnapCapture *item in capture_history) bytes += item.data.length;
     while (capture_history.count > capture_limit || bytes > history_max_bytes) {
-        MyssCapture *victim = capture_history.lastObject;
-        for (MyssCapture *item in capture_history.reverseObjectEnumerator) {
+        BloodSnapCapture *victim = capture_history.lastObject;
+        for (BloodSnapCapture *item in capture_history.reverseObjectEnumerator) {
             if (item == capture_history.firstObject) break;
             if (!item.favorite) { victim = item; break; }
         }
@@ -444,7 +444,7 @@ static NSScreen *shelf_edge_screen(NSPoint p) {
     }
     return nil;
 }
-void myss_mac_history_configure(uint32_t limit) {
+void bloodsnap_mac_history_configure(uint32_t limit) {
     capture_limit = MIN(limit, 40u);
     if (!capture_history) {
         capture_history = [NSMutableArray array];
@@ -475,7 +475,7 @@ static void shelf_update_timer(void) {
     }];
     shelf_timer.tolerance = 0.025;
 }
-void myss_mac_history_shutdown(void) {
+void bloodsnap_mac_history_shutdown(void) {
     [shelf_timer invalidate];
     shelf_timer = nil;
     history_enabled = history_error = NO;
@@ -485,27 +485,27 @@ void myss_mac_history_shutdown(void) {
     [g_shelf_ctrl reload];
     capture_refresh_menu();
 }
-int32_t myss_mac_history_add(const uint8_t *image, uint64_t length) {
+int32_t bloodsnap_mac_history_add(const uint8_t *image, uint64_t length) {
     @autoreleasepool {
-        if (!capture_limit) return MYSS_MAC_OK;
-        if (!image || !length || length > MYSS_MAC_MAX_BUF_BYTES) return MYSS_MAC_ERR_INVALID_ARG;
-        if (length > 128*1024*1024) return MYSS_MAC_ERR_INVALID_ARG;
-        MyssCapture *item = [MyssCapture capture:[NSData dataWithBytes:image length:length] mappedPreview:nil owned:YES];
-        if (!item) return MYSS_MAC_ERR_FAILED;
+        if (!capture_limit) return BLOODSNAP_MAC_OK;
+        if (!image || !length || length > BLOODSNAP_MAC_MAX_BUF_BYTES) return BLOODSNAP_MAC_ERR_INVALID_ARG;
+        if (length > 128*1024*1024) return BLOODSNAP_MAC_ERR_INVALID_ARG;
+        BloodSnapCapture *item = [BloodSnapCapture capture:[NSData dataWithBytes:image length:length] mappedPreview:nil owned:YES];
+        if (!item) return BLOODSNAP_MAC_ERR_FAILED;
         [capture_history insertObject:item atIndex:0];
         [capture_shelf insertObject:item atIndex:0];
         capture_refresh();
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
-int32_t myss_mac_shelf_add_text(const uint8_t *text, uint64_t length) {
-    if (length > MYSS_MAC_MAX_TEXT_BYTES) return MYSS_MAC_ERR_INVALID_ARG;
+int32_t bloodsnap_mac_shelf_add_text(const uint8_t *text, uint64_t length) {
+    if (length > BLOODSNAP_MAC_MAX_TEXT_BYTES) return BLOODSNAP_MAC_ERR_INVALID_ARG;
     NSString *value = win_copy_utf8(text,length);
-    if (!value.length || !capture_shelf) return MYSS_MAC_ERR_INVALID_ARG;
-    MyssCapture *item = [MyssCapture new];
+    if (!value.length || !capture_shelf) return BLOODSNAP_MAC_ERR_INVALID_ARG;
+    BloodSnapCapture *item = [BloodSnapCapture new];
     item.text = value;
     item.title = value.length > 80 ? [[value substringWithRange:[value rangeOfComposedCharacterSequencesForRange:NSMakeRange(0,80)]] stringByAppendingString:@"…"] : value;
     [capture_shelf insertObject:item atIndex:0];
     capture_refresh();
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }

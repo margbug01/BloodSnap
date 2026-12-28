@@ -1,167 +1,185 @@
-namespace myss
+namespace bloodsnap
 
-priv fn make_event(kind: u32, p1: i64, p2: i64, p3: i64, p4: i64, payload: Vec<u8>) -> myss_mac.HostEvent {
-    myss_mac.HostEvent { kind, param1: p1, param2: p2, param3: p3, param4: p4, payload: payload.clone() }
+priv fn make_event(kind: u32, p1: i64, p2: i64, p3: i64, p4: i64, payload: Vec<u8>) -> bloodsnap_mac.HostEvent {
+    bloodsnap_mac.HostEvent { kind, param1: p1, param2: p2, param3: p3, param4: p4, payload: payload.clone() }
 }
 
 test "dispatch_event overlay copied/saved metadata advances sequence without duplicating native files" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-meta-test")
-        let path_bytes = std.bytes.of_str("/tmp/myss-meta-test/shot-1.png")
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-meta-test")
+        let path_bytes = std.bytes.of_str("/tmp/bloodsnap-meta-test/shot-1.png")
         dispatch_event(
             mut rt,
-            move make_event(myss_mac.EVENT_OVERLAY_COPIED_META, 800i64, 600i64, 100i64, 0i64, path_bytes),
+            move make_event(bloodsnap_mac.EVENT_OVERLAY_COPIED_META, 800i64, 600i64, 100i64, 0i64, path_bytes),
         )
         assert rt.next_capture_seq == 2u64
         dispatch_event(
             mut rt,
-            move make_event(myss_mac.EVENT_OVERLAY_SAVED_META, 800i64, 600i64, 100i64, 0i64, path_bytes),
+            move make_event(bloodsnap_mac.EVENT_OVERLAY_SAVED_META, 800i64, 600i64, 100i64, 0i64, path_bytes),
         )
         assert rt.running
     }
 }
 
 test "dispatch_event overlay async OCR done parses TSV lines and updates last_ocr_text" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-ocr-meta-test")
-        let tsv = std.bytes.of_str("LINE\t0.100000\t0.600000\t0.400000\t0.050000\tHello MySs\nBARCODE\tVNBarcodeSymbologyQR\thttps://example.com\n")
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-ocr-meta-test")
+        let tsv = std.bytes.of_str("LINE\t0.100000\t0.600000\t0.400000\t0.050000\tHello BloodSnap\nBARCODE\tVNBarcodeSymbologyQR\thttps://example.com\n")
         dispatch_event(
             mut rt,
-            move make_event(myss_mac.EVENT_OVERLAY_OCR_DONE, 640i64, 320i64, 100i64, 1i64, tsv),
+            move make_event(bloodsnap_mac.EVENT_OVERLAY_OCR_DONE, 640i64, 320i64, 100i64, 1i64, tsv),
         )
-        assert rt.last_ocr_text.contains("Hello MySs")
+        assert rt.last_ocr_text.contains("Hello BloodSnap")
         assert rt.running
     }
 }
 
 test "dispatch_event handles quit cleanly under Stub host" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-test")
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-test")
         assert rt.running
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_MENU_QUIT, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_QUIT, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.running
     }
 }
 
 test "dispatch_event overlay copy delegates storage to native host" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-test")
-        let buf = myss_core.pixel_buffer_blank(8u32, 6u32, myss_core.rgba(12u8, 34u8, 56u8, 255u8), 2.0)
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-test")
+        let buf = bloodsnap_core.pixel_buffer_blank(8u32, 6u32, bloodsnap_core.rgba(12u8, 34u8, 56u8, 255u8), 2.0)
         dispatch_event(
             mut rt,
-            move make_event(myss_mac.EVENT_OVERLAY_COPY, 8i64, 6i64, 200i64, 0i64, buf.data),
+            move make_event(bloodsnap_mac.EVENT_OVERLAY_COPY, 8i64, 6i64, 200i64, 0i64, buf.data),
         )
         assert rt.next_capture_seq == 2u64
-        assert !std.sys.Fs.exists("/tmp/myss-test/.cache/myss/history/shot-1.png")?
+        assert !std.sys.Fs.exists("/tmp/bloodsnap-test/.cache/bloodsnap/history/shot-1.png")?
     }
 }
 
 test "dispatch_event handles pin close, overlay cancel, and window close reclaim events" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-reclaim-test")
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_PIN_CLOSED, 1i64, 0i64, 0i64, 0i64, []))
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_OVERLAY_CANCEL, 0i64, 0i64, 0i64, 0i64, []))
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SETTINGS_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SHELF_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_HISTORY_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-reclaim-test")
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_PIN_CLOSED, 1i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_OVERLAY_CANCEL, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_SETTINGS_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_SHELF_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_HISTORY_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
         assert rt.running
     }
 }
 
 test "capture menu waits for a valid display and region before starting a live stream" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-region-test")
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-region-test")
         let display = std.bytes.of_str("42")
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_MENU_LONG_SHOT, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_LONG_SHOT, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.longshot_active
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_MENU_LONG_SHOT, -600i64, 52i64, 420i64, 660i64, display))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_LONG_SHOT, -600i64, 52i64, 420i64, 660i64, display))
         assert rt.longshot_active && rt.longshot_bounds.x == -600.0 && rt.longshot_bounds.y == 52.0
         assert rt.longshot_bounds.w == 420.0 && rt.longshot_bounds.h == 660.0
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_LONGSHOT_STOP, 0i64, 0i64, 0i64, 0i64, []))
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_MENU_RECORD_MP4, 0i64, 0i64, 0i64, 0i64, []))
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_MENU_RECORD_MP4, 0i64, 0i64, 12i64, 55i64, display))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_LONGSHOT_STOP, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_RECORD_MP4, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_RECORD_MP4, 0i64, 0i64, 12i64, 55i64, display))
         assert !rt.recording_active
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_MENU_RECORD_GIF, 30i64, 80i64, 360i64, 240i64, display))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_RECORD_GIF, 30i64, 80i64, 360i64, 240i64, display))
         assert rt.recording_active && rt.recording_kind is .Gif
     }
 }
 
 test "dispatch_event longshot auto/manual/stop lifecycle under Stub host" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-test")
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-test")
         rt.longshot_active = true
-        rt.longshot_ctx = .Some(myss_core.scroll_context_stitcher_new(4000u32))
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_LONGSHOT_AUTO, 0i64, 0i64, 0i64, 0i64, []))
+        rt.longshot_ctx = .Some(bloodsnap_core.scroll_context_stitcher_new(4000u32))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_LONGSHOT_AUTO, 0i64, 0i64, 0i64, 0i64, []))
         assert rt.longshot_auto_mode
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_LONGSHOT_MANUAL, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_LONGSHOT_MANUAL, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.longshot_auto_mode
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_LONGSHOT_STOP, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_LONGSHOT_STOP, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.longshot_active
         assert rt.longshot_ctx is .None
     }
 }
 
 test "dispatch_event SSE streaming chunks accumulate and strip thinking tags" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-test")
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-test")
         rt.active_stream_id = 7u64
-        rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
+        rt.sse_parser = bloodsnap_core.sse_parser_new(.OpenAIChat)
         let chunk = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"<think>x</think>世界\"}}]}\n\n")
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SSE_CHUNK, 7i64, 200i64, 0i64, 0i64, chunk))
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SSE_DONE, 7i64, 200i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_SSE_CHUNK, 7i64, 200i64, 0i64, 0i64, chunk))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_SSE_DONE, 7i64, 200i64, 0i64, 0i64, []))
         assert rt.active_stream_id == 0u64
-        assert myss_core.strip_thinking_tags(rt.sse_accumulated) == "世界"
+        assert bloodsnap_core.strip_thinking_tags(rt.sse_accumulated) == "世界"
         assert rt.sse_accumulated == "世界"
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_TRANSLATE_CLOSED, 1i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_TRANSLATE_CLOSED, 1i64, 0i64, 0i64, 0i64, []))
         assert rt.sse_accumulated.is_empty()
     }
 }
 
+test "BloodSnap loads legacy settings until a new configuration is saved" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/bloodsnap-upgrade"
+        let old = std.path.join(home, ".config/myss")
+        std.sys.Fs.make_dir_all(old)?
+        let cfg = bloodsnap_core.default_app_config()
+        cfg.history_limit = 27u32
+        let original = bloodsnap_core.encode_app_config(cfg)
+        let path = std.path.join(old, "config.json")
+        std.sys.Fs.write(path, std.bytes.of_str(original))?
+        assert load_or_default_config(home).history_limit == 27u32
+        cfg.history_limit = 29u32
+        assert save_config_file(home, cfg)
+        assert load_or_default_config(home).history_limit == 29u32
+        assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
 test "dispatch_event settings save merges dirty fields and persists JSON" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-settings-test")
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-settings-test")
         // flags=3 (auto_copy=true, login=true), fmt=1 (JPEG), lang=2 (En), quality=82
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SETTINGS_SAVED, 3i64, 1i64, 2i64, 82i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_SETTINGS_SAVED, 3i64, 1i64, 2i64, 82i64, []))
         assert rt.config.auto_copy_on_capture
         assert rt.config.default_capture_format is .Jpeg
         assert rt.config.interface_language is .En
         assert rt.config.jpeg_quality == 82u8
-        let reloaded = load_or_default_config("/tmp/myss-settings-test")
+        let reloaded = load_or_default_config("/tmp/bloodsnap-settings-test")
         assert reloaded.jpeg_quality == 82u8
         assert reloaded.interface_language is .En
     }
 }
 
 test "settings preserve old profiles and round trip thumbnail, OCR and translation fields" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-settings-form")
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-settings-form")
         let disk = rt.config.clone()
         disk.history_limit = 27u32
         disk.active_translation_profile_id = "ollama-local"
         assert save_config_file(rt.home, disk)
         let flags = 512i64 | (2i64 << 4i64) | (4i64 << 6i64)
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_SETTINGS_SAVED, flags, 1i64, 1i64, 75i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_SETTINGS_SAVED, flags, 1i64, 1i64, 75i64, []))
         let reloaded = load_or_default_config(rt.home)
         assert reloaded == rt.config
         assert !reloaded.auto_copy_on_capture
         assert reloaded.history_limit == 27u32
         assert reloaded.active_translation_profile_id == "ollama-local"
-        let prefs = myss_core.capture_preferences(reloaded)
+        let prefs = bloodsnap_core.capture_preferences(reloaded)
         assert !prefs.show_thumbnail && !prefs.markdown_tables
         assert prefs.ocr_mode == 2u8 && prefs.translation_target == 4u8
     }
 }
 
 test "dispatch_event permission menu, relaunch, and close events work under Stub host" {
-    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, myss_mac.MacHost.Stub } {
-        let rt = runtime_new("/tmp/myss-perm-test")
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-perm-test")
         assert ensure_permission(rt, .ScreenRecording)
         assert ensure_permission(rt, .Accessibility)
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_MENU_PERMISSIONS, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_PERMISSIONS, 0i64, 0i64, 0i64, 0i64, []))
         assert rt.running
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_PERMISSION_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_PERMISSION_CLOSED, 0i64, 0i64, 0i64, 0i64, []))
         assert rt.running
-        dispatch_event(mut rt, move make_event(myss_mac.EVENT_PERMISSION_RELAUNCH, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_PERMISSION_RELAUNCH, 0i64, 0i64, 0i64, 0i64, []))
         assert !rt.running
     }
 }
@@ -186,21 +204,21 @@ test "longshot replay self-test suite passes all 6 offline scenarios" {
 
 test "vision prep record round-trip adapts cold vs warm timeout" {
     provide { std.sys.MemFs } {
-        let home = "/tmp/myss-vision-prep"
+        let home = "/tmp/bloodsnap-vision-prep"
         assert load_vision_prep_record(home) is .None
         save_vision_prep_record(home, "24D81", 12345i64, .Accurate)
         let loaded = load_vision_prep_record(home)
         assert loaded is .Some(_)
-        let warm_ms = myss_core.vision_request_timeout_ms(loaded, "24D81", true)
-        let cold_ms = myss_core.vision_request_timeout_ms(loaded, "25A10", true)
-        assert warm_ms == myss_core.VISION_WORKER_WARM_TIMEOUT_MS
-        assert cold_ms == myss_core.VISION_WORKER_COLD_TIMEOUT_MS
+        let warm_ms = bloodsnap_core.vision_request_timeout_ms(loaded, "24D81", true)
+        let cold_ms = bloodsnap_core.vision_request_timeout_ms(loaded, "25A10", true)
+        assert warm_ms == bloodsnap_core.VISION_WORKER_WARM_TIMEOUT_MS
+        assert cold_ms == bloodsnap_core.VISION_WORKER_COLD_TIMEOUT_MS
     }
 }
 
 @target(os: "macos")
 test "end-to-end native self_test passes on macOS" {
-    provide { std.sys.Host, myss_mac.MacSys, myss_mac.MacHost.Live } {
+    provide { std.sys.Host, bloodsnap_mac.MacSys, bloodsnap_mac.MacHost.Live } {
         let code = run_self_test()
         assert code == 0u8
     }

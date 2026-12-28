@@ -1,4 +1,4 @@
-# MySs 0.1.0 验收记录
+# BloodSnap 0.1.0 验收记录
 
 在 Apple Silicon、macOS 26C91、Blood 0.0.25 上执行。下表将实际操作、合成输入和设备缺口分开。界面示例采用生成的样例文字，双栏译文用于展示排版。历史核对见 [ALIGNMENT.md](ALIGNMENT.md)。
 
@@ -56,13 +56,13 @@ Debug 和 Release 关闭结果缓存后各 114 项通过。`blood lint` 返回�
 BLOOD_NO_VERDICT_CACHE=1 blood test
 BLOOD_NO_VERDICT_CACHE=1 blood test --release
 bash scripts/layout.sh --check
-clang -std=c23 -fobjc-arc scripts/check-launcher.m -framework AppKit -o /tmp/myss-launcher
-/tmp/myss-launcher /tmp/myss-launcher.png
+clang -std=c23 -fobjc-arc scripts/check-launcher.m -framework AppKit -framework Carbon -o /tmp/bloodsnap-launcher
+/tmp/bloodsnap-launcher /tmp/bloodsnap-launcher.png
 python3 scripts/check-services.py
 bash scripts/check-overlay.sh
 for mode in --edit --library --pins --pin-transfer --codes --vision-memory; do bash scripts/check-overlay.sh "$mode"; done
-MYSS_CAPTURE_STRESS=100 bash scripts/check-overlay.sh --memory
-MYSS_TEST_8K=1 bash scripts/check-overlay.sh --edit
+BLOODSNAP_CAPTURE_STRESS=100 bash scripts/check-overlay.sh --memory
+BLOODSNAP_TEST_8K=1 bash scripts/check-overlay.sh --edit
 bash scripts/check-longshot.sh --memory
-MYSS_RECORDING_STRESS=1 MYSS_GIF_STRESS=1 bash scripts/check-recording.sh
+BLOODSNAP_RECORDING_STRESS=1 BLOODSNAP_GIF_STRESS=1 bash scripts/check-recording.sh
 ```

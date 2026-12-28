@@ -1,13 +1,13 @@
 #pragma once
 #import <ApplicationServices/ApplicationServices.h>
 
-static id myss_ax_attribute(AXUIElementRef element, CFStringRef key) {
+static id bloodsnap_ax_attribute(AXUIElementRef element, CFStringRef key) {
     CFTypeRef result = NULL;
     if (AXUIElementCopyAttributeValue(element, key, &result) != kAXErrorSuccess) return nil;
     return CFBridgingRelease(result);
 }
 
-static void myss_index_element(AXUIElementRef element, CGPoint origin, CGRect window, NSMutableOrderedSet *index) {
+static void bloodsnap_index_element(AXUIElementRef element, CGPoint origin, CGRect window, NSMutableOrderedSet *index) {
     if (CFGetTypeID(element) != AXUIElementGetTypeID()) return;
     AXUIElementSetMessagingTimeout(element, 0.04f);
     CFArrayRef values = NULL;
@@ -27,7 +27,7 @@ static void myss_index_element(AXUIElementRef element, CGPoint origin, CGRect wi
     }
 }
 
-static NSArray<NSValue *> *myss_ax_index(pid_t pid, CGPoint point, CGPoint origin, CGRect window, BOOL prefetch) {
+static NSArray<NSValue *> *bloodsnap_ax_index(pid_t pid, CGPoint point, CGPoint origin, CGRect window, BOOL prefetch) {
     if (!pid || !AXIsProcessTrusted()) return @[];
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     if (!app) return @[];
@@ -42,9 +42,9 @@ static NSArray<NSValue *> *myss_ax_index(pid_t pid, CGPoint point, CGPoint origi
     for (int depth = 0; current && depth < 10 && CACurrentMediaTime() < deadline; depth++) {
         AXUIElementRef element = (__bridge AXUIElementRef)current;
         if (CFGetTypeID(element) != AXUIElementGetTypeID()) break;
-        myss_index_element(element, origin, window, index);
+        bloodsnap_index_element(element, origin, window, index);
         if (prefetch && depth > 0 && depth <= 3) [parents addObject:current];
-        current = myss_ax_attribute(element, kAXParentAttribute);
+        current = bloodsnap_ax_attribute(element, kAXParentAttribute);
     }
     // Resolve the hit's ancestors before spending any remaining time on neighboring controls.
     for (id parent in parents) {
@@ -53,19 +53,19 @@ static NSArray<NSValue *> *myss_ax_index(pid_t pid, CGPoint point, CGPoint origi
         if (AXUIElementCopyAttributeValues((__bridge AXUIElementRef)parent, kAXChildrenAttribute, 0, 32, &children) != kAXErrorSuccess) continue;
         for (id child in CFBridgingRelease(children)) {
             if (CACurrentMediaTime() >= deadline) break;
-            myss_index_element((__bridge AXUIElementRef)child, origin, window, index);
+            bloodsnap_index_element((__bridge AXUIElementRef)child, origin, window, index);
         }
     }
     return index.array;
 }
 
-static NSArray<NSValue *> *myss_local_snaps(NSArray<NSValue *> *snaps, CGPoint origin) {
+static NSArray<NSValue *> *bloodsnap_local_snaps(NSArray<NSValue *> *snaps, CGPoint origin) {
     NSMutableArray *local = [NSMutableArray arrayWithCapacity:snaps.count];
     for (NSValue *v in snaps) [local addObject:[NSValue valueWithRect:NSOffsetRect(v.rectValue,-origin.x,-origin.y)]];
     return local;
 }
 
-static NSArray<NSValue *> *myss_snap_stack(NSArray<NSValue *> *index, NSPoint point, NSRect window) {
+static NSArray<NSValue *> *bloodsnap_snap_stack(NSArray<NSValue *> *index, NSPoint point, NSRect window) {
     NSMutableArray *stack = [NSMutableArray array];
     for (NSValue *item in index) if (NSPointInRect(point,item.rectValue)) [stack addObject:item];
     [stack sortUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
@@ -86,7 +86,7 @@ static NSArray<NSValue *> *myss_snap_stack(NSArray<NSValue *> *index, NSPoint po
 }
 
 // Require the same edge in neighboring scan lines so isolated text strokes do not become panels.
-static int myss_scan_edge(const uint8_t *center, int stride, int cross, int maxDistance) {
+static int bloodsnap_scan_edge(const uint8_t *center, int stride, int cross, int maxDistance) {
     for (int distance = 1; distance <= maxDistance; distance++) {
         int votes = 0;
         for (int j = -4; j <= 4; j += 2) {
@@ -100,7 +100,7 @@ static int myss_scan_edge(const uint8_t *center, int stride, int cross, int maxD
     return 0;
 }
 
-static CGRect myss_visual_target(CGImageRef image, CGFloat scale, CGPoint point, CGRect scope) {
+static CGRect bloodsnap_visual_target(CGImageRef image, CGFloat scale, CGPoint point, CGRect scope) {
     CGRect sample = CGRectIntersection(CGRectMake(floor(point.x)-480, floor(point.y)-360, 960, 720), scope);
     int w = floor(sample.size.width), h = floor(sample.size.height);
     int x = floor(point.x - sample.origin.x), y = floor(point.y - sample.origin.y);
@@ -116,8 +116,8 @@ static CGRect myss_visual_target(CGImageRef image, CGFloat scale, CGPoint point,
     CGContextDrawImage(ctx, CGRectMake(0,0,w,h), patch);
     CGImageRelease(patch);
     const uint8_t *center = (const uint8_t *)CGBitmapContextGetData(ctx) + (y*w+x)*4;
-    int left = myss_scan_edge(center,-4,w*4,x), right = myss_scan_edge(center,4,w*4,w-x-1);
-    int top = myss_scan_edge(center,-w*4,4,y), bottom = myss_scan_edge(center,w*4,4,h-y-1);
+    int left = bloodsnap_scan_edge(center,-4,w*4,x), right = bloodsnap_scan_edge(center,4,w*4,w-x-1);
+    int top = bloodsnap_scan_edge(center,-w*4,4,y), bottom = bloodsnap_scan_edge(center,w*4,4,h-y-1);
     CGContextRelease(ctx);
     if (!left || !right || !top || !bottom || left+right < 25 || top+bottom < 17) return CGRectZero;
     return CGRectMake(sample.origin.x+x-left+1, sample.origin.y+y-top+1, left+right-1, top+bottom-1);

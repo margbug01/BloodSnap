@@ -1,11 +1,13 @@
 /* macOS app shell, menu-bar status item, Carbon global hotkeys, thread-safe
  * event inbox ring buffer, token-handle byte-buffer store, ToastHUD, and
- * system helpers for MySs (ARC only).
+ * system helpers for BloodSnap (ARC only).
  */
 #include "bridge.h"
+#import "legacy_storage.h"
 
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import "capture_mark.h"
 #import "shortcuts.h"
 #import "update_check.h"
 #import <CoreGraphics/CoreGraphics.h>
@@ -27,7 +29,7 @@
 
 /* ---- Shared UTF-8 copy helper ---- */
 
-static NSString *myss_copy_utf8(const uint8_t *ptr, uint64_t len, uint64_t max_len, bool allow_empty) {
+static NSString *bloodsnap_copy_utf8(const uint8_t *ptr, uint64_t len, uint64_t max_len, bool allow_empty) {
     if (len == 0) {
         return allow_empty ? @"" : nil;
     }
@@ -40,7 +42,7 @@ static NSString *myss_copy_utf8(const uint8_t *ptr, uint64_t len, uint64_t max_l
     return [[NSString alloc] initWithBytes:ptr length:(NSUInteger)len encoding:NSUTF8StringEncoding];
 }
 
-static bool myss_has_ascii_iprefix(const uint8_t *ptr, size_t len, const char *prefix_lower, size_t plen) {
+static bool bloodsnap_has_ascii_iprefix(const uint8_t *ptr, size_t len, const char *prefix_lower, size_t plen) {
     if (len < plen) return false;
     for (size_t i = 0; i < plen; i++) {
         uint8_t b = ptr[i];
@@ -54,11 +56,11 @@ static bool myss_has_ascii_iprefix(const uint8_t *ptr, size_t len, const char *p
 
 /* ---- Version and environment probes ---- */
 
-uint32_t myss_mac_abi_version(void) {
+uint32_t bloodsnap_mac_abi_version(void) {
     return 1u;
 }
 
-double myss_mac_main_screen_scale(void) {
+double bloodsnap_mac_main_screen_scale(void) {
     @autoreleasepool {
         NSScreen *screen = [NSScreen mainScreen];
         if (screen == nil) {
@@ -69,11 +71,11 @@ double myss_mac_main_screen_scale(void) {
     }
 }
 
-int32_t myss_mac_has_screen_capture_permission(void) {
+int32_t bloodsnap_mac_has_screen_capture_permission(void) {
     return CGPreflightScreenCaptureAccess() ? 1 : 0;
 }
 
-int32_t myss_mac_has_tcc_cdhash(void) {
+int32_t bloodsnap_mac_has_tcc_cdhash(void) {
     @autoreleasepool {
         SecCodeRef code = NULL;
         SecStaticCodeRef static_code = NULL;
@@ -100,42 +102,42 @@ int32_t myss_mac_has_tcc_cdhash(void) {
 
 /* ---- Token-handle byte-buffer store ---- */
 
-#define MYSS_BUF_SLOT_CAP 256
-#define MYSS_BUF_MMAP_THRESHOLD ((size_t)262144u) /* 256 KiB */
+#define BLOODSNAP_BUF_SLOT_CAP 256
+#define BLOODSNAP_BUF_MMAP_THRESHOLD ((size_t)262144u) /* 256 KiB */
 
 typedef struct {
     uint64_t token;
     uint8_t *data;
     size_t len;
     bool is_mmap;
-} myss_buf_slot_t;
+} bloodsnap_buf_slot_t;
 
 static pthread_mutex_t g_buf_mu = PTHREAD_MUTEX_INITIALIZER;
-static myss_buf_slot_t g_buf_slots[MYSS_BUF_SLOT_CAP];
+static bloodsnap_buf_slot_t g_buf_slots[BLOODSNAP_BUF_SLOT_CAP];
 static uint64_t g_next_buf_token = 1u;
 
-int32_t myss_mac_buf_store_bytes(
+int32_t bloodsnap_mac_buf_store_bytes(
     const void *data,
     uint64_t len,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
     if (len == 0u) {
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
-    if (data == NULL || len > MYSS_MAC_MAX_BUF_BYTES || len > (uint64_t)SIZE_MAX) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (data == NULL || len > BLOODSNAP_MAC_MAX_BUF_BYTES || len > (uint64_t)SIZE_MAX) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
 
     size_t n = (size_t)len;
     bool is_mmap = false;
     uint8_t *copy = NULL;
-    if (n >= MYSS_BUF_MMAP_THRESHOLD) {
+    if (n >= BLOODSNAP_BUF_MMAP_THRESHOLD) {
         void *mapped = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (mapped != MAP_FAILED) {
             copy = (uint8_t *)mapped;
@@ -146,14 +148,14 @@ int32_t myss_mac_buf_store_bytes(
         copy = (uint8_t *)malloc(n);
     }
     if (copy == NULL) {
-        return MYSS_MAC_ERR_FAILED;
+        return BLOODSNAP_MAC_ERR_FAILED;
     }
     memcpy(copy, data, n);
 
     uint64_t tok = 0u;
     bool stored = false;
     pthread_mutex_lock(&g_buf_mu);
-    for (int i = 0; i < MYSS_BUF_SLOT_CAP; i++) {
+    for (int i = 0; i < BLOODSNAP_BUF_SLOT_CAP; i++) {
         if (g_buf_slots[i].token == 0u) {
             tok = g_next_buf_token++;
             if (g_next_buf_token == 0u) {
@@ -175,20 +177,20 @@ int32_t myss_mac_buf_store_bytes(
         } else {
             free(copy);
         }
-        return MYSS_MAC_ERR_FAILED;
+        return BLOODSNAP_MAC_ERR_FAILED;
     }
     *out_token = tok;
     *out_len = len;
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-uint64_t myss_mac_buf_copy(uint64_t token, uint8_t *out, uint64_t out_cap) {
+uint64_t bloodsnap_mac_buf_copy(uint64_t token, uint8_t *out, uint64_t out_cap) {
     if (token == 0u || out == NULL || out_cap == 0u) {
         return 0u;
     }
     uint64_t written = 0u;
     pthread_mutex_lock(&g_buf_mu);
-    for (int i = 0; i < MYSS_BUF_SLOT_CAP; i++) {
+    for (int i = 0; i < BLOODSNAP_BUF_SLOT_CAP; i++) {
         if (g_buf_slots[i].token == token) {
             if (g_buf_slots[i].data != NULL && (uint64_t)g_buf_slots[i].len <= out_cap) {
                 memcpy(out, g_buf_slots[i].data, g_buf_slots[i].len);
@@ -201,7 +203,7 @@ uint64_t myss_mac_buf_copy(uint64_t token, uint8_t *out, uint64_t out_cap) {
     return written;
 }
 
-void myss_mac_buf_free(uint64_t token) {
+void bloodsnap_mac_buf_free(uint64_t token) {
     if (token == 0u) {
         return;
     }
@@ -209,7 +211,7 @@ void myss_mac_buf_free(uint64_t token) {
     size_t to_len = 0;
     bool to_is_mmap = false;
     pthread_mutex_lock(&g_buf_mu);
-    for (int i = 0; i < MYSS_BUF_SLOT_CAP; i++) {
+    for (int i = 0; i < BLOODSNAP_BUF_SLOT_CAP; i++) {
         if (g_buf_slots[i].token == token) {
             to_free = g_buf_slots[i].data;
             to_len = g_buf_slots[i].len;
@@ -233,7 +235,7 @@ void myss_mac_buf_free(uint64_t token) {
 
 /* ---- Thread-safe event inbox ring buffer ---- */
 
-#define MYSS_EVENT_RING_CAP 256u
+#define BLOODSNAP_EVENT_RING_CAP 256u
 
 typedef struct {
     uint32_t kind;
@@ -243,15 +245,15 @@ typedef struct {
     int64_t param4;
     uint64_t token;
     uint64_t len;
-} myss_event_entry_t;
+} bloodsnap_event_entry_t;
 
 static pthread_mutex_t g_event_mu = PTHREAD_MUTEX_INITIALIZER;
-static myss_event_entry_t g_event_ring[MYSS_EVENT_RING_CAP];
+static bloodsnap_event_entry_t g_event_ring[BLOODSNAP_EVENT_RING_CAP];
 static uint32_t g_event_head = 0u;
 static uint32_t g_event_count = 0u;
 static atomic_bool g_app_wake_pending = false;
 
-static void myss_wake_app_runloop(void) {
+static void bloodsnap_wake_app_runloop(void) {
     if (NSApp == nil) return;
     bool expected = false;
     if (!atomic_compare_exchange_strong(&g_app_wake_pending, &expected, true)) {
@@ -273,14 +275,14 @@ static void myss_wake_app_runloop(void) {
     }
 }
 
-static bool myss_event_has_pending(void) {
+static bool bloodsnap_event_has_pending(void) {
     pthread_mutex_lock(&g_event_mu);
     bool non_empty = (g_event_count > 0u);
     pthread_mutex_unlock(&g_event_mu);
     return non_empty;
 }
 
-int32_t myss_mac_event_push(
+int32_t bloodsnap_mac_event_push(
     uint32_t kind,
     int64_t param1,
     int64_t param2,
@@ -289,17 +291,17 @@ int32_t myss_mac_event_push(
     uint64_t token,
     uint64_t len
 ) {
-    if (kind == MYSS_EVENT_NONE) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (kind == BLOODSNAP_EVENT_NONE) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     uint64_t dropped_token = 0u;
     pthread_mutex_lock(&g_event_mu);
-    if (g_event_count == MYSS_EVENT_RING_CAP) {
+    if (g_event_count == BLOODSNAP_EVENT_RING_CAP) {
         dropped_token = g_event_ring[g_event_head].token;
-        g_event_head = (g_event_head + 1u) % MYSS_EVENT_RING_CAP;
+        g_event_head = (g_event_head + 1u) % BLOODSNAP_EVENT_RING_CAP;
         g_event_count--;
     }
-    uint32_t tail = (g_event_head + g_event_count) % MYSS_EVENT_RING_CAP;
+    uint32_t tail = (g_event_head + g_event_count) % BLOODSNAP_EVENT_RING_CAP;
     g_event_ring[tail].kind = kind;
     g_event_ring[tail].param1 = param1;
     g_event_ring[tail].param2 = param2;
@@ -311,13 +313,13 @@ int32_t myss_mac_event_push(
     pthread_mutex_unlock(&g_event_mu);
 
     if (dropped_token != 0u) {
-        myss_mac_buf_free(dropped_token);
+        bloodsnap_mac_buf_free(dropped_token);
     }
-    myss_wake_app_runloop();
-    return MYSS_MAC_OK;
+    bloodsnap_wake_app_runloop();
+    return BLOODSNAP_MAC_OK;
 }
 
-int32_t myss_mac_event_push_bytes(
+int32_t bloodsnap_mac_event_push_bytes(
     uint32_t kind,
     int64_t param1,
     int64_t param2,
@@ -326,25 +328,25 @@ int32_t myss_mac_event_push_bytes(
     const uint8_t *payload,
     uint64_t payload_len
 ) {
-    if (kind == MYSS_EVENT_NONE) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (kind == BLOODSNAP_EVENT_NONE) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     uint64_t tok = 0u;
     uint64_t out_len = 0u;
     if (payload_len > 0u) {
-        int32_t rc = myss_mac_buf_store_bytes(payload, payload_len, &tok, &out_len);
-        if (rc != MYSS_MAC_OK) {
+        int32_t rc = bloodsnap_mac_buf_store_bytes(payload, payload_len, &tok, &out_len);
+        if (rc != BLOODSNAP_MAC_OK) {
             return rc;
         }
     }
-    int32_t rc = myss_mac_event_push(kind, param1, param2, param3, param4, tok, out_len);
-    if (rc != MYSS_MAC_OK && tok != 0u) {
-        myss_mac_buf_free(tok);
+    int32_t rc = bloodsnap_mac_event_push(kind, param1, param2, param3, param4, tok, out_len);
+    if (rc != BLOODSNAP_MAC_OK && tok != 0u) {
+        bloodsnap_mac_buf_free(tok);
     }
     return rc;
 }
 
-int32_t myss_mac_poll_event(
+int32_t bloodsnap_mac_poll_event(
     uint32_t *out_kind,
     int64_t *out_param1,
     int64_t *out_param2,
@@ -355,9 +357,9 @@ int32_t myss_mac_poll_event(
 ) {
     if (out_kind == NULL || out_param1 == NULL || out_param2 == NULL ||
         out_param3 == NULL || out_param4 == NULL || out_token == NULL || out_len == NULL) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
-    *out_kind = MYSS_EVENT_NONE;
+    *out_kind = BLOODSNAP_EVENT_NONE;
     *out_param1 = 0;
     *out_param2 = 0;
     *out_param3 = 0;
@@ -368,8 +370,8 @@ int32_t myss_mac_poll_event(
     int32_t has = 0;
     pthread_mutex_lock(&g_event_mu);
     if (g_event_count > 0u) {
-        myss_event_entry_t ev = g_event_ring[g_event_head];
-        g_event_head = (g_event_head + 1u) % MYSS_EVENT_RING_CAP;
+        bloodsnap_event_entry_t ev = g_event_ring[g_event_head];
+        g_event_head = (g_event_head + 1u) % BLOODSNAP_EVENT_RING_CAP;
         g_event_count--;
         *out_kind = ev.kind;
         *out_param1 = ev.param1;
@@ -384,12 +386,12 @@ int32_t myss_mac_poll_event(
     return has;
 }
 
-void myss_mac_event_clear(void) {
-    uint64_t tokens[MYSS_EVENT_RING_CAP];
+void bloodsnap_mac_event_clear(void) {
+    uint64_t tokens[BLOODSNAP_EVENT_RING_CAP];
     uint32_t n_tok = 0u;
     pthread_mutex_lock(&g_event_mu);
     for (uint32_t i = 0u; i < g_event_count; i++) {
-        uint32_t idx = (g_event_head + i) % MYSS_EVENT_RING_CAP;
+        uint32_t idx = (g_event_head + i) % BLOODSNAP_EVENT_RING_CAP;
         if (g_event_ring[idx].token != 0u) {
             tokens[n_tok++] = g_event_ring[idx].token;
         }
@@ -399,7 +401,7 @@ void myss_mac_event_clear(void) {
     pthread_mutex_unlock(&g_event_mu);
 
     for (uint32_t i = 0u; i < n_tok; i++) {
-        myss_mac_buf_free(tokens[i]);
+        bloodsnap_mac_buf_free(tokens[i]);
     }
 }
 
@@ -407,7 +409,7 @@ void myss_mac_event_clear(void) {
 
 #import "capture_session.h"
 
-@interface MyssCountdown : NSView
+@interface BloodSnapCountdown : NSView
 @property (strong) NSPanel *panel;
 @property (strong) NSTimer *timer;
 @property (strong) id localMonitor;
@@ -416,7 +418,7 @@ void myss_mac_event_clear(void) {
 @property NSInteger seconds;
 @end
 
-@implementation MyssCountdown
+@implementation BloodSnapCountdown
 - (BOOL)isFlipped { return YES; }
 - (void)cancel {
     [_timer invalidate];
@@ -434,7 +436,7 @@ void myss_mac_event_clear(void) {
     [self cancel];
     [CATransaction flush];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_AREA, 0, 0, 0, 0, 0, 0);
+        bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_CAPTURE_AREA, 0, 0, 0, 0, 0, 0);
     });
 }
 - (void)rightMouseDown:(__unused NSEvent *)event { [self cancel]; }
@@ -470,7 +472,7 @@ void myss_mac_event_clear(void) {
 }
 - (void)start:(NSInteger)seconds {
     [self cancel];
-    myss_mac_overlay_close();
+    bloodsnap_mac_overlay_close();
     _seconds = seconds;
     _deadline = CACurrentMediaTime() + seconds;
     NSRect vf = NSScreen.mainScreen.visibleFrame;
@@ -485,7 +487,7 @@ void myss_mac_event_clear(void) {
     _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
     _panel.contentView = self;
     [_panel orderFrontRegardless];
-    __weak MyssCountdown *weakSelf = self;
+    __weak BloodSnapCountdown *weakSelf = self;
     _localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
         if (e.keyCode != 53) return e;
         [weakSelf cancel];
@@ -495,7 +497,7 @@ void myss_mac_event_clear(void) {
         if (e.keyCode == 53) [weakSelf cancel];
     }];
     _timer = [NSTimer timerWithTimeInterval:1.0/30 repeats:YES block:^(__unused NSTimer *timer) {
-        MyssCountdown *view = weakSelf;
+        BloodSnapCountdown *view = weakSelf;
         if (CACurrentMediaTime() >= view.deadline) [view fire];
         else view.needsDisplay = YES;
     }];
@@ -503,9 +505,9 @@ void myss_mac_event_clear(void) {
 }
 @end
 
-@interface MyssStatusMenuTarget : NSObject <NSMenuDelegate>
+@interface BloodSnapStatusMenuTarget : NSObject <NSMenuDelegate>
 @property (weak) NSMenuItem *restorePins;
-@property (strong) MyssCountdown *countdown;
+@property (strong) BloodSnapCountdown *countdown;
 - (void)onCaptureArea:(id)sender;
 - (void)onCaptureFull:(id)sender;
 - (void)onLongShot:(id)sender;
@@ -515,137 +517,146 @@ void myss_mac_event_clear(void) {
 @end
 
 #import "launcher.h"
-@implementation MyssStatusMenuTarget
-- (void)onLauncher:(id)sender { myss_launcher_show(self); }
+@implementation BloodSnapStatusMenuTarget
+- (void)onLauncher:(id)sender { bloodsnap_launcher_show(self); }
 - (void)menuNeedsUpdate:(__unused NSMenu *)menu {
-    self.restorePins.hidden=!myss_has_click_through_pins();
-    self.restorePins.title=myss_ui(@"恢复贴图交互",@"恢復貼圖互動",@"Turn Off Click Through for Pins");
+    self.restorePins.hidden=!bloodsnap_has_click_through_pins();
+    self.restorePins.title=bloodsnap_ui(@"恢复贴图交互",@"恢復貼圖互動",@"Turn Off Click Through for Pins");
 }
-- (void)restorePins:(__unused id)sender { myss_restore_pin_interaction(); }
+- (void)restorePins:(__unused id)sender { bloodsnap_restore_pin_interaction(); }
 - (void)onDelay:(NSMenuItem *)sender {
-    if (!_countdown) _countdown = [[MyssCountdown alloc] initWithFrame:NSMakeRect(0,0,250,44)];
+    if (!_countdown) _countdown = [[BloodSnapCountdown alloc] initWithFrame:NSMakeRect(0,0,250,44)];
     if (_countdown.panel && (!sender || sender.tag == 3)) [_countdown cancel];
     else [_countdown start:sender.tag ?: 3];
 }
 - (void)onRepeat:(__unused id)sender {
     [_countdown cancel];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ myss_repeat_last_capture(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ bloodsnap_repeat_last_capture(); });
 }
 - (void)onCaptureArea:(__unused id)sender {
     [_countdown cancel];
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_AREA, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_CAPTURE_AREA, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onCaptureFull:(__unused id)sender {
     [_countdown cancel];
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_FULL, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_CAPTURE_FULL, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onLongShot:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_LONG_SHOT, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_LONG_SHOT, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onPinClipboard:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_PIN_CLIPBOARD, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_PIN_CLIPBOARD, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onCaptureOcr:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_OCR, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_CAPTURE_OCR, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onSystemAudio:(NSMenuItem *)sender {
     BOOL enabled=sender.state!=NSControlStateValueOn;
-    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"MySs.systemAudio"];
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"BloodSnap.systemAudio"];
     sender.state=enabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
-- (void)onRecoverRecording:(id)sender { myss_mac_rec_recover(); }
+- (void)onRecoverRecording:(id)sender { bloodsnap_mac_rec_recover(); }
 - (void)onRecordMic:(NSMenuItem *)sender {
     sender.state = sender.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
-    [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:@"MySs.mic"];
+    [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:@"BloodSnap.mic"];
 }
 - (void)onRecordMp4:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_RECORD_MP4, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_RECORD_MP4, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onRecordGif:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_RECORD_GIF, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_RECORD_GIF, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onTranslate:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_TRANSLATE, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_TRANSLATE, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onCollage:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_COLLAGE, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_COLLAGE, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onShelf:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_SHELF, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_SHELF, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onHistory:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_HISTORY, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_HISTORY, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onSettings:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_SETTINGS, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_SETTINGS, 0, 0, 0, 0, 0u, 0u);
 }
 - (void)onPermissions:(__unused id)sender {
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_PERMISSIONS, 0, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_PERMISSIONS, 0, 0, 0, 0, 0u, 0u);
 }
-- (void)onCheckUpdate:(__unused id)sender { myss_check_update(); }
-- (void)onTranslateImage:(__unused id)sender { myss_mac_event_push(MYSS_EVENT_HOTKEY,10,0,0,0,0,0); }
-- (void)onReplaceSelection:(__unused id)sender { myss_mac_event_push(MYSS_EVENT_SELECTION_ACTION,4,0,0,0,0,0); }
+- (void)onCheckUpdate:(__unused id)sender { bloodsnap_check_update(); }
+- (void)onTranslateImage:(__unused id)sender { bloodsnap_mac_event_push(BLOODSNAP_EVENT_HOTKEY,10,0,0,0,0,0); }
+- (void)onReplaceSelection:(__unused id)sender { bloodsnap_mac_event_push(BLOODSNAP_EVENT_SELECTION_ACTION,4,0,0,0,0,0); }
 - (void)onQuit:(__unused id)sender {
-    myss_mac_longshot_shutdown();
-    (void)myss_mac_event_push(MYSS_EVENT_MENU_QUIT, 0, 0, 0, 0, 0u, 0u);
+    bloodsnap_mac_longshot_shutdown();
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_QUIT, 0, 0, 0, 0, 0u, 0u);
 }
 @end
 
 static BOOL g_app_initialized = NO;
 static NSArray<NSMenuItem *> *g_shortcuts;
 static NSStatusItem *g_status_item = nil;
-void myss_sync_menu_keys(void) {
+void bloodsnap_sync_menu_keys(void) {
     if (!g_status_item.menu) return;
     NSArray *selectors=@[@"onCaptureArea:",@"onCaptureFull:",@"onLongShot:",@"onRepeat:",@"onPinClipboard:",@"onCaptureOcr:",@"onRecordMp4:",@"onRecordMic:",@"onRecordGif:",@"onTranslate:",@"onTranslateImage:",@"onReplaceSelection:",@"onCollage:",@"onShelf:",@"onHistory:",@"onPermissions:",@"onSettings:",@"onCheckUpdate:",@"onQuit:"];
-    NSArray *titles=[myss_ui(@"区域截图|截取当前全屏|滚动长截图|重截上次选区|贴图剪贴板|截图识字|录屏 MP4|MP4 录制麦克风|录屏 GIF|划词翻译|截图翻译|原地翻译选中文字|拼图工作室|暂存架|截图历史|权限引导…|设置…|检查更新|退出 MySs",@"區域截圖|擷取目前全螢幕|捲動長截圖|重截上次選區|剪貼簿貼圖|截圖辨識|錄製 MP4|MP4 錄製麥克風|錄製 GIF|劃詞翻譯|截圖翻譯|原地翻譯選取文字|拼圖工作室|暫存架|截圖記錄|權限引導…|設定…|檢查更新|結束 MySs",@"Capture Area|Capture Screen|Scrolling Capture|Repeat Last Selection|Pin Clipboard|Recognize Text|Record MP4|Record Microphone in MP4|Record GIF|Translate Selection|Translate Screenshot|Replace Selection|Collage Studio|Shelf|Capture History|Permissions…|Settings…|Check for Updates|Quit MySs") componentsSeparatedByString:@"|"];
+    NSArray *titles=[bloodsnap_ui(@"区域截图|截取当前全屏|滚动长截图|重截上次选区|贴图剪贴板|截图识字|录屏 MP4|MP4 录制麦克风|录屏 GIF|划词翻译|截图翻译|原地翻译选中文字|拼图工作室|暂存架|截图历史|权限引导…|设置…|检查更新|退出 BloodSnap",@"區域截圖|擷取目前全螢幕|捲動長截圖|重截上次選區|剪貼簿貼圖|截圖辨識|錄製 MP4|MP4 錄製麥克風|錄製 GIF|劃詞翻譯|截圖翻譯|原地翻譯選取文字|拼圖工作室|暫存架|截圖記錄|權限引導…|設定…|檢查更新|結束 BloodSnap",@"Capture Area|Capture Screen|Scrolling Capture|Repeat Last Selection|Pin Clipboard|Recognize Text|Record MP4|Record Microphone in MP4|Record GIF|Translate Selection|Translate Screenshot|Replace Selection|Collage Studio|Shelf|Capture History|Permissions…|Settings…|Check for Updates|Quit BloodSnap") componentsSeparatedByString:@"|"];
     for (NSMenuItem *item in g_status_item.menu.itemArray) {
         if (item.action) {
             NSUInteger i=[selectors indexOfObject:NSStringFromSelector(item.action)];
             if (i<titles.count) item.title=titles[i];
-            if (item.action==@selector(onLauncher:)) item.title=myss_ui(@"快捷操作…",@"快速操作…",@"Quick Actions…");
-            if (item.action==@selector(onSystemAudio:)) item.title=myss_ui(@"MP4 录制系统声音",@"MP4 錄製系統聲音",@"Record System Audio in MP4");
-            if (item.action==@selector(onRecoverRecording:)) item.title=myss_ui(@"恢复录屏…",@"復原錄影…",@"Recover Recording…");
+            if (item.action==@selector(onLauncher:)) item.title=bloodsnap_ui(@"快捷操作…",@"快速操作…",@"Quick Actions…");
+            if (item.action==@selector(onSystemAudio:)) item.title=bloodsnap_ui(@"MP4 录制系统声音",@"MP4 錄製系統聲音",@"Record System Audio in MP4");
+            if (item.action==@selector(onRecoverRecording:)) item.title=bloodsnap_ui(@"恢复录屏…",@"復原錄影…",@"Recover Recording…");
         }
         if (item.submenu.numberOfItems && [item.submenu itemAtIndex:0].action==@selector(onDelay:)) {
-            item.title=myss_ui(@"延时截图",@"延時截圖",@"Delayed Capture");
-            for (NSMenuItem *preset in item.submenu.itemArray) preset.title=[NSString stringWithFormat:@"%ld %@",preset.tag,myss_ui(@"秒后截图",@"秒後截圖",@"seconds")];
+            item.title=bloodsnap_ui(@"延时截图",@"延時截圖",@"Delayed Capture");
+            for (NSMenuItem *preset in item.submenu.itemArray) preset.title=[NSString stringWithFormat:@"%ld %@",preset.tag,bloodsnap_ui(@"秒后截图",@"秒後截圖",@"seconds")];
         }
     }
-    NSArray<NSNumber *> *keys=myss_saved_keys();
+    NSArray<NSNumber *> *keys=bloodsnap_saved_keys();
     for (NSUInteger i=0;i<g_shortcuts.count;i++) {
         unsigned key=keys[i].unsignedIntValue;
-        g_shortcuts[i].keyEquivalent=myss_key_name(key&255).lowercaseString;
-        g_shortcuts[i].keyEquivalentModifierMask=myss_modifiers(key);
+        g_shortcuts[i].keyEquivalent=bloodsnap_key_name(key&255).lowercaseString;
+        g_shortcuts[i].keyEquivalentModifierMask=bloodsnap_modifiers(key);
     }
 }
-static MyssStatusMenuTarget *g_menu_target = nil;
+static BloodSnapStatusMenuTarget *g_menu_target = nil;
 
-static void myss_init_app_on_main(void) {
+static void bloodsnap_init_app_on_main(void) {
     if (g_app_initialized) {
         return;
     }
+    bloodsnap_register_legacy_defaults(NSUserDefaults.standardUserDefaults);
     NSApplication *app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
     if (!app.isRunning) {
         [app finishLaunching];
     }
 
-    g_menu_target = [[MyssStatusMenuTarget alloc] init];
+    g_menu_target = [[BloodSnapStatusMenuTarget alloc] init];
     g_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     if (g_status_item != nil && g_status_item.button != nil) {
-        NSImage *img = [NSImage imageWithSystemSymbolName:@"viewfinder.circle"
-                                 accessibilityDescription:@"MySs"];
+        NSImage *img = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+            CGContextRef c = NSGraphicsContext.currentContext.CGContext;
+            CGContextSaveGState(c);
+            CGContextTranslateCTM(c, NSMidX(rect), NSMidY(rect));
+            CGContextScaleCTM(c, rect.size.width / 640., rect.size.height / 640.);
+            bloodsnap_draw_capture_mark(c, true, true);
+            CGContextRestoreGState(c);
+            return YES;
+        }];
+        img.accessibilityDescription = @"BloodSnap";
         if (img != nil) {
             img.template = YES;
             g_status_item.button.image = img;
-            g_status_item.button.toolTip = @"MySs";
+            g_status_item.button.toolTip = @"BloodSnap";
         } else {
-            g_status_item.button.title = @"MySs";
+            g_status_item.button.title = @"BloodSnap";
         }
 
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"MySs"];
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BloodSnap"];
         menu.autoenablesItems = NO;
-        NSMenuItem *launcher=[menu addItemWithTitle:@"MySs" action:@selector(onLauncher:) keyEquivalent:@""];
+        NSMenuItem *launcher=[menu addItemWithTitle:@"BloodSnap" action:@selector(onLauncher:) keyEquivalent:@""];
         launcher.image=[NSImage imageWithSystemSymbolName:@"square.grid.2x2" accessibilityDescription:nil];
         launcher.target=g_menu_target;
         [menu addItem:NSMenuItem.separatorItem];
@@ -711,13 +722,13 @@ static void myss_init_app_on_main(void) {
                                                    keyEquivalent:@""];
         itRecMp4.target = g_menu_target;
         [menu addItem:itRecMp4];
-        NSMenuItem *mic = [menu addItemWithTitle:myss_ui(@"MP4 录制麦克风", @"MP4 錄製麥克風", @"Record microphone in MP4") action:@selector(onRecordMic:) keyEquivalent:@""];
+        NSMenuItem *mic = [menu addItemWithTitle:bloodsnap_ui(@"MP4 录制麦克风", @"MP4 錄製麥克風", @"Record microphone in MP4") action:@selector(onRecordMic:) keyEquivalent:@""];
         mic.target = g_menu_target;
-        NSMenuItem *audio=[menu addItemWithTitle:myss_ui(@"MP4 录制系统声音",@"MP4 錄製系統聲音",@"Record System Audio in MP4") action:@selector(onSystemAudio:) keyEquivalent:@""];
+        NSMenuItem *audio=[menu addItemWithTitle:bloodsnap_ui(@"MP4 录制系统声音",@"MP4 錄製系統聲音",@"Record System Audio in MP4") action:@selector(onSystemAudio:) keyEquivalent:@""];
         audio.target=g_menu_target;
-        audio.state=[NSUserDefaults.standardUserDefaults boolForKey:@"MySs.systemAudio"] ? NSControlStateValueOn : NSControlStateValueOff;
-        [menu addItemWithTitle:myss_ui(@"恢复录屏…",@"復原錄影…",@"Recover Recording…") action:@selector(onRecoverRecording:) keyEquivalent:@""].target=g_menu_target;
-        mic.state = [NSUserDefaults.standardUserDefaults boolForKey:@"MySs.mic"] ? NSControlStateValueOn : NSControlStateValueOff;
+        audio.state=[NSUserDefaults.standardUserDefaults boolForKey:@"BloodSnap.systemAudio"] ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItemWithTitle:bloodsnap_ui(@"恢复录屏…",@"復原錄影…",@"Recover Recording…") action:@selector(onRecoverRecording:) keyEquivalent:@""].target=g_menu_target;
+        mic.state = [NSUserDefaults.standardUserDefaults boolForKey:@"BloodSnap.mic"] ? NSControlStateValueOn : NSControlStateValueOff;
 
         NSMenuItem *itRecGif = [[NSMenuItem alloc] initWithTitle:@"录屏 GIF"
                                                           action:@selector(onRecordGif:)
@@ -752,7 +763,7 @@ static void myss_init_app_on_main(void) {
                                                            action:@selector(onHistory:)
                                                     keyEquivalent:@""];
         itHistory.target = g_menu_target;
-        myss_mac_history_menu(menu);
+        bloodsnap_mac_history_menu(menu);
         [menu addItem:itHistory];
 
         [menu addItem:[NSMenuItem separatorItem]];
@@ -777,7 +788,7 @@ static void myss_init_app_on_main(void) {
 
         [menu addItem:[NSMenuItem separatorItem]];
 
-        NSMenuItem *itQuit = [[NSMenuItem alloc] initWithTitle:@"退出 MySs"
+        NSMenuItem *itQuit = [[NSMenuItem alloc] initWithTitle:@"退出 BloodSnap"
                                                         action:@selector(onQuit:)
                                                  keyEquivalent:@"q"];
         itQuit.target = g_menu_target;
@@ -785,33 +796,33 @@ static void myss_init_app_on_main(void) {
 
         g_status_item.menu = menu;
         g_shortcuts=@[itArea,itFull,itLong,itPin,itOcr,itRecMp4,itTrans,itShelf,[presets itemAtIndex:0],translateImage,replace];
-        myss_sync_menu_keys();
-        NSArray<NSNumber *> *keys=myss_saved_keys();
+        bloodsnap_sync_menu_keys();
+        NSArray<NSNumber *> *keys=bloodsnap_saved_keys();
         for (unsigned i=0;i<keys.count;i++) {
             unsigned key=keys[i].unsignedIntValue;
-            if (myss_mac_register_hotkey(i+1,key&255,key&~255u)!=MYSS_MAC_OK)
-                myss_notice([myss_ui(@"快捷键已占用 ",@"快速鍵已佔用 ",@"Shortcut unavailable · ") stringByAppendingString:myss_shortcut_title(key)]);
+            if (bloodsnap_mac_register_hotkey(i+1,key&255,key&~255u)!=BLOODSNAP_MAC_OK)
+                bloodsnap_notice([bloodsnap_ui(@"快捷键已占用 ",@"快速鍵已佔用 ",@"Shortcut unavailable · ") stringByAppendingString:bloodsnap_shortcut_title(key)]);
         }
     }
     g_app_initialized = YES;
 }
 
-int32_t myss_mac_app_init(void) {
+int32_t bloodsnap_mac_app_init(void) {
     @autoreleasepool {
         if ([NSThread isMainThread]) {
-            myss_init_app_on_main();
+            bloodsnap_init_app_on_main();
         } else {
             dispatch_sync(dispatch_get_main_queue(), ^{
                 @autoreleasepool {
-                    myss_init_app_on_main();
+                    bloodsnap_init_app_on_main();
                 }
             });
         }
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-static bool myss_event_is_motion_only(NSEvent *e) {
+static bool bloodsnap_event_is_motion_only(NSEvent *e) {
     if (e == nil) {
         return true;
     }
@@ -819,14 +830,14 @@ static bool myss_event_is_motion_only(NSEvent *e) {
     return (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged);
 }
 
-int32_t myss_mac_pump_events(uint32_t timeout_ms) {
+int32_t bloodsnap_mac_pump_events(uint32_t timeout_ms) {
     @autoreleasepool {
         if (![NSThread isMainThread] || NSApp == nil) {
-            return MYSS_MAC_ERR_NO_APP;
+            return BLOODSNAP_MAC_ERR_NO_APP;
         }
         int32_t pumped = 0;
         bool needs_window_update = false;
-        NSDate *deadline = (timeout_ms == 0u || myss_event_has_pending())
+        NSDate *deadline = (timeout_ms == 0u || bloodsnap_event_has_pending())
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:((double)timeout_ms / 1000.0)];
 
@@ -838,7 +849,7 @@ int32_t myss_mac_pump_events(uint32_t timeout_ms) {
             if (ev.type == NSEventTypeApplicationDefined && ev.subtype == 0x4D59) {
                 atomic_store(&g_app_wake_pending, false);
             } else {
-                if (!myss_event_is_motion_only(ev)) {
+                if (!bloodsnap_event_is_motion_only(ev)) {
                     needs_window_update = true;
                 }
                 [NSApp sendEvent:ev];
@@ -855,7 +866,7 @@ int32_t myss_mac_pump_events(uint32_t timeout_ms) {
                 if (more.type == NSEventTypeApplicationDefined && more.subtype == 0x4D59) {
                     atomic_store(&g_app_wake_pending, false);
                 } else {
-                    if (!myss_event_is_motion_only(more)) {
+                    if (!bloodsnap_event_is_motion_only(more)) {
                         needs_window_update = true;
                     }
                     [NSApp sendEvent:more];
@@ -872,18 +883,18 @@ int32_t myss_mac_pump_events(uint32_t timeout_ms) {
 
 /* ---- Carbon Global Hotkeys ---- */
 
-#define MYSS_HOTKEY_SIG ((OSType)0x4D595353u) /* 'MYSS' */
-#define MYSS_HOTKEY_CAP 64
+#define BLOODSNAP_HOTKEY_SIG ((OSType)0x42534E50u) /* 'BSNP' */
+#define BLOODSNAP_HOTKEY_CAP 64
 
 typedef struct {
     uint32_t id;
     EventHotKeyRef ref;
-} myss_hotkey_slot_t;
+} bloodsnap_hotkey_slot_t;
 
 static EventHandlerRef g_hotkey_handler = NULL;
-static myss_hotkey_slot_t g_hotkeys[MYSS_HOTKEY_CAP];
+static bloodsnap_hotkey_slot_t g_hotkeys[BLOODSNAP_HOTKEY_CAP];
 
-static OSStatus myss_carbon_hotkey_cb(
+static OSStatus bloodsnap_carbon_hotkey_cb(
     EventHandlerCallRef next_handler,
     EventRef event,
     void *user_data
@@ -904,7 +915,7 @@ static OSStatus myss_carbon_hotkey_cb(
         NULL,
         &hk_id
     );
-    if (st != noErr || hk_id.signature != MYSS_HOTKEY_SIG) {
+    if (st != noErr || hk_id.signature != BLOODSNAP_HOTKEY_SIG) {
         return eventNotHandledErr;
     }
     if (hk_id.id == 11) {
@@ -916,11 +927,11 @@ static OSStatus myss_carbon_hotkey_cb(
         return noErr;
     }
     if (hk_id.id == 1 || hk_id.id == 2 || hk_id.id == 5) [g_menu_target.countdown cancel];
-    (void)myss_mac_event_push(MYSS_EVENT_HOTKEY, (int64_t)hk_id.id, 0, 0, 0, 0u, 0u);
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_HOTKEY, (int64_t)hk_id.id, 0, 0, 0, 0u, 0u);
     return noErr;
 }
 
-static bool myss_ensure_hotkey_handler_on_main(void) {
+static bool bloodsnap_ensure_hotkey_handler_on_main(void) {
     if (g_hotkey_handler != NULL) {
         return true;
     }
@@ -929,7 +940,7 @@ static bool myss_ensure_hotkey_handler_on_main(void) {
     spec.eventKind = kEventHotKeyPressed;
     OSStatus st = InstallEventHandler(
         GetApplicationEventTarget(),
-        myss_carbon_hotkey_cb,
+        bloodsnap_carbon_hotkey_cb,
         1,
         &spec,
         NULL,
@@ -938,15 +949,15 @@ static bool myss_ensure_hotkey_handler_on_main(void) {
     return st == noErr && g_hotkey_handler != NULL;
 }
 
-static int32_t myss_register_hotkey_on_main(uint32_t hk_id, uint32_t keycode, uint32_t modifiers) {
+static int32_t bloodsnap_register_hotkey_on_main(uint32_t hk_id, uint32_t keycode, uint32_t modifiers) {
     if (hk_id == 0u) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
-    if (!myss_ensure_hotkey_handler_on_main()) {
-        return MYSS_MAC_ERR_FAILED;
+    if (!bloodsnap_ensure_hotkey_handler_on_main()) {
+        return BLOODSNAP_MAC_ERR_FAILED;
     }
     int slot = -1;
-    for (int i = 0; i < MYSS_HOTKEY_CAP; i++) {
+    for (int i = 0; i < BLOODSNAP_HOTKEY_CAP; i++) {
         if (g_hotkeys[i].id == hk_id) {
             if (g_hotkeys[i].ref != NULL) {
                 UnregisterEventHotKey(g_hotkeys[i].ref);
@@ -961,11 +972,11 @@ static int32_t myss_register_hotkey_on_main(uint32_t hk_id, uint32_t keycode, ui
         }
     }
     if (slot < 0) {
-        return MYSS_MAC_ERR_FAILED;
+        return BLOODSNAP_MAC_ERR_FAILED;
     }
 
     EventHotKeyID eid;
-    eid.signature = MYSS_HOTKEY_SIG;
+    eid.signature = BLOODSNAP_HOTKEY_SIG;
     eid.id = hk_id;
     EventHotKeyRef ref = NULL;
     OSStatus st = RegisterEventHotKey(
@@ -977,47 +988,47 @@ static int32_t myss_register_hotkey_on_main(uint32_t hk_id, uint32_t keycode, ui
         &ref
     );
     if (st != noErr || ref == NULL) {
-        return MYSS_MAC_ERR_FAILED;
+        return BLOODSNAP_MAC_ERR_FAILED;
     }
     g_hotkeys[slot].id = hk_id;
     g_hotkeys[slot].ref = ref;
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-int32_t myss_mac_register_hotkey(uint32_t id, uint32_t keycode, uint32_t modifiers) {
+int32_t bloodsnap_mac_register_hotkey(uint32_t id, uint32_t keycode, uint32_t modifiers) {
     @autoreleasepool {
         if (id == 0u) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
-        __block int32_t rc = MYSS_MAC_ERR_FAILED;
+        __block int32_t rc = BLOODSNAP_MAC_ERR_FAILED;
         dispatch_block_t blk = ^{
-            rc = myss_register_hotkey_on_main(id, keycode, modifiers);
+            rc = bloodsnap_register_hotkey_on_main(id, keycode, modifiers);
         };
         if ([NSThread isMainThread]) {
             blk();
         } else {
-            if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
+            if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
             dispatch_sync(dispatch_get_main_queue(), blk);
         }
         return rc;
     }
 }
 
-int32_t myss_mac_unregister_hotkey(uint32_t id) {
+int32_t bloodsnap_mac_unregister_hotkey(uint32_t id) {
     @autoreleasepool {
         if (id == 0u) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
-        __block int32_t rc = MYSS_MAC_ERR_NOT_FOUND;
+        __block int32_t rc = BLOODSNAP_MAC_ERR_NOT_FOUND;
         dispatch_block_t blk = ^{
-            for (int i = 0; i < MYSS_HOTKEY_CAP; i++) {
+            for (int i = 0; i < BLOODSNAP_HOTKEY_CAP; i++) {
                 if (g_hotkeys[i].id == id) {
                     if (g_hotkeys[i].ref != NULL) {
                         UnregisterEventHotKey(g_hotkeys[i].ref);
                         g_hotkeys[i].ref = NULL;
                     }
                     g_hotkeys[i].id = 0u;
-                    rc = MYSS_MAC_OK;
+                    rc = BLOODSNAP_MAC_OK;
                     break;
                 }
             }
@@ -1025,17 +1036,17 @@ int32_t myss_mac_unregister_hotkey(uint32_t id) {
         if ([NSThread isMainThread]) {
             blk();
         } else {
-            if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
+            if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
             dispatch_sync(dispatch_get_main_queue(), blk);
         }
         return rc;
     }
 }
 
-void myss_mac_unregister_all_hotkeys(void) {
+void bloodsnap_mac_unregister_all_hotkeys(void) {
     @autoreleasepool {
         dispatch_block_t blk = ^{
-            for (int i = 0; i < MYSS_HOTKEY_CAP; i++) {
+            for (int i = 0; i < BLOODSNAP_HOTKEY_CAP; i++) {
                 if (g_hotkeys[i].ref != NULL) {
                     UnregisterEventHotKey(g_hotkeys[i].ref);
                     g_hotkeys[i].ref = NULL;
@@ -1056,7 +1067,7 @@ void myss_mac_unregister_all_hotkeys(void) {
 static NSPanel *g_toast_panel = nil;
 static uint64_t g_toast_gen = 0u;
 
-static void myss_discard_toast_on_main(void) {
+static void bloodsnap_discard_toast_on_main(void) {
     if (g_toast_panel == nil) {
         return;
     }
@@ -1071,16 +1082,16 @@ static void myss_discard_toast_on_main(void) {
     }];
 }
 
-static int32_t myss_show_toast_on_main(NSString *title, NSString *body, uint32_t duration_ms) {
+static int32_t bloodsnap_show_toast_on_main(NSString *title, NSString *body, uint32_t duration_ms) {
     if (NSApp == nil) {
-        return MYSS_MAC_ERR_NO_APP;
+        return BLOODSNAP_MAC_ERR_NO_APP;
     }
     NSScreen *screen = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
     if (screen == nil) {
-        return MYSS_MAC_ERR_FAILED;
+        return BLOODSNAP_MAC_ERR_FAILED;
     }
 
-    myss_discard_toast_on_main();
+    bloodsnap_discard_toast_on_main();
     uint64_t gen = ++g_toast_gen;
 
     BOOL hasBody = (body != nil && body.length > 0);
@@ -1112,7 +1123,7 @@ static int32_t myss_show_toast_on_main(NSString *title, NSString *body, uint32_t
                     backing:NSBackingStoreBuffered
                       defer:NO];
     if (panel == nil) {
-        return MYSS_MAC_ERR_FAILED;
+        return BLOODSNAP_MAC_ERR_FAILED;
     }
     NSInteger shieldPlus = (NSInteger)CGShieldingWindowLevel() + 1;
     NSInteger maxSafe = (NSInteger)CGWindowLevelForKey(kCGMaximumWindowLevelKey) - 2;
@@ -1185,17 +1196,17 @@ static int32_t myss_show_toast_on_main(NSString *title, NSString *body, uint32_t
             dispatch_after(closeAt, dispatch_get_main_queue(), ^{
                 @autoreleasepool {
                     if (g_toast_gen == gen && g_toast_panel == panel) {
-                        myss_discard_toast_on_main();
+                        bloodsnap_discard_toast_on_main();
                     }
                 }
             });
         }
     });
 
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-int32_t myss_mac_show_toast(
+int32_t bloodsnap_mac_show_toast(
     const uint8_t *title_ptr,
     uint64_t title_len,
     const uint8_t *body_ptr,
@@ -1203,60 +1214,60 @@ int32_t myss_mac_show_toast(
     uint32_t duration_ms
 ) {
     @autoreleasepool {
-        NSString *title = myss_copy_utf8(title_ptr, title_len, MYSS_MAC_MAX_TEXT_BYTES, false);
-        NSString *body = myss_copy_utf8(body_ptr, body_len, MYSS_MAC_MAX_TEXT_BYTES, true);
+        NSString *title = bloodsnap_copy_utf8(title_ptr, title_len, BLOODSNAP_MAC_MAX_TEXT_BYTES, false);
+        NSString *body = bloodsnap_copy_utf8(body_ptr, body_len, BLOODSNAP_MAC_MAX_TEXT_BYTES, true);
         if (title == nil || body == nil) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         if (NSApp == nil) {
-            return MYSS_MAC_ERR_NO_APP;
+            return BLOODSNAP_MAC_ERR_NO_APP;
         }
         if ([NSThread isMainThread]) {
-            return myss_show_toast_on_main(title, body, duration_ms);
+            return bloodsnap_show_toast_on_main(title, body, duration_ms);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                (void)myss_show_toast_on_main(title, body, duration_ms);
+                (void)bloodsnap_show_toast_on_main(title, body, duration_ms);
             }
         });
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
 /* ---- System Save Panel, Open URL, Reveal File ---- */
 
-int32_t myss_mac_save_panel(
+int32_t bloodsnap_mac_save_panel(
     const uint8_t *default_name_ptr,
     uint64_t default_name_len,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
     @autoreleasepool {
-        NSString *defaultName = myss_copy_utf8(default_name_ptr, default_name_len, MYSS_MAC_MAX_TEXT_BYTES, true);
+        NSString *defaultName = bloodsnap_copy_utf8(default_name_ptr, default_name_len, BLOODSNAP_MAC_MAX_TEXT_BYTES, true);
         if (defaultName == nil) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         if (NSApp == nil) {
-            return MYSS_MAC_ERR_NO_APP;
+            return BLOODSNAP_MAC_ERR_NO_APP;
         }
-        __block int32_t status = MYSS_MAC_ERR_FAILED;
+        __block int32_t status = BLOODSNAP_MAC_ERR_FAILED;
         __block uint64_t tok = 0u;
         __block uint64_t len = 0u;
 
         dispatch_block_t blk = ^{
             @autoreleasepool {
                 if (NSApp == nil) {
-                    status = MYSS_MAC_ERR_NO_APP;
+                    status = BLOODSNAP_MAC_ERR_NO_APP;
                     return;
                 }
                 NSSavePanel *panel = [NSSavePanel savePanel];
                 if (panel == nil) {
-                    status = MYSS_MAC_ERR_FAILED;
+                    status = BLOODSNAP_MAC_ERR_FAILED;
                     return;
                 }
                 panel.canCreateDirectories = YES;
@@ -1274,20 +1285,20 @@ int32_t myss_mac_save_panel(
                 }
                 NSModalResponse resp = [panel runModal];
                 if (resp != NSModalResponseOK) {
-                    status = MYSS_MAC_CANCELLED;
+                    status = BLOODSNAP_MAC_CANCELLED;
                     return;
                 }
                 NSURL *u = panel.URL;
                 if (u == nil || !u.isFileURL || u.path.length == 0) {
-                    status = MYSS_MAC_ERR_FAILED;
+                    status = BLOODSNAP_MAC_ERR_FAILED;
                     return;
                 }
                 NSData *utf8 = [u.path dataUsingEncoding:NSUTF8StringEncoding];
                 if (utf8 == nil || utf8.length == 0) {
-                    status = MYSS_MAC_ERR_FAILED;
+                    status = BLOODSNAP_MAC_ERR_FAILED;
                     return;
                 }
-                status = myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, &tok, &len);
+                status = bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, &tok, &len);
             }
         };
         if ([NSThread isMainThread]) {
@@ -1301,73 +1312,73 @@ int32_t myss_mac_save_panel(
     }
 }
 
-int32_t myss_mac_open_url(const uint8_t *url_ptr, uint64_t url_len) {
+int32_t bloodsnap_mac_open_url(const uint8_t *url_ptr, uint64_t url_len) {
     @autoreleasepool {
         if (url_ptr == NULL || url_len == 0u || url_len > 65536u) {
-            return MYSS_MAC_ERR_INVALID_URL;
+            return BLOODSNAP_MAC_ERR_INVALID_URL;
         }
         size_t n = (size_t)url_len;
         for (size_t i = 0; i < n; i++) {
             uint8_t b = url_ptr[i];
             if (b <= 0x20u || b == 0x7fu) {
-                return MYSS_MAC_ERR_INVALID_URL;
+                return BLOODSNAP_MAC_ERR_INVALID_URL;
             }
         }
-        bool is_https = myss_has_ascii_iprefix(url_ptr, n, "https://", 8);
-        bool is_http = myss_has_ascii_iprefix(url_ptr, n, "http://", 7);
-        bool is_mailto = myss_has_ascii_iprefix(url_ptr, n, "mailto:", 7);
+        bool is_https = bloodsnap_has_ascii_iprefix(url_ptr, n, "https://", 8);
+        bool is_http = bloodsnap_has_ascii_iprefix(url_ptr, n, "http://", 7);
+        bool is_mailto = bloodsnap_has_ascii_iprefix(url_ptr, n, "mailto:", 7);
         if (!is_https && !is_http && !is_mailto) {
-            return MYSS_MAC_ERR_INVALID_URL;
+            return BLOODSNAP_MAC_ERR_INVALID_URL;
         }
         NSString *s = [[NSString alloc] initWithBytes:url_ptr length:(NSUInteger)n encoding:NSUTF8StringEncoding];
         if (s == nil) {
-            return MYSS_MAC_ERR_INVALID_URL;
+            return BLOODSNAP_MAC_ERR_INVALID_URL;
         }
         NSURL *url = [NSURL URLWithString:s];
         if (url == nil || url.scheme == nil) {
-            return MYSS_MAC_ERR_INVALID_URL;
+            return BLOODSNAP_MAC_ERR_INVALID_URL;
         }
         if ((is_https || is_http) && (url.host == nil || url.host.length == 0)) {
-            return MYSS_MAC_ERR_INVALID_URL;
+            return BLOODSNAP_MAC_ERR_INVALID_URL;
         }
         if (is_mailto && n <= 7) {
-            return MYSS_MAC_ERR_INVALID_URL;
+            return BLOODSNAP_MAC_ERR_INVALID_URL;
         }
         if ([NSThread isMainThread]) {
             BOOL ok = [[NSWorkspace sharedWorkspace] openURL:url];
-            return ok ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+            return ok ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
                 (void)[[NSWorkspace sharedWorkspace] openURL:url];
             }
         });
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-int32_t myss_mac_reveal_file(const uint8_t *path_ptr, uint64_t path_len) {
+int32_t bloodsnap_mac_reveal_file(const uint8_t *path_ptr, uint64_t path_len) {
     @autoreleasepool {
-        NSString *path = myss_copy_utf8(path_ptr, path_len, MYSS_MAC_MAX_TEXT_BYTES, false);
+        NSString *path = bloodsnap_copy_utf8(path_ptr, path_len, BLOODSNAP_MAC_MAX_TEXT_BYTES, false);
         if (path == nil || ![path hasPrefix:@"/"]) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-            return MYSS_MAC_ERR_NOT_FOUND;
+            return BLOODSNAP_MAC_ERR_NOT_FOUND;
         }
         NSURL *url = [NSURL fileURLWithPath:path];
         if (url == nil) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         if ([NSThread isMainThread]) {
             [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
                 [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
             }
         });
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }

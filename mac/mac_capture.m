@@ -1,11 +1,11 @@
 /* macOS ScreenCaptureKit display capture, CGWindowList auto-snap enumeration,
  * ImageIO Display P3/sRGB + @2x Retina DPI PNG/JPEG encode/decode, NSPasteboard
  * clipboard read/write, and CoreGraphics + Accelerate/vImage annotation renderer
- * for MySs (ARC only).
+ * for BloodSnap (ARC only).
  */
 #include "bridge.h"
 #import "capture_session.h"
-@implementation MyssFrozenDisplay
+@implementation BloodSnapFrozenDisplay
 @end
 
 #import <Accelerate/Accelerate.h>
@@ -29,20 +29,20 @@
 #error "mac_capture.m must be compiled with -fobjc-arc"
 #endif
 
-#define MYSS_CAP_MMAP_THRESHOLD ((size_t)262144u) /* 256 KiB */
+#define BLOODSNAP_CAP_MMAP_THRESHOLD ((size_t)262144u) /* 256 KiB */
 
 typedef struct {
     uint8_t *ptr;
     size_t len;
     bool is_mmap;
-} myss_cap_buf_t;
+} bloodsnap_cap_buf_t;
 
-static myss_cap_buf_t myss_cap_buf_alloc(size_t n, bool zero_init) {
-    myss_cap_buf_t out = { .ptr = NULL, .len = 0, .is_mmap = false };
+static bloodsnap_cap_buf_t bloodsnap_cap_buf_alloc(size_t n, bool zero_init) {
+    bloodsnap_cap_buf_t out = { .ptr = NULL, .len = 0, .is_mmap = false };
     if (n == 0) {
         return out;
     }
-    if (n >= MYSS_CAP_MMAP_THRESHOLD) {
+    if (n >= BLOODSNAP_CAP_MMAP_THRESHOLD) {
         void *mapped = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (mapped != MAP_FAILED) {
             out.ptr = (uint8_t *)mapped;
@@ -60,7 +60,7 @@ static myss_cap_buf_t myss_cap_buf_alloc(size_t n, bool zero_init) {
     return out;
 }
 
-static void myss_cap_buf_free(myss_cap_buf_t *b) {
+static void bloodsnap_cap_buf_free(bloodsnap_cap_buf_t *b) {
     if (b == NULL || b->ptr == NULL) {
         return;
     }
@@ -74,20 +74,20 @@ static void myss_cap_buf_free(myss_cap_buf_t *b) {
     b->is_mmap = false;
 }
 
-static void myss_provider_munmap_cb(void *info, const void *data, size_t size) {
+static void bloodsnap_provider_munmap_cb(void *info, const void *data, size_t size) {
     (void)info;
     if (data != NULL && size > 0) {
         (void)munmap((void *)(uintptr_t)data, size);
     }
 }
 
-static void myss_provider_free_cb(void *info, const void *data, size_t size) {
+static void bloodsnap_provider_free_cb(void *info, const void *data, size_t size) {
     (void)info;
     (void)size;
     free((void *)(uintptr_t)data);
 }
 
-static bool myss_rgba_has_non_opaque_alpha(const uint8_t *buf, size_t pixel_count) {
+static bool bloodsnap_rgba_has_non_opaque_alpha(const uint8_t *buf, size_t pixel_count) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     const uint32_t *px = (const uint32_t *)buf;
     size_t i = 0;
@@ -117,8 +117,8 @@ static bool myss_rgba_has_non_opaque_alpha(const uint8_t *buf, size_t pixel_coun
 
 /* ---- Color space & RGBA <-> CGImage helpers ---- */
 
-static CGColorSpaceRef myss_create_colorspace(int32_t cs_tag) {
-    if (cs_tag == MYSS_CS_DISPLAY_P3) {
+static CGColorSpaceRef bloodsnap_create_colorspace(int32_t cs_tag) {
+    if (cs_tag == BLOODSNAP_CS_DISPLAY_P3) {
         CGColorSpaceRef p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
         if (p3 != NULL) return p3;
     }
@@ -127,25 +127,25 @@ static CGColorSpaceRef myss_create_colorspace(int32_t cs_tag) {
     return CGColorSpaceCreateDeviceRGB();
 }
 
-static int32_t myss_detect_colorspace_tag(CGColorSpaceRef cs) {
+static int32_t bloodsnap_detect_colorspace_tag(CGColorSpaceRef cs) {
     if (cs == NULL) {
-        return MYSS_CS_UNKNOWN;
+        return BLOODSNAP_CS_UNKNOWN;
     }
     CFStringRef name = CGColorSpaceGetName(cs);
     if (name != NULL) {
         if (CFEqual(name, kCGColorSpaceDisplayP3)) {
-            return MYSS_CS_DISPLAY_P3;
+            return BLOODSNAP_CS_DISPLAY_P3;
         }
         if (CFEqual(name, kCGColorSpaceSRGB)) {
-            return MYSS_CS_SRGB;
+            return BLOODSNAP_CS_SRGB;
         }
         NSString *nsName = (__bridge NSString *)name;
         if ([nsName rangeOfString:@"Display P3" options:NSCaseInsensitiveSearch].location != NSNotFound ||
             [nsName rangeOfString:@"DisplayP3" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            return MYSS_CS_DISPLAY_P3;
+            return BLOODSNAP_CS_DISPLAY_P3;
         }
         if ([nsName rangeOfString:@"sRGB" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            return MYSS_CS_SRGB;
+            return BLOODSNAP_CS_SRGB;
         }
     }
     /* Decoded ICC profiles may lack a system name; compare against system profiles & inspect ICC header. */
@@ -153,13 +153,13 @@ static int32_t myss_detect_colorspace_tag(CGColorSpaceRef cs) {
     if (p3 != NULL) {
         BOOL eqP3 = CFEqual(cs, p3);
         CFRelease(p3);
-        if (eqP3) return MYSS_CS_DISPLAY_P3;
+        if (eqP3) return BLOODSNAP_CS_DISPLAY_P3;
     }
     CFDataRef icc = CGColorSpaceCopyICCData(cs);
     if (icc != NULL) {
         const uint8_t *bytes = CFDataGetBytePtr(icc);
         CFIndex icc_len = CFDataGetLength(icc);
-        int32_t found = MYSS_CS_UNKNOWN;
+        int32_t found = BLOODSNAP_CS_UNKNOWN;
         if (bytes != NULL && icc_len > 16) {
             NSData *data = [NSData dataWithBytesNoCopy:(void *)(uintptr_t)bytes
                                                 length:(NSUInteger)icc_len
@@ -167,35 +167,35 @@ static int32_t myss_detect_colorspace_tag(CGColorSpaceRef cs) {
             NSData *p3Needle = [@"Display P3" dataUsingEncoding:NSASCIIStringEncoding];
             NSData *srgbNeedle = [@"sRGB" dataUsingEncoding:NSASCIIStringEncoding];
             if (p3Needle != nil && [data rangeOfData:p3Needle options:0 range:NSMakeRange(0, data.length)].location != NSNotFound) {
-                found = MYSS_CS_DISPLAY_P3;
+                found = BLOODSNAP_CS_DISPLAY_P3;
             } else if (srgbNeedle != nil && [data rangeOfData:srgbNeedle options:0 range:NSMakeRange(0, data.length)].location != NSNotFound) {
-                found = MYSS_CS_SRGB;
+                found = BLOODSNAP_CS_SRGB;
             }
         }
         CFRelease(icc);
-        if (found != MYSS_CS_UNKNOWN) {
+        if (found != BLOODSNAP_CS_UNKNOWN) {
             return found;
         }
     }
     if (CGColorSpaceGetModel(cs) == kCGColorSpaceModelRGB) {
-        return MYSS_CS_SRGB;
+        return BLOODSNAP_CS_SRGB;
     }
-    return MYSS_CS_UNKNOWN;
+    return BLOODSNAP_CS_UNKNOWN;
 }
 
-static bool myss_validate_rgba_dims(uint32_t w, uint32_t h, uint64_t len, size_t *out_bytes) {
+static bool bloodsnap_validate_rgba_dims(uint32_t w, uint32_t h, uint64_t len, size_t *out_bytes) {
     if (w == 0u || h == 0u || w > 32768u || h > 32768u) {
         return false;
     }
     uint64_t expected = (uint64_t)w * (uint64_t)h * 4u;
-    if (expected > MYSS_MAC_MAX_BUF_BYTES || expected > (uint64_t)SIZE_MAX || len < expected) {
+    if (expected > BLOODSNAP_MAC_MAX_BUF_BYTES || expected > (uint64_t)SIZE_MAX || len < expected) {
         return false;
     }
     *out_bytes = (size_t)expected;
     return true;
 }
 
-static void myss_premultiply_rgba_into(const uint8_t *src, uint8_t *dst, size_t pixel_count) {
+static void bloodsnap_premultiply_rgba_into(const uint8_t *src, uint8_t *dst, size_t pixel_count) {
     for (size_t i = 0; i < pixel_count; i++) {
         size_t o = i * 4u;
         uint32_t a = src[o + 3u];
@@ -218,7 +218,7 @@ static void myss_premultiply_rgba_into(const uint8_t *src, uint8_t *dst, size_t 
     }
 }
 
-static void myss_unpremultiply_rgba_inplace(uint8_t *buf, size_t pixel_count) {
+static void bloodsnap_unpremultiply_rgba_inplace(uint8_t *buf, size_t pixel_count) {
     for (size_t i = 0; i < pixel_count; i++) {
         size_t o = i * 4u;
         uint32_t a = buf[o + 3u];
@@ -234,7 +234,7 @@ static void myss_unpremultiply_rgba_inplace(uint8_t *buf, size_t pixel_count) {
     }
 }
 
-static CGImageRef myss_cgimage_from_straight_rgba(
+static CGImageRef bloodsnap_cgimage_from_straight_rgba(
     const uint8_t *rgba,
     uint32_t w,
     uint32_t h,
@@ -243,14 +243,14 @@ static CGImageRef myss_cgimage_from_straight_rgba(
 ) {
     size_t bpr = (size_t)w * 4u;
     size_t total = bpr * (size_t)h;
-    CGColorSpaceRef cs = myss_create_colorspace(cs_tag);
+    CGColorSpaceRef cs = bloodsnap_create_colorspace(cs_tag);
     if (cs == NULL) {
         return NULL;
     }
 
     if (opaque_rgb) {
         /* Composite straight RGBA over white into RGBX for JPEG encoding. */
-        myss_cap_buf_t tmp = myss_cap_buf_alloc(total, false);
+        bloodsnap_cap_buf_t tmp = bloodsnap_cap_buf_alloc(total, false);
         if (tmp.ptr == NULL) {
             CGColorSpaceRelease(cs);
             return NULL;
@@ -269,10 +269,10 @@ static CGImageRef myss_cgimage_from_straight_rgba(
             NULL,
             tmp.ptr,
             tmp.len,
-            tmp.is_mmap ? myss_provider_munmap_cb : myss_provider_free_cb
+            tmp.is_mmap ? bloodsnap_provider_munmap_cb : bloodsnap_provider_free_cb
         );
         if (prov == NULL) {
-            myss_cap_buf_free(&tmp);
+            bloodsnap_cap_buf_free(&tmp);
             CGColorSpaceRelease(cs);
             return NULL;
         }
@@ -297,12 +297,12 @@ static CGImageRef myss_cgimage_from_straight_rgba(
     return img;
 }
 
-static bool myss_cgimage_to_straight_rgba(
+static bool bloodsnap_cgimage_to_straight_rgba(
     CGImageRef image,
     uint32_t *out_w,
     uint32_t *out_h,
     int32_t *out_cs,
-    myss_cap_buf_t *out_buf
+    bloodsnap_cap_buf_t *out_buf
 ) {
     if (image == NULL || out_buf == NULL) {
         return false;
@@ -317,14 +317,14 @@ static bool myss_cgimage_to_straight_rgba(
         return false;
     }
     uint64_t total64 = (uint64_t)w * (uint64_t)h * 4u;
-    if (total64 > MYSS_MAC_MAX_BUF_BYTES || total64 > (uint64_t)SIZE_MAX) {
+    if (total64 > BLOODSNAP_MAC_MAX_BUF_BYTES || total64 > (uint64_t)SIZE_MAX) {
         return false;
     }
     size_t total = (size_t)total64;
     CGColorSpaceRef src_cs = CGImageGetColorSpace(image);
-    int32_t cs_tag = myss_detect_colorspace_tag(src_cs);
+    int32_t cs_tag = bloodsnap_detect_colorspace_tag(src_cs);
 
-    myss_cap_buf_t buf = myss_cap_buf_alloc(total, true);
+    bloodsnap_cap_buf_t buf = bloodsnap_cap_buf_alloc(total, true);
     if (buf.ptr == NULL) {
         return false;
     }
@@ -414,9 +414,9 @@ static bool myss_cgimage_to_straight_rgba(
                         }
 #endif
                     } else if (src_alpha == kCGImageAlphaPremultipliedFirst &&
-                               myss_rgba_has_non_opaque_alpha(buf.ptr, px_count)) {
+                               bloodsnap_rgba_has_non_opaque_alpha(buf.ptr, px_count)) {
                         if (vImageUnpremultiplyData_RGBA8888(&dst_v, &dst_v, kvImageNoFlags) != kvImageNoError) {
-                            myss_unpremultiply_rgba_inplace(buf.ptr, px_count);
+                            bloodsnap_unpremultiply_rgba_inplace(buf.ptr, px_count);
                         }
                     }
                     *out_w = (uint32_t)w;
@@ -436,10 +436,10 @@ static bool myss_cgimage_to_straight_rgba(
     if (src_cs != NULL && CGColorSpaceGetModel(src_cs) == kCGColorSpaceModelRGB) {
         draw_cs = CGColorSpaceRetain(src_cs);
     } else {
-        draw_cs = myss_create_colorspace(cs_tag);
+        draw_cs = bloodsnap_create_colorspace(cs_tag);
     }
     if (draw_cs == NULL) {
-        myss_cap_buf_free(&buf);
+        bloodsnap_cap_buf_free(&buf);
         return false;
     }
 
@@ -447,15 +447,15 @@ static bool myss_cgimage_to_straight_rgba(
     CGContextRef ctx = CGBitmapContextCreate(buf.ptr, w, h, 8, w * 4u, draw_cs, bi);
     CGColorSpaceRelease(draw_cs);
     if (ctx == NULL) {
-        myss_cap_buf_free(&buf);
+        bloodsnap_cap_buf_free(&buf);
         return false;
     }
     CGContextSetBlendMode(ctx, kCGBlendModeCopy);
     CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h), image);
     CGContextRelease(ctx);
 
-    if (myss_rgba_has_non_opaque_alpha(buf.ptr, w * h)) {
-        myss_unpremultiply_rgba_inplace(buf.ptr, w * h);
+    if (bloodsnap_rgba_has_non_opaque_alpha(buf.ptr, w * h)) {
+        bloodsnap_unpremultiply_rgba_inplace(buf.ptr, w * h);
     }
     *out_w = (uint32_t)w;
     *out_h = (uint32_t)h;
@@ -473,7 +473,7 @@ static uint64_t g_sc_cache_evict_gen = 0u;
 static dispatch_once_t g_sc_obs_once;
 static id g_sc_screen_observer = nil;
 
-static void myss_sc_cache_schedule_idle_evict(void) {
+static void bloodsnap_sc_cache_schedule_idle_evict(void) {
     pthread_mutex_lock(&g_sc_cache_mu);
     uint64_t gen = ++g_sc_cache_evict_gen;
     pthread_mutex_unlock(&g_sc_cache_mu);
@@ -490,13 +490,13 @@ static void myss_sc_cache_schedule_idle_evict(void) {
             }
             pthread_mutex_unlock(&g_sc_cache_mu);
             if (evicted) {
-                myss_mac_reclaim_memory();
+                bloodsnap_mac_reclaim_memory();
             }
         }
     });
 }
 
-static void myss_sc_cache_ensure_observer(void) {
+static void bloodsnap_sc_cache_ensure_observer(void) {
     dispatch_once(&g_sc_obs_once, ^{
         g_sc_screen_observer = [[NSNotificationCenter defaultCenter]
             addObserverForName:NSApplicationDidChangeScreenParametersNotification
@@ -511,14 +511,14 @@ static void myss_sc_cache_ensure_observer(void) {
     });
 }
 
-static void myss_sc_cache_invalidate_display(CGDirectDisplayID display_id) {
+static void bloodsnap_sc_cache_invalidate_display(CGDirectDisplayID display_id) {
     pthread_mutex_lock(&g_sc_cache_mu);
     [g_sc_filter_cache removeObjectForKey:@(display_id)];
     [g_sc_size_cache removeObjectForKey:@(display_id)];
     pthread_mutex_unlock(&g_sc_cache_mu);
 }
 
-static NSScreen *myss_find_screen_for_display(CGDirectDisplayID display_id) {
+static NSScreen *bloodsnap_find_screen_for_display(CGDirectDisplayID display_id) {
     NSArray<NSScreen *> *screens = [NSScreen screens];
     for (NSScreen *s in screens) {
         NSNumber *num = s.deviceDescription[@"NSScreenNumber"];
@@ -529,27 +529,27 @@ static NSScreen *myss_find_screen_for_display(CGDirectDisplayID display_id) {
     return nil;
 }
 
-int32_t myss_mac_capture_display_cgimage(
+int32_t bloodsnap_mac_capture_display_cgimage(
     uint32_t display_id,
     void **out_cgimage,
     double *out_scale,
     int32_t *out_cs
 ) {
     if (out_cgimage == NULL || out_scale == NULL || out_cs == NULL) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_cgimage = NULL;
     *out_scale = 1.0;
-    *out_cs = MYSS_CS_UNKNOWN;
+    *out_cs = BLOODSNAP_CS_UNKNOWN;
 
     /* Check permission silently FIRST so SCShareableContent never triggers an unexpected modal. */
     if (!CGPreflightScreenCaptureAccess()) {
-        return MYSS_MAC_ERR_NO_PERMISSION;
+        return BLOODSNAP_MAC_ERR_NO_PERMISSION;
     }
 
     @autoreleasepool {
         if (@available(macOS 14.0, *)) {
-            myss_sc_cache_ensure_observer();
+            bloodsnap_sc_cache_ensure_observer();
             CGDirectDisplayID target_id = display_id ?: CGMainDisplayID();
             if (!display_id) {
                 NSPoint cursor = NSEvent.mouseLocation;
@@ -597,10 +597,10 @@ int32_t myss_mac_capture_display_cgimage(
                     }];
 
                     if (dispatch_semaphore_wait(content_sem, wait5s) != 0) {
-                        return MYSS_MAC_ERR_TIMEOUT;
+                        return BLOODSNAP_MAC_ERR_TIMEOUT;
                     }
                     if (shareable == nil || shareable.displays.count == 0) {
-                        return MYSS_MAC_ERR_FAILED;
+                        return BLOODSNAP_MAC_ERR_FAILED;
                     }
 
                     SCDisplay *chosen = nil;
@@ -625,14 +625,14 @@ int32_t myss_mac_capture_display_cgimage(
                     pthread_mutex_unlock(&g_sc_cache_mu);
 
                     if (chosen == nil || filter == nil) {
-                        return MYSS_MAC_ERR_FAILED;
+                        return BLOODSNAP_MAC_ERR_FAILED;
                     }
                     chosen_id = chosen.displayID;
                     fallback_w = (size_t)chosen.width;
                     fallback_h = (size_t)chosen.height;
                 }
 
-                NSScreen *screen = myss_find_screen_for_display(chosen_id);
+                NSScreen *screen = bloodsnap_find_screen_for_display(chosen_id);
                 double scale = (screen != nil && screen.backingScaleFactor >= 1.0)
                     ? (double)screen.backingScaleFactor
                     : 2.0;
@@ -657,11 +657,11 @@ int32_t myss_mac_capture_display_cgimage(
                 CGColorSpaceRef disp_cs = (screen != nil && screen.colorSpace != nil)
                     ? CGColorSpaceRetain(screen.colorSpace.CGColorSpace)
                     : CGDisplayCopyColorSpace(chosen_id);
-                int32_t disp_tag = myss_detect_colorspace_tag(disp_cs);
+                int32_t disp_tag = bloodsnap_detect_colorspace_tag(disp_cs);
                 if (disp_cs != NULL) {
                     CGColorSpaceRelease(disp_cs);
                 }
-                cfg.colorSpaceName = (disp_tag == MYSS_CS_DISPLAY_P3)
+                cfg.colorSpaceName = (disp_tag == BLOODSNAP_CS_DISPLAY_P3)
                     ? kCGColorSpaceDisplayP3
                     : kCGColorSpaceSRGB;
 
@@ -678,32 +678,32 @@ int32_t myss_mac_capture_display_cgimage(
                 }];
 
                 if (dispatch_semaphore_wait(shot_sem, wait5s) != 0) {
-                    return MYSS_MAC_ERR_TIMEOUT;
+                    return BLOODSNAP_MAC_ERR_TIMEOUT;
                 }
                 if (captured != NULL) {
-                    int32_t img_cs = myss_detect_colorspace_tag(CGImageGetColorSpace(captured));
-                    if (img_cs == MYSS_CS_UNKNOWN) {
-                        img_cs = (disp_tag == MYSS_CS_DISPLAY_P3) ? MYSS_CS_DISPLAY_P3 : MYSS_CS_SRGB;
+                    int32_t img_cs = bloodsnap_detect_colorspace_tag(CGImageGetColorSpace(captured));
+                    if (img_cs == BLOODSNAP_CS_UNKNOWN) {
+                        img_cs = (disp_tag == BLOODSNAP_CS_DISPLAY_P3) ? BLOODSNAP_CS_DISPLAY_P3 : BLOODSNAP_CS_SRGB;
                     }
                     *out_cgimage = (void *)captured;
                     *out_scale = scale;
                     *out_cs = img_cs;
-                    myss_sc_cache_schedule_idle_evict();
-                    return MYSS_MAC_OK;
+                    bloodsnap_sc_cache_schedule_idle_evict();
+                    return BLOODSNAP_MAC_OK;
                 }
                 if (from_cache) {
-                    myss_sc_cache_invalidate_display(target_id);
+                    bloodsnap_sc_cache_invalidate_display(target_id);
                     continue;
                 }
-                return MYSS_MAC_ERR_FAILED;
+                return BLOODSNAP_MAC_ERR_FAILED;
             }
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        return MYSS_MAC_ERR_UNSUPPORTED;
+        return BLOODSNAP_MAC_ERR_UNSUPPORTED;
     }
 }
 
-int32_t myss_mac_capture_display_rgba(
+int32_t bloodsnap_mac_capture_display_rgba(
     uint32_t display_id,
     uint32_t *out_w,
     uint32_t *out_h,
@@ -714,54 +714,54 @@ int32_t myss_mac_capture_display_rgba(
 ) {
     if (out_w == NULL || out_h == NULL || out_scale == NULL ||
         out_cs == NULL || out_token == NULL || out_len == NULL) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_w = 0u;
     *out_h = 0u;
     *out_scale = 1.0;
-    *out_cs = MYSS_CS_UNKNOWN;
+    *out_cs = BLOODSNAP_CS_UNKNOWN;
     *out_token = 0u;
     *out_len = 0u;
 
     @autoreleasepool {
         void *raw_cg = NULL;
         double scale = 1.0;
-        int32_t cap_cs = MYSS_CS_UNKNOWN;
-        int32_t cap_rc = myss_mac_capture_display_cgimage(display_id, &raw_cg, &scale, &cap_cs);
-        if (cap_rc != MYSS_MAC_OK || raw_cg == NULL) {
-            return (cap_rc != MYSS_MAC_OK) ? cap_rc : MYSS_MAC_ERR_FAILED;
+        int32_t cap_cs = BLOODSNAP_CS_UNKNOWN;
+        int32_t cap_rc = bloodsnap_mac_capture_display_cgimage(display_id, &raw_cg, &scale, &cap_cs);
+        if (cap_rc != BLOODSNAP_MAC_OK || raw_cg == NULL) {
+            return (cap_rc != BLOODSNAP_MAC_OK) ? cap_rc : BLOODSNAP_MAC_ERR_FAILED;
         }
 
         CGImageRef captured = (CGImageRef)raw_cg;
         uint32_t w = 0u, h = 0u;
-        int32_t cs_tag = MYSS_CS_SRGB;
-        myss_cap_buf_t rgba = {0};
-        bool ok = myss_cgimage_to_straight_rgba(captured, &w, &h, &cs_tag, &rgba);
+        int32_t cs_tag = BLOODSNAP_CS_SRGB;
+        bloodsnap_cap_buf_t rgba = {0};
+        bool ok = bloodsnap_cgimage_to_straight_rgba(captured, &w, &h, &cs_tag, &rgba);
         CGImageRelease(captured);
         if (!ok || rgba.ptr == NULL) {
-            myss_cap_buf_free(&rgba);
-            return MYSS_MAC_ERR_FAILED;
+            bloodsnap_cap_buf_free(&rgba);
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        if (cs_tag == MYSS_CS_UNKNOWN && cap_cs != MYSS_CS_UNKNOWN) {
+        if (cs_tag == BLOODSNAP_CS_UNKNOWN && cap_cs != BLOODSNAP_CS_UNKNOWN) {
             cs_tag = cap_cs;
         }
 
-        int32_t rc = myss_mac_buf_store_bytes(rgba.ptr, (uint64_t)rgba.len, out_token, out_len);
-        myss_cap_buf_free(&rgba);
-        if (rc != MYSS_MAC_OK) {
+        int32_t rc = bloodsnap_mac_buf_store_bytes(rgba.ptr, (uint64_t)rgba.len, out_token, out_len);
+        bloodsnap_cap_buf_free(&rgba);
+        if (rc != BLOODSNAP_MAC_OK) {
             return rc;
         }
         *out_w = w;
         *out_h = h;
         *out_scale = scale;
         *out_cs = cs_tag;
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
 /* ---- Window AutoSnap List ---- */
 
-static NSArray<NSValue *> *myss_collect_window_rects(NSMutableDictionary<NSValue *, NSNumber *> *owners) {
+static NSArray<NSValue *> *bloodsnap_collect_window_rects(NSMutableDictionary<NSValue *, NSNumber *> *owners) {
     CFArrayRef list = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID
@@ -810,7 +810,7 @@ static NSArray<NSValue *> *myss_collect_window_rects(NSMutableDictionary<NSValue
     return rects;
 }
 
-int32_t myss_mac_capture_and_begin_overlay(
+int32_t bloodsnap_mac_capture_and_begin_overlay(
     uint32_t display_id,
     uint32_t action,
     const uint8_t *lang_tag,
@@ -818,27 +818,27 @@ int32_t myss_mac_capture_and_begin_overlay(
 ) {
     @autoreleasepool {
         if (!CGPreflightScreenCaptureAccess()) {
-            return MYSS_MAC_ERR_NO_PERMISSION;
+            return BLOODSNAP_MAC_ERR_NO_PERMISSION;
         }
         if (NSApp == nil) {
-            return MYSS_MAC_ERR_NO_APP;
+            return BLOODSNAP_MAC_ERR_NO_APP;
         }
 
-        myss_mac_overlay_close();
-        NSMutableArray<MyssFrozenDisplay *> *frames = [NSMutableArray array];
+        bloodsnap_mac_overlay_close();
+        NSMutableArray<BloodSnapFrozenDisplay *> *frames = [NSMutableArray array];
         dispatch_group_t group = dispatch_group_create();
         for (NSScreen *screen in NSScreen.screens) {
             uint32_t number = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
             if (!number || (display_id && number != display_id)) continue;
-            MyssFrozenDisplay *frame = [MyssFrozenDisplay new];
+            BloodSnapFrozenDisplay *frame = [BloodSnapFrozenDisplay new];
             frame.displayID = number;
             [frames addObject:frame];
             dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                 @autoreleasepool {
                     void *image = NULL;
                     double scale = 1;
-                    int32_t space = MYSS_CS_UNKNOWN;
-                    frame.status = myss_mac_capture_display_cgimage(number, &image, &scale, &space);
+                    int32_t space = BLOODSNAP_CS_UNKNOWN;
+                    frame.status = bloodsnap_mac_capture_display_cgimage(number, &image, &scale, &space);
                     frame.image = CFBridgingRelease(image);
                     frame.scale = scale;
                     frame.colorSpace = space;
@@ -846,41 +846,41 @@ int32_t myss_mac_capture_and_begin_overlay(
             });
         }
         NSMutableDictionary *owners = [NSMutableDictionary dictionary];
-        NSArray *windows = myss_collect_window_rects(owners);
+        NSArray *windows = bloodsnap_collect_window_rects(owners);
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-        for (MyssFrozenDisplay *frame in frames) {
-            if (frame.status != MYSS_MAC_OK) return frame.status;
+        for (BloodSnapFrozenDisplay *frame in frames) {
+            if (frame.status != BLOODSNAP_MAC_OK) return frame.status;
         }
-        int32_t status = myss_begin_frozen_displays(frames, windows, owners, lang_tag, lang_len);
-        if (status == MYSS_MAC_OK) myss_set_capture_action(action);
+        int32_t status = bloodsnap_begin_frozen_displays(frames, windows, owners, lang_tag, lang_len);
+        if (status == BLOODSNAP_MAC_OK) bloodsnap_set_capture_action(action);
         return status;
     }
 }
 
-int32_t myss_mac_list_window_rects(uint64_t *out_token, uint64_t *out_len) {
+int32_t bloodsnap_mac_list_window_rects(uint64_t *out_token, uint64_t *out_len) {
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
 
     @autoreleasepool {
         NSMutableData *packed = [NSMutableData data];
-        for (NSValue *value in myss_collect_window_rects(nil)) {
+        for (NSValue *value in bloodsnap_collect_window_rects(nil)) {
             CGRect r = value.rectValue;
             double quad[] = {r.origin.x, r.origin.y, r.size.width, r.size.height};
             [packed appendBytes:quad length:sizeof(quad)];
         }
         if (packed == nil || packed.length == 0) {
-            return MYSS_MAC_OK;
+            return BLOODSNAP_MAC_OK;
         }
-        return myss_mac_buf_store_bytes(packed.bytes, (uint64_t)packed.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(packed.bytes, (uint64_t)packed.length, out_token, out_len);
     }
 }
 
 /* ---- ImageIO PNG & JPEG Encode / Decode ---- */
 
-int32_t myss_mac_encode_png_rgba(
+int32_t bloodsnap_mac_encode_png_rgba(
     const uint8_t *rgba,
     uint64_t len,
     uint32_t w,
@@ -891,18 +891,18 @@ int32_t myss_mac_encode_png_rgba(
     uint64_t *out_len
 ) {
     if (rgba == NULL || out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
     size_t expected = 0;
-    if (!myss_validate_rgba_dims(w, h, len, &expected)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (!bloodsnap_validate_rgba_dims(w, h, len, &expected)) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     @autoreleasepool {
-        CGImageRef img = myss_cgimage_from_straight_rgba(rgba, w, h, color_space, false);
+        CGImageRef img = bloodsnap_cgimage_from_straight_rgba(rgba, w, h, color_space, false);
         if (img == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         NSMutableData *outData = [NSMutableData data];
         CGImageDestinationRef dst = CGImageDestinationCreateWithData(
@@ -913,7 +913,7 @@ int32_t myss_mac_encode_png_rgba(
         );
         if (dst == NULL) {
             CGImageRelease(img);
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         double s = (scale > 0.0 && isfinite(scale)) ? scale : 1.0;
         double dpi = 72.0 * s;
@@ -926,13 +926,13 @@ int32_t myss_mac_encode_png_rgba(
         CFRelease(dst);
         CGImageRelease(img);
         if (!finalized || outData.length == 0) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        return myss_mac_buf_store_bytes(outData.bytes, (uint64_t)outData.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(outData.bytes, (uint64_t)outData.length, out_token, out_len);
     }
 }
 
-int32_t myss_mac_encode_jpeg_rgba(
+int32_t bloodsnap_mac_encode_jpeg_rgba(
     const uint8_t *rgba,
     uint64_t len,
     uint32_t w,
@@ -944,18 +944,18 @@ int32_t myss_mac_encode_jpeg_rgba(
     uint64_t *out_len
 ) {
     if (rgba == NULL || out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
     size_t expected = 0;
-    if (!myss_validate_rgba_dims(w, h, len, &expected)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (!bloodsnap_validate_rgba_dims(w, h, len, &expected)) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     @autoreleasepool {
-        CGImageRef img = myss_cgimage_from_straight_rgba(rgba, w, h, color_space, true);
+        CGImageRef img = bloodsnap_cgimage_from_straight_rgba(rgba, w, h, color_space, true);
         if (img == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         NSMutableData *outData = [NSMutableData data];
         CGImageDestinationRef dst = CGImageDestinationCreateWithData(
@@ -966,7 +966,7 @@ int32_t myss_mac_encode_jpeg_rgba(
         );
         if (dst == NULL) {
             CGImageRelease(img);
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         double s = (scale > 0.0 && isfinite(scale)) ? scale : 1.0;
         double dpi = 72.0 * s;
@@ -983,13 +983,13 @@ int32_t myss_mac_encode_jpeg_rgba(
         CFRelease(dst);
         CGImageRelease(img);
         if (!finalized || outData.length == 0) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        return myss_mac_buf_store_bytes(outData.bytes, (uint64_t)outData.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(outData.bytes, (uint64_t)outData.length, out_token, out_len);
     }
 }
 
-int32_t myss_mac_decode_image_rgba(
+int32_t bloodsnap_mac_decode_image_rgba(
     const uint8_t *bytes,
     uint64_t len,
     uint32_t *out_w,
@@ -999,15 +999,15 @@ int32_t myss_mac_decode_image_rgba(
     uint64_t *out_token,
     uint64_t *out_len
 ) {
-    if (bytes == NULL || len == 0u || len > MYSS_MAC_MAX_BUF_BYTES ||
+    if (bytes == NULL || len == 0u || len > BLOODSNAP_MAC_MAX_BUF_BYTES ||
         out_w == NULL || out_h == NULL || out_scale == NULL ||
         out_cs == NULL || out_token == NULL || out_len == NULL) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_w = 0u;
     *out_h = 0u;
     *out_scale = 1.0;
-    *out_cs = MYSS_CS_UNKNOWN;
+    *out_cs = BLOODSNAP_CS_UNKNOWN;
     *out_token = 0u;
     *out_len = 0u;
 
@@ -1017,7 +1017,7 @@ int32_t myss_mac_decode_image_rgba(
                                          freeWhenDone:NO];
         CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)srcData, NULL);
         if (src == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         double scale = 1.0;
@@ -1034,44 +1034,44 @@ int32_t myss_mac_decode_image_rgba(
         CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
         CFRelease(src);
         if (img == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         uint32_t w = 0u, h = 0u;
-        int32_t cs_tag = MYSS_CS_UNKNOWN;
-        myss_cap_buf_t rgba = {0};
-        bool ok = myss_cgimage_to_straight_rgba(img, &w, &h, &cs_tag, &rgba);
+        int32_t cs_tag = BLOODSNAP_CS_UNKNOWN;
+        bloodsnap_cap_buf_t rgba = {0};
+        bool ok = bloodsnap_cgimage_to_straight_rgba(img, &w, &h, &cs_tag, &rgba);
         CGImageRelease(img);
         if (!ok || rgba.ptr == NULL) {
-            myss_cap_buf_free(&rgba);
-            return MYSS_MAC_ERR_FAILED;
+            bloodsnap_cap_buf_free(&rgba);
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
-        int32_t rc = myss_mac_buf_store_bytes(rgba.ptr, (uint64_t)rgba.len, out_token, out_len);
-        myss_cap_buf_free(&rgba);
-        if (rc != MYSS_MAC_OK) {
+        int32_t rc = bloodsnap_mac_buf_store_bytes(rgba.ptr, (uint64_t)rgba.len, out_token, out_len);
+        bloodsnap_cap_buf_free(&rgba);
+        if (rc != BLOODSNAP_MAC_OK) {
             return rc;
         }
         *out_w = w;
         *out_h = h;
         *out_scale = scale;
         *out_cs = cs_tag;
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
 /* ---- Clipboard (NSPasteboard) ---- */
 
-static int32_t myss_run_pasteboard_block(int32_t (^blk)(NSPasteboard *pb)) {
+static int32_t bloodsnap_run_pasteboard_block(int32_t (^blk)(NSPasteboard *pb)) {
     if ([NSThread isMainThread]) {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        if (pb == nil) return MYSS_MAC_ERR_FAILED;
+        if (pb == nil) return BLOODSNAP_MAC_ERR_FAILED;
         return blk(pb);
     }
     if (NSApp == nil) {
-        return MYSS_MAC_ERR_NO_APP;
+        return BLOODSNAP_MAC_ERR_NO_APP;
     }
-    __block int32_t rc = MYSS_MAC_ERR_FAILED;
+    __block int32_t rc = BLOODSNAP_MAC_ERR_FAILED;
     dispatch_sync(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -1083,66 +1083,66 @@ static int32_t myss_run_pasteboard_block(int32_t (^blk)(NSPasteboard *pb)) {
     return rc;
 }
 
-int32_t myss_mac_clipboard_write_png(const uint8_t *png, uint64_t len) {
-    if (png == NULL || len == 0u || len > MYSS_MAC_MAX_BUF_BYTES) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+int32_t bloodsnap_mac_clipboard_write_png(const uint8_t *png, uint64_t len) {
+    if (png == NULL || len == 0u || len > BLOODSNAP_MAC_MAX_BUF_BYTES) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     @autoreleasepool {
         NSData *copy = [NSData dataWithBytes:png length:(NSUInteger)len];
         if (copy == nil) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        return myss_run_pasteboard_block(^int32_t(NSPasteboard *pb) {
+        return bloodsnap_run_pasteboard_block(^int32_t(NSPasteboard *pb) {
             [pb clearContents];
             BOOL ok = [pb setData:copy forType:NSPasteboardTypePNG];
-            return ok ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+            return ok ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
         });
     }
 }
 
-int32_t myss_mac_clipboard_write_text(const uint8_t *utf8, uint64_t len) {
-    if ((utf8 == NULL && len > 0u) || len > MYSS_MAC_MAX_TEXT_BYTES) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+int32_t bloodsnap_mac_clipboard_write_text(const uint8_t *utf8, uint64_t len) {
+    if ((utf8 == NULL && len > 0u) || len > BLOODSNAP_MAC_MAX_TEXT_BYTES) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     @autoreleasepool {
         NSString *str = (len == 0u)
             ? @""
             : [[NSString alloc] initWithBytes:utf8 length:(NSUInteger)len encoding:NSUTF8StringEncoding];
         if (str == nil) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
-        return myss_run_pasteboard_block(^int32_t(NSPasteboard *pb) {
+        return bloodsnap_run_pasteboard_block(^int32_t(NSPasteboard *pb) {
             [pb clearContents];
             BOOL ok = [pb setString:str forType:NSPasteboardTypeString];
-            return ok ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+            return ok ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
         });
     }
 }
 
-int32_t myss_mac_clipboard_read_png(uint64_t *out_token, uint64_t *out_len) {
+int32_t bloodsnap_mac_clipboard_read_png(uint64_t *out_token, uint64_t *out_len) {
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
     @autoreleasepool {
-        return myss_run_pasteboard_block(^int32_t(NSPasteboard *pb) {
+        return bloodsnap_run_pasteboard_block(^int32_t(NSPasteboard *pb) {
             NSData *png = [pb dataForType:NSPasteboardTypePNG];
             if (png != nil && png.length > 0) {
-                return myss_mac_buf_store_bytes(png.bytes, (uint64_t)png.length, out_token, out_len);
+                return bloodsnap_mac_buf_store_bytes(png.bytes, (uint64_t)png.length, out_token, out_len);
             }
             NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
             if (tiff == nil || tiff.length == 0) {
-                return MYSS_MAC_OK;
+                return BLOODSNAP_MAC_OK;
             }
             CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)tiff, NULL);
             if (src == NULL) {
-                return MYSS_MAC_OK;
+                return BLOODSNAP_MAC_OK;
             }
             CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
             CFRelease(src);
             if (img == NULL) {
-                return MYSS_MAC_OK;
+                return BLOODSNAP_MAC_OK;
             }
             NSMutableData *encoded = [NSMutableData data];
             CGImageDestinationRef dst = CGImageDestinationCreateWithData(
@@ -1153,44 +1153,44 @@ int32_t myss_mac_clipboard_read_png(uint64_t *out_token, uint64_t *out_len) {
             );
             if (dst == NULL) {
                 CGImageRelease(img);
-                return MYSS_MAC_ERR_FAILED;
+                return BLOODSNAP_MAC_ERR_FAILED;
             }
             CGImageDestinationAddImage(dst, img, NULL);
             bool ok = CGImageDestinationFinalize(dst);
             CFRelease(dst);
             CGImageRelease(img);
             if (!ok || encoded.length == 0) {
-                return MYSS_MAC_ERR_FAILED;
+                return BLOODSNAP_MAC_ERR_FAILED;
             }
-            return myss_mac_buf_store_bytes(encoded.bytes, (uint64_t)encoded.length, out_token, out_len);
+            return bloodsnap_mac_buf_store_bytes(encoded.bytes, (uint64_t)encoded.length, out_token, out_len);
         });
     }
 }
 
-int32_t myss_mac_clipboard_read_text(uint64_t *out_token, uint64_t *out_len) {
+int32_t bloodsnap_mac_clipboard_read_text(uint64_t *out_token, uint64_t *out_len) {
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
     @autoreleasepool {
-        return myss_run_pasteboard_block(^int32_t(NSPasteboard *pb) {
+        return bloodsnap_run_pasteboard_block(^int32_t(NSPasteboard *pb) {
             NSString *str = [pb stringForType:NSPasteboardTypeString];
             if (str == nil || str.length == 0) {
-                return MYSS_MAC_OK;
+                return BLOODSNAP_MAC_OK;
             }
             NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
             if (utf8 == nil || utf8.length == 0) {
-                return MYSS_MAC_OK;
+                return BLOODSNAP_MAC_OK;
             }
-            return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+            return bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
         });
     }
 }
 
 /* ---- CoreGraphics + Accelerate/vImage Annotation Renderer ---- */
 
-static bool myss_apply_mosaic_roi(
+static bool bloodsnap_apply_mosaic_roi(
     uint8_t *buf,
     uint32_t w,
     uint32_t h,
@@ -1282,7 +1282,7 @@ static bool myss_apply_mosaic_roi(
     return true;
 }
 
-static bool myss_apply_vimage_blur_roi(
+static bool bloodsnap_apply_vimage_blur_roi(
     uint8_t *buf,
     uint32_t w,
     uint32_t h,
@@ -1308,7 +1308,7 @@ static bool myss_apply_vimage_blur_roi(
     size_t rbpr = rw * 4u;
     size_t bpr = (size_t)w * 4u;
     const size_t strip = 256;
-    myss_cap_buf_t scratch = myss_cap_buf_alloc(rbpr * MIN(rh, 2 * strip), false);
+    bloodsnap_cap_buf_t scratch = bloodsnap_cap_buf_alloc(rbpr * MIN(rh, 2 * strip), false);
     if (scratch.ptr == NULL) return false;
     vImage_Buffer src_v = { .data = buf + (size_t)y0 * bpr + (size_t)x0 * 4u, .height = rh, .width = rw, .rowBytes = bpr };
     vImage_Buffer dst_v = { .data = scratch.ptr, .height = rh, .width = rw, .rowBytes = rbpr };
@@ -1318,17 +1318,17 @@ static bool myss_apply_vimage_blur_roi(
     for (size_t y=0; y<rh; y+=strip) {
         dst_v.height = rh<=2*strip ? rh : MIN(strip,rh-y);
         vImage_Error need=vImageTentConvolve_ARGB8888(&src_v,&dst_v,NULL,0,y,kernel,kernel,NULL,kvImageEdgeExtend|kvImageGetTempBufferSize);
-        if (need<0) { myss_cap_buf_free(&scratch); return false; }
+        if (need<0) { bloodsnap_cap_buf_free(&scratch); return false; }
         capacity=MAX(capacity,need);
         if (rh<=2*strip) {
             need=vImageTentConvolve_ARGB8888(&dst_v,&src_v,NULL,0,0,kernel,kernel,NULL,kvImageEdgeExtend|kvImageGetTempBufferSize);
-            if (need<0) { myss_cap_buf_free(&scratch); return false; }
+            if (need<0) { bloodsnap_cap_buf_free(&scratch); return false; }
             capacity=MAX(capacity,need);
             break;
         }
     }
-    myss_cap_buf_t temp=myss_cap_buf_alloc(MAX(1,capacity),false);
-    if (!temp.ptr) { myss_cap_buf_free(&scratch); return false; }
+    bloodsnap_cap_buf_t temp=bloodsnap_cap_buf_alloc(MAX(1,capacity),false);
+    if (!temp.ptr) { bloodsnap_cap_buf_free(&scratch); return false; }
     vImage_Error err = kvImageNoError;
     if (rh <= 2 * strip) {
         err = vImageTentConvolve_ARGB8888(&src_v, &dst_v, temp.ptr, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
@@ -1356,12 +1356,12 @@ static bool myss_apply_vimage_blur_roi(
             }
         }
     }
-    myss_cap_buf_free(&temp);
-    myss_cap_buf_free(&scratch);
+    bloodsnap_cap_buf_free(&temp);
+    bloodsnap_cap_buf_free(&scratch);
     return err == kvImageNoError;
 }
 
-bool myss_apply_rgba_effect(CGContextRef ctx, int kind, CGRect rect, double scale, double strength) {
+bool bloodsnap_apply_rgba_effect(CGContextRef ctx, int kind, CGRect rect, double scale, double strength) {
     CGContextFlush(ctx);
     uint8_t *pixels = CGBitmapContextGetData(ctx);
     uint32_t w = (uint32_t)CGBitmapContextGetWidth(ctx);
@@ -1371,18 +1371,18 @@ bool myss_apply_rgba_effect(CGContextRef ctx, int kind, CGRect rect, double scal
     int y0 = (int)floor(CGRectGetMinY(rect) * scale);
     int x1 = (int)ceil(CGRectGetMaxX(rect) * scale);
     int y1 = (int)ceil(CGRectGetMaxY(rect) * scale);
-    if (kind == MYSS_CMD_MOSAIC) {
+    if (kind == BLOODSNAP_CMD_MOSAIC) {
         int block = (int)llround((strength >= 2.0 ? strength : 10.0) * scale);
-        return myss_apply_mosaic_roi(pixels, w, h, x0, y0, x1, y1, block);
+        return bloodsnap_apply_mosaic_roi(pixels, w, h, x0, y0, x1, y1, block);
     }
-    if (kind == MYSS_CMD_BLUR) {
+    if (kind == BLOODSNAP_CMD_BLUR) {
         int radius = (int)llround((strength >= 1.0 ? strength : 8.0) * scale);
-        return myss_apply_vimage_blur_roi(pixels, w, h, x0, y0, x1, y1, radius);
+        return bloodsnap_apply_vimage_blur_roi(pixels, w, h, x0, y0, x1, y1, radius);
     }
     return false;
 }
 
-static void myss_draw_ct_text(
+static void bloodsnap_draw_ct_text(
     CGContextRef ctx,
     NSString *text,
     CGFloat x,
@@ -1422,7 +1422,7 @@ static void myss_draw_ct_text(
     CFRelease(font);
 }
 
-int32_t myss_mac_render_annotations_rgba(
+int32_t bloodsnap_mac_render_annotations_rgba(
     const uint8_t *base_rgba,
     uint64_t len,
     uint32_t w,
@@ -1434,43 +1434,43 @@ int32_t myss_mac_render_annotations_rgba(
     uint64_t *out_len
 ) {
     if (base_rgba == NULL || out_token == NULL || out_len == NULL || out_token == out_len) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     if ((cmds_f64_len % 12u) != 0u || (cmds_f64_len > 0u && cmds_f64 == NULL)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_token = 0u;
     *out_len = 0u;
 
     size_t total = 0;
-    if (!myss_validate_rgba_dims(w, h, len, &total)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (!bloodsnap_validate_rgba_dims(w, h, len, &total)) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
 
     @autoreleasepool {
-        myss_cap_buf_t work_buf = myss_cap_buf_alloc(total, false);
+        bloodsnap_cap_buf_t work_buf = bloodsnap_cap_buf_alloc(total, false);
         uint8_t *work = work_buf.ptr;
         if (work == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         size_t pixel_count = (size_t)w * (size_t)h;
-        if (myss_rgba_has_non_opaque_alpha(base_rgba, pixel_count)) {
-            myss_premultiply_rgba_into(base_rgba, work, pixel_count);
+        if (bloodsnap_rgba_has_non_opaque_alpha(base_rgba, pixel_count)) {
+            bloodsnap_premultiply_rgba_into(base_rgba, work, pixel_count);
         } else {
             memcpy(work, base_rgba, total);
         }
 
-        CGColorSpaceRef cs = myss_create_colorspace(MYSS_CS_SRGB);
+        CGColorSpaceRef cs = bloodsnap_create_colorspace(BLOODSNAP_CS_SRGB);
         if (cs == NULL) {
-            myss_cap_buf_free(&work_buf);
-            return MYSS_MAC_ERR_FAILED;
+            bloodsnap_cap_buf_free(&work_buf);
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
         CGContextRef ctx = CGBitmapContextCreate(work, w, h, 8, (size_t)w * 4u, cs, bi);
         if (ctx == NULL) {
             CGColorSpaceRelease(cs);
-            myss_cap_buf_free(&work_buf);
-            return MYSS_MAC_ERR_FAILED;
+            bloodsnap_cap_buf_free(&work_buf);
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         double s = (scale > 0.0 && isfinite(scale)) ? scale : 1.0;
@@ -1495,12 +1495,12 @@ int32_t myss_mac_render_annotations_rgba(
             double rh = fabs(y2 - y1);
             CGRect rect = CGRectMake((CGFloat)rx, (CGFloat)ry, (CGFloat)rw, (CGFloat)rh);
 
-            if (kind == MYSS_CMD_MOSAIC || kind == MYSS_CMD_BLUR) {
-                if (!myss_apply_rgba_effect(ctx, kind, rect, s, ex1)) {
+            if (kind == BLOODSNAP_CMD_MOSAIC || kind == BLOODSNAP_CMD_BLUR) {
+                if (!bloodsnap_apply_rgba_effect(ctx, kind, rect, s, ex1)) {
                     CGContextRelease(ctx);
                     CGColorSpaceRelease(cs);
-                    myss_cap_buf_free(&work_buf);
-                    return MYSS_MAC_ERR_FAILED;
+                    bloodsnap_cap_buf_free(&work_buf);
+                    return BLOODSNAP_MAC_ERR_FAILED;
                 }
                 continue;
             }
@@ -1512,7 +1512,7 @@ int32_t myss_mac_render_annotations_rgba(
             CGContextSetLineCap(ctx, kCGLineCapRound);
             CGContextSetLineJoin(ctx, kCGLineJoinRound);
 
-            if (kind == MYSS_CMD_RECT) {
+            if (kind == BLOODSNAP_CMD_RECT) {
                 if (ex2 > 0.5 && rw > 0.0 && rh > 0.0) {
                     CGFloat rad = (CGFloat)ex2;
                     CGFloat maxR = (CGFloat)(fmin(rw, rh) * 0.5);
@@ -1530,25 +1530,25 @@ int32_t myss_mac_render_annotations_rgba(
                 } else {
                     CGContextStrokeRect(ctx, rect);
                 }
-            } else if (kind == MYSS_CMD_ELLIPSE) {
+            } else if (kind == BLOODSNAP_CMD_ELLIPSE) {
                 if (ex1 >= 0.5) {
                     CGContextFillEllipseInRect(ctx, rect);
                 } else {
                     CGContextStrokeEllipseInRect(ctx, rect);
                 }
-            } else if (kind == MYSS_CMD_LINE || kind == MYSS_CMD_PEN) {
+            } else if (kind == BLOODSNAP_CMD_LINE || kind == BLOODSNAP_CMD_PEN) {
                 CGContextBeginPath(ctx);
                 CGContextMoveToPoint(ctx, (CGFloat)x1, (CGFloat)y1);
                 CGContextAddLineToPoint(ctx, (CGFloat)x2, (CGFloat)y2);
                 CGContextStrokePath(ctx);
-            } else if (kind == MYSS_CMD_MARKER) {
+            } else if (kind == BLOODSNAP_CMD_MARKER) {
                 CGContextSetRGBStrokeColor(ctx, (CGFloat)cr, (CGFloat)cg, (CGFloat)cb, (CGFloat)(ca * 0.45));
                 CGContextSetLineCap(ctx, kCGLineCapSquare);
                 CGContextBeginPath(ctx);
                 CGContextMoveToPoint(ctx, (CGFloat)x1, (CGFloat)y1);
                 CGContextAddLineToPoint(ctx, (CGFloat)x2, (CGFloat)y2);
                 CGContextStrokePath(ctx);
-            } else if (kind == MYSS_CMD_ARROW) {
+            } else if (kind == BLOODSNAP_CMD_ARROW) {
                 double dx = x2 - x1;
                 double dy = y2 - y1;
                 double dist = hypot(dx, dy);
@@ -1576,7 +1576,7 @@ int32_t myss_mac_render_annotations_rgba(
                     CGContextClosePath(ctx);
                     CGContextFillPath(ctx);
                 }
-            } else if (kind == MYSS_CMD_SPOTLIGHT) {
+            } else if (kind == BLOODSNAP_CMD_SPOTLIGHT) {
                 double dim_a = (ca > 0.0) ? ca : 0.55;
                 CGContextSetRGBFillColor(ctx, (CGFloat)cr, (CGFloat)cg, (CGFloat)cb, (CGFloat)dim_a);
                 CGRect full = CGRectMake(0.0, 0.0, (CGFloat)((double)w / s), (CGFloat)((double)h / s));
@@ -1584,7 +1584,7 @@ int32_t myss_mac_render_annotations_rgba(
                 CGContextAddRect(ctx, full);
                 CGContextAddRect(ctx, rect);
                 CGContextEOFillPath(ctx);
-            } else if (kind == MYSS_CMD_COUNTER) {
+            } else if (kind == BLOODSNAP_CMD_COUNTER) {
                 double rad = (ex2 >= 6.0) ? ex2 : fmax(11.0, sw * 3.5);
                 CGRect circle = CGRectMake((CGFloat)(x1 - rad), (CGFloat)(y1 - rad), (CGFloat)(rad * 2.0), (CGFloat)(rad * 2.0));
                 CGContextFillEllipseInRect(ctx, circle);
@@ -1597,10 +1597,10 @@ int32_t myss_mac_render_annotations_rgba(
                 CGFloat comps[4] = { 1.0, 1.0, 1.0, 1.0 };
                 CGColorRef white = CGColorCreate(cs, comps);
                 if (white != NULL) {
-                    myss_draw_ct_text(ctx, label, (CGFloat)x1, (CGFloat)y1, (CGFloat)(rad * 1.15), true, true, white);
+                    bloodsnap_draw_ct_text(ctx, label, (CGFloat)x1, (CGFloat)y1, (CGFloat)(rad * 1.15), true, true, white);
                     CGColorRelease(white);
                 }
-            } else if (kind == MYSS_CMD_TEXT) {
+            } else if (kind == BLOODSNAP_CMD_TEXT) {
                 CGFloat fsize = (sw >= 8.0) ? (CGFloat)sw : 16.0;
                 long code = llround(ex1);
                 NSString *label = nil;
@@ -1615,7 +1615,7 @@ int32_t myss_mac_render_annotations_rgba(
                 CGFloat comps[4] = { (CGFloat)cr, (CGFloat)cg, (CGFloat)cb, (CGFloat)ca };
                 CGColorRef col = CGColorCreate(cs, comps);
                 if (col != NULL) {
-                    myss_draw_ct_text(ctx, label, (CGFloat)x1, (CGFloat)y1, fsize, (ex2 >= 0.5), false, col);
+                    bloodsnap_draw_ct_text(ctx, label, (CGFloat)x1, (CGFloat)y1, fsize, (ex2 >= 0.5), false, col);
                     CGColorRelease(col);
                 }
             }
@@ -1626,11 +1626,11 @@ int32_t myss_mac_render_annotations_rgba(
         CGContextRelease(ctx);
         CGColorSpaceRelease(cs);
 
-        if (myss_rgba_has_non_opaque_alpha(work, (size_t)w * (size_t)h)) {
-            myss_unpremultiply_rgba_inplace(work, (size_t)w * (size_t)h);
+        if (bloodsnap_rgba_has_non_opaque_alpha(work, (size_t)w * (size_t)h)) {
+            bloodsnap_unpremultiply_rgba_inplace(work, (size_t)w * (size_t)h);
         }
-        int32_t rc = myss_mac_buf_store_bytes(work, (uint64_t)total, out_token, out_len);
-        myss_cap_buf_free(&work_buf);
+        int32_t rc = bloodsnap_mac_buf_store_bytes(work, (uint64_t)total, out_token, out_len);
+        bloodsnap_cap_buf_free(&work_buf);
         return rc;
     }
 }

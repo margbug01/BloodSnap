@@ -1,19 +1,19 @@
 #pragma once
 #import "ui_language.h"
 
-typedef NS_ENUM(NSInteger, MyssInkTool) {
+typedef NS_ENUM(NSInteger, BloodSnapInkTool) {
     InkOff, InkPen, InkMarker, InkArrow, InkBox, InkEllipse, InkStep, InkText, InkSpotlight
 };
 
-@interface MyssInkStroke : NSObject
-@property MyssInkTool tool;
+@interface BloodSnapInkStroke : NSObject
+@property BloodSnapInkTool tool;
 @property NSPoint start, end;
 @property(nonatomic,strong) NSBezierPath *path;
 @property(nonatomic,copy) NSString *label;
 @property double fadeAt;
 @end
 
-@implementation MyssInkStroke
+@implementation BloodSnapInkStroke
 - (void)paint:(NSRect)bounds opacity:(CGFloat)alpha {
     NSRect rect = NSMakeRect(MIN(_start.x,_end.x), MIN(_start.y,_end.y), fabs(_start.x-_end.x), fabs(_start.y-_end.y));
     NSBezierPath *shape = _path;
@@ -67,17 +67,17 @@ typedef NS_ENUM(NSInteger, MyssInkTool) {
 }
 @end
 
-@interface MyssRecordingInk : NSView
-@property(nonatomic,strong) NSMutableArray<MyssInkStroke *> *strokes;
-@property(nonatomic,strong) MyssInkStroke *draft;
+@interface BloodSnapRecordingInk : NSView
+@property(nonatomic,strong) NSMutableArray<BloodSnapInkStroke *> *strokes;
+@property(nonatomic,strong) BloodSnapInkStroke *draft;
 @property(nonatomic,strong) NSTextField *text;
 @property(nonatomic,strong) NSButton *fade;
 @property(nonatomic,weak) NSPopUpButton *micPicker;
 @property(nonatomic,strong) NSTimer *animation;
-@property MyssInkTool tool;
+@property BloodSnapInkTool tool;
 @end
 
-@implementation MyssRecordingInk
+@implementation BloodSnapRecordingInk
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (void)choose:(NSPopUpButton *)sender {
     _tool = sender.indexOfSelectedItem;
@@ -103,12 +103,12 @@ typedef NS_ENUM(NSInteger, MyssInkTool) {
 - (void)mouseDown:(NSEvent *)event {
     if (_tool == InkOff || (_tool == InkText && !_text.stringValue.length)) return;
     if (!_strokes) _strokes = [NSMutableArray array];
-    _draft = [MyssInkStroke new];
+    _draft = [BloodSnapInkStroke new];
     _draft.tool = _tool;
     _draft.start = _draft.end = [self convertPoint:event.locationInWindow fromView:nil];
     if (_tool == InkStep) {
         NSInteger index = 1;
-        for (MyssInkStroke *s in _strokes) if (s.tool == InkStep) index = s.label.integerValue + 1;
+        for (BloodSnapInkStroke *s in _strokes) if (s.tool == InkStep) index = s.label.integerValue + 1;
         _draft.label = @(index).stringValue;
     } else if (_tool == InkText) _draft.label = _text.stringValue;
     else if (_tool == InkPen || _tool == InkMarker) {
@@ -135,9 +135,9 @@ typedef NS_ENUM(NSInteger, MyssInkTool) {
     if (_fade.state == NSControlStateValueOn) {
         _draft.fadeAt = CACurrentMediaTime() + 2.6;
         if (!_animation) {
-            __weak MyssRecordingInk *weak = self;
+            __weak BloodSnapRecordingInk *weak = self;
             _animation = [NSTimer timerWithTimeInterval:1.0/30 repeats:YES block:^(NSTimer *timer) {
-                MyssRecordingInk *ink = weak;
+                BloodSnapRecordingInk *ink = weak;
                 BOOL pending = NO;
                 double now = CACurrentMediaTime();
                 for (NSInteger i = ink.strokes.count; i > 0; --i) {
@@ -162,7 +162,7 @@ typedef NS_ENUM(NSInteger, MyssInkTool) {
         NSRectFill(dirty);
     }
     double now = CACurrentMediaTime();
-    for (MyssInkStroke *s in _strokes) {
+    for (BloodSnapInkStroke *s in _strokes) {
         if (s.path && !NSIntersectsRect(NSInsetRect(s.path.bounds,-11,-11),dirty)) continue;
         CGFloat alpha = s.fadeAt ? MIN(1, MAX(0, (s.fadeAt-now)*2)) : 1;
         [s paint:self.bounds opacity:alpha];

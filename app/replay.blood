@@ -1,8 +1,8 @@
-/// Offline `--longshot-replay` verification oracle for MySs long-screenshot stitching.
+/// Offline `--longshot-replay` verification oracle for BloodSnap long-screenshot stitching.
 /// Supports deterministic synthetic self-test scenarios (gentle, fast, bidirectional,
 /// fixed sidebars, floating overlays, idle animated insets, and golden pixel RMSE judge)
 /// as well as replaying recorded PNG frame folders (`--dir <folder>`).
-namespace myss
+namespace bloodsnap
 
 @derive(Eq, Show)
 pub struct ReplayScenarioResult {
@@ -15,11 +15,11 @@ pub struct ReplayScenarioResult {
 
 /// Generates a rich non-periodic page texture where every horizontal row has distinct
 /// visual structure across all 16 SIMD digest bands.
-pub fn make_replay_page(width: u32, height: u32) -> myss_core.PixelBuffer {
-    let buf = myss_core.pixel_buffer_blank(
+pub fn make_replay_page(width: u32, height: u32) -> bloodsnap_core.PixelBuffer {
+    let buf = bloodsnap_core.pixel_buffer_blank(
         width,
         height,
-        myss_core.rgba(248u8, 249u8, 252u8, 255u8),
+        bloodsnap_core.rgba(248u8, 249u8, 252u8, 255u8),
         1.0,
     )
     for y in 0..height {
@@ -34,7 +34,7 @@ pub fn make_replay_page(width: u32, height: u32) -> myss_core.PixelBuffer {
                 let r = ((28u32 + block * 23u32 + (x / 16u32) * 11u32) % 210u32).to_u8()
                 let g = ((44u32 + phase * 17u32 + sub * 13u32) % 200u32).to_u8()
                 let b = ((68u32 + block * 13u32 + (x % 31u32) * 5u32) % 220u32).to_u8()
-                let _ = myss_core.set_pixel(mut buf, x, y, myss_core.rgba(r, g, b, 255u8))
+                let _ = bloodsnap_core.set_pixel(mut buf, x, y, bloodsnap_core.rgba(r, g, b, 255u8))
             }
         }
     }
@@ -42,9 +42,9 @@ pub fn make_replay_page(width: u32, height: u32) -> myss_core.PixelBuffer {
 }
 
 priv fn paint_rect_solid(
-    mut buf: myss_core.PixelBuffer,
-    box_r: myss_core.IntRect,
-    color: myss_core.Rgba,
+    mut buf: bloodsnap_core.PixelBuffer,
+    box_r: bloodsnap_core.IntRect,
+    color: bloodsnap_core.Rgba,
 ) {
     let x0 = if box_r.x < 0i32 { 0u32 } else { box_r.x.to_u32() }
     let y0 = if box_r.y < 0i32 { 0u32 } else { box_r.y.to_u32() }
@@ -66,39 +66,39 @@ priv fn paint_rect_solid(
     }
     for y in y0..y1 {
         for x in x0..x1 {
-            let _ = myss_core.set_pixel(mut buf, x, y, color)
+            let _ = bloodsnap_core.set_pixel(mut buf, x, y, color)
         }
     }
 }
 
-priv fn paint_fixed_left_sidebar(mut frame: myss_core.PixelBuffer, side_w: u32) {
+priv fn paint_fixed_left_sidebar(mut frame: bloodsnap_core.PixelBuffer, side_w: u32) {
     // Distinct vertical sections (dark header, bright active pill, slate menu, warm badge)
     // so shifted rows differ strongly in both luma/chroma and horizontal gradient energy.
     for y in 0..frame.height {
         let sec = (y / 28u32) % 4u32
         let bg = if sec == 0u32 {
-            myss_core.rgba(28u8, 34u8, 48u8, 255u8)
+            bloodsnap_core.rgba(28u8, 34u8, 48u8, 255u8)
         } else if sec == 1u32 {
-            myss_core.rgba(220u8, 232u8, 252u8, 255u8)
+            bloodsnap_core.rgba(220u8, 232u8, 252u8, 255u8)
         } else if sec == 2u32 {
-            myss_core.rgba(46u8, 108u8, 188u8, 255u8)
+            bloodsnap_core.rgba(46u8, 108u8, 188u8, 255u8)
         } else {
-            myss_core.rgba(240u8, 196u8, 86u8, 255u8)
+            bloodsnap_core.rgba(240u8, 196u8, 86u8, 255u8)
         }
         let fg = if sec == 1u32 || sec == 3u32 {
-            myss_core.rgba(24u8, 28u8, 36u8, 255u8)
+            bloodsnap_core.rgba(24u8, 28u8, 36u8, 255u8)
         } else {
-            myss_core.rgba(244u8, 248u8, 255u8, 255u8)
+            bloodsnap_core.rgba(244u8, 248u8, 255u8, 255u8)
         }
         for x in 0..side_w {
             let stripe = ((x + (y % 7u32)) % 5u32) < 2u32 && x >= 3u32 && x + 3u32 < side_w
-            let _ = myss_core.set_pixel(mut frame, x, y, if stripe { fg } else { bg })
+            let _ = bloodsnap_core.set_pixel(mut frame, x, y, if stripe { fg } else { bg })
         }
     }
 }
 
-priv fn paint_floating_badge(mut frame: myss_core.PixelBuffer, box_r: myss_core.IntRect) {
-    paint_rect_solid(mut frame, box_r, myss_core.rgba(22u8, 30u8, 48u8, 255u8))
+priv fn paint_floating_badge(mut frame: bloodsnap_core.PixelBuffer, box_r: bloodsnap_core.IntRect) {
+    paint_rect_solid(mut frame, box_r, bloodsnap_core.rgba(22u8, 30u8, 48u8, 255u8))
     // High-contrast icon/label glyph pattern inside the floating overlay badge
     let x0 = box_r.x.to_u32()
     let y0 = box_r.y.to_u32()
@@ -107,7 +107,7 @@ priv fn paint_floating_badge(mut frame: myss_core.PixelBuffer, box_r: myss_core.
     for y in (y0 + 1u32)..(y1 - 1u32) {
         for x in (x0 + 1u32)..(x1 - 1u32) {
             if ((x + y) % 3u32) == 0u32 {
-                let _ = myss_core.set_pixel(mut frame, x, y, myss_core.rgba(255u8, 92u8, 108u8, 255u8))
+                let _ = bloodsnap_core.set_pixel(mut frame, x, y, bloodsnap_core.rgba(255u8, 92u8, 108u8, 255u8))
             }
         }
     }
@@ -115,21 +115,21 @@ priv fn paint_floating_badge(mut frame: myss_core.PixelBuffer, box_r: myss_core.
 
 priv fn scenario_gentle_scroll() -> ReplayScenarioResult {
     let page = make_replay_page(160u32, 320u32)
-    let ctx = myss_core.scroll_context_stitcher_new(4000u32)
+    let ctx = bloodsnap_core.scroll_context_stitcher_new(4000u32)
     let ys: Vec<i32> = [0i32, 30i32, 60i32, 90i32, 120i32, 150i32]
     for i in 0..ys.len() {
-        let f = myss_core.pixel_buffer_crop(
+        let f = bloodsnap_core.pixel_buffer_crop(
             page,
-            myss_core.IntRect { x: 0i32, y: ys[i], w: 160i32, h: 120i32 },
+            bloodsnap_core.IntRect { x: 0i32, y: ys[i], w: 160i32, h: 120i32 },
         )
-        let _ = myss_core.scroll_context_push_frame(mut ctx, f, true)
+        let _ = bloodsnap_core.scroll_context_push_frame(mut ctx, f, true)
     }
-    let actual = myss_core.scroll_context_export(ctx)
-    let golden = myss_core.pixel_buffer_crop(
+    let actual = bloodsnap_core.scroll_context_export(ctx)
+    let golden = bloodsnap_core.pixel_buffer_crop(
         page,
-        myss_core.IntRect { x: 0i32, y: 0i32, w: 160i32, h: 270i32 },
+        bloodsnap_core.IntRect { x: 0i32, y: 0i32, w: 160i32, h: 270i32 },
     )
-    let report = myss_core.judge_stitched_against_golden(actual, golden, 0i32, 0.01)
+    let report = bloodsnap_core.judge_stitched_against_golden(actual, golden, 0i32, 0.01)
     ReplayScenarioResult {
         name: "gentle_downward_scroll",
         passed: report.passed,
@@ -141,21 +141,21 @@ priv fn scenario_gentle_scroll() -> ReplayScenarioResult {
 
 priv fn scenario_fast_large_step() -> ReplayScenarioResult {
     let page = make_replay_page(160u32, 360u32)
-    let ctx = myss_core.scroll_context_stitcher_new(4000u32)
+    let ctx = bloodsnap_core.scroll_context_stitcher_new(4000u32)
     let ys: Vec<i32> = [0i32, 64i32, 128i32, 192i32]
     for i in 0..ys.len() {
-        let f = myss_core.pixel_buffer_crop(
+        let f = bloodsnap_core.pixel_buffer_crop(
             page,
-            myss_core.IntRect { x: 0i32, y: ys[i], w: 160i32, h: 120i32 },
+            bloodsnap_core.IntRect { x: 0i32, y: ys[i], w: 160i32, h: 120i32 },
         )
-        let _ = myss_core.scroll_context_push_frame(mut ctx, f, true)
+        let _ = bloodsnap_core.scroll_context_push_frame(mut ctx, f, true)
     }
-    let actual = myss_core.scroll_context_export(ctx)
-    let golden = myss_core.pixel_buffer_crop(
+    let actual = bloodsnap_core.scroll_context_export(ctx)
+    let golden = bloodsnap_core.pixel_buffer_crop(
         page,
-        myss_core.IntRect { x: 0i32, y: 0i32, w: 160i32, h: 312i32 },
+        bloodsnap_core.IntRect { x: 0i32, y: 0i32, w: 160i32, h: 312i32 },
     )
-    let report = myss_core.judge_stitched_against_golden(actual, golden, 0i32, 0.01)
+    let report = bloodsnap_core.judge_stitched_against_golden(actual, golden, 0i32, 0.01)
     ReplayScenarioResult {
         name: "fast_large_step_scroll",
         passed: report.passed,
@@ -167,21 +167,21 @@ priv fn scenario_fast_large_step() -> ReplayScenarioResult {
 
 priv fn scenario_bidirectional_scroll() -> ReplayScenarioResult {
     let page = make_replay_page(160u32, 320u32)
-    let ctx = myss_core.scroll_context_stitcher_new(4000u32)
+    let ctx = bloodsnap_core.scroll_context_stitcher_new(4000u32)
     let ys: Vec<i32> = [0i32, 45i32, 90i32, 45i32, 135i32]
     for i in 0..ys.len() {
-        let f = myss_core.pixel_buffer_crop(
+        let f = bloodsnap_core.pixel_buffer_crop(
             page,
-            myss_core.IntRect { x: 0i32, y: ys[i], w: 160i32, h: 120i32 },
+            bloodsnap_core.IntRect { x: 0i32, y: ys[i], w: 160i32, h: 120i32 },
         )
-        let _ = myss_core.scroll_context_push_frame(mut ctx, f, true)
+        let _ = bloodsnap_core.scroll_context_push_frame(mut ctx, f, true)
     }
-    let actual = myss_core.scroll_context_export(ctx)
-    let golden = myss_core.pixel_buffer_crop(
+    let actual = bloodsnap_core.scroll_context_export(ctx)
+    let golden = bloodsnap_core.pixel_buffer_crop(
         page,
-        myss_core.IntRect { x: 0i32, y: 0i32, w: 160i32, h: 255i32 },
+        bloodsnap_core.IntRect { x: 0i32, y: 0i32, w: 160i32, h: 255i32 },
     )
-    let report = myss_core.judge_stitched_against_golden(actual, golden, 0i32, 0.01)
+    let report = bloodsnap_core.judge_stitched_against_golden(actual, golden, 0i32, 0.01)
     ReplayScenarioResult {
         name: "bidirectional_down_then_up",
         passed: report.passed,
@@ -193,27 +193,27 @@ priv fn scenario_bidirectional_scroll() -> ReplayScenarioResult {
 
 priv fn scenario_fixed_sidebar_exclusion() -> ReplayScenarioResult {
     let page = make_replay_page(224u32, 260u32)
-    let f0 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 0i32, w: 224i32, h: 120i32 })
-    let f1 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 40i32, w: 224i32, h: 120i32 })
-    let f2 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 80i32, w: 224i32, h: 120i32 })
+    let f0 = bloodsnap_core.pixel_buffer_crop(page, bloodsnap_core.IntRect { x: 0i32, y: 0i32, w: 224i32, h: 120i32 })
+    let f1 = bloodsnap_core.pixel_buffer_crop(page, bloodsnap_core.IntRect { x: 0i32, y: 40i32, w: 224i32, h: 120i32 })
+    let f2 = bloodsnap_core.pixel_buffer_crop(page, bloodsnap_core.IntRect { x: 0i32, y: 80i32, w: 224i32, h: 120i32 })
     paint_fixed_left_sidebar(mut f0, 52u32)
     paint_fixed_left_sidebar(mut f1, 52u32)
     paint_fixed_left_sidebar(mut f2, 52u32)
 
-    let d0 = myss_core.build_frame_digest(f0, false)
-    let d1 = myss_core.build_frame_digest(f1, false)
-    let panel_opt = myss_core.detect_scroll_side_panels(d0, d1, 40i32, 0u32, 120u32)
+    let d0 = bloodsnap_core.build_frame_digest(f0, false)
+    let d1 = bloodsnap_core.build_frame_digest(f1, false)
+    let panel_opt = bloodsnap_core.detect_scroll_side_panels(d0, d1, 40i32, 0u32, 120u32)
     let side_ok = if panel_opt is .Some(sp) {
         sp.content_left_px > 0u32 && sp.ignored_bands != 0u16
     } else {
         false
     }
 
-    let ctx = myss_core.scroll_context_stitcher_new(4000u32)
-    let _ = myss_core.scroll_context_push_frame(mut ctx, f0, true)
-    let _ = myss_core.scroll_context_push_frame(mut ctx, f1, true)
-    let _ = myss_core.scroll_context_push_frame(mut ctx, f2, true)
-    let actual = myss_core.scroll_context_export(ctx)
+    let ctx = bloodsnap_core.scroll_context_stitcher_new(4000u32)
+    let _ = bloodsnap_core.scroll_context_push_frame(mut ctx, f0, true)
+    let _ = bloodsnap_core.scroll_context_push_frame(mut ctx, f1, true)
+    let _ = bloodsnap_core.scroll_context_push_frame(mut ctx, f2, true)
+    let actual = bloodsnap_core.scroll_context_export(ctx)
     let ok = side_ok && actual.height == 200u32
     ReplayScenarioResult {
         name: "fixed_left_sidebar_exclusion",
@@ -226,13 +226,13 @@ priv fn scenario_fixed_sidebar_exclusion() -> ReplayScenarioResult {
 
 priv fn scenario_floating_overlay_detection() -> ReplayScenarioResult {
     let page = make_replay_page(180u32, 240u32)
-    let f0 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 0i32, w: 180i32, h: 120i32 })
-    let f1 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 40i32, w: 180i32, h: 120i32 })
-    let badge = myss_core.IntRect { x: 64i32, y: 48i32, w: 48i32, h: 32i32 }
+    let f0 = bloodsnap_core.pixel_buffer_crop(page, bloodsnap_core.IntRect { x: 0i32, y: 0i32, w: 180i32, h: 120i32 })
+    let f1 = bloodsnap_core.pixel_buffer_crop(page, bloodsnap_core.IntRect { x: 0i32, y: 40i32, w: 180i32, h: 120i32 })
+    let badge = bloodsnap_core.IntRect { x: 64i32, y: 48i32, w: 48i32, h: 32i32 }
     paint_floating_badge(mut f0, badge)
     paint_floating_badge(mut f1, badge)
 
-    let overlays = myss_core.detect_floating_overlays(f0, f1, 40i32, 0u32, 120u32)
+    let overlays = bloodsnap_core.detect_floating_overlays(f0, f1, 40i32, 0u32, 120u32)
     let ok = !overlays.is_empty()
     ReplayScenarioResult {
         name: "floating_overlay_detection",
@@ -245,18 +245,18 @@ priv fn scenario_floating_overlay_detection() -> ReplayScenarioResult {
 
 priv fn scenario_idle_animated_inset_rejection() -> ReplayScenarioResult {
     let page = make_replay_page(180u32, 140u32)
-    let base = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 0i32, w: 180i32, h: 120i32 })
+    let base = bloodsnap_core.pixel_buffer_crop(page, bloodsnap_core.IntRect { x: 0i32, y: 0i32, w: 180i32, h: 120i32 })
     let tick1 = base.clone()
     let tick2 = base.clone()
-    let inset = myss_core.IntRect { x: 64i32, y: 40i32, w: 48i32, h: 32i32 }
-    paint_rect_solid(mut tick1, inset, myss_core.rgba(20u8, 190u8, 140u8, 255u8))
-    paint_rect_solid(mut tick2, inset, myss_core.rgba(240u8, 140u8, 30u8, 255u8))
+    let inset = bloodsnap_core.IntRect { x: 64i32, y: 40i32, w: 48i32, h: 32i32 }
+    paint_rect_solid(mut tick1, inset, bloodsnap_core.rgba(20u8, 190u8, 140u8, 255u8))
+    paint_rect_solid(mut tick2, inset, bloodsnap_core.rgba(240u8, 140u8, 30u8, 255u8))
 
-    let ctx = myss_core.scroll_context_stitcher_new(4000u32)
-    let _ = myss_core.scroll_context_push_frame(mut ctx, base, true)
-    let o1 = myss_core.scroll_context_push_frame(mut ctx, tick1, false)
-    let o2 = myss_core.scroll_context_push_frame(mut ctx, tick2, false)
-    let actual = myss_core.scroll_context_export(ctx)
+    let ctx = bloodsnap_core.scroll_context_stitcher_new(4000u32)
+    let _ = bloodsnap_core.scroll_context_push_frame(mut ctx, base, true)
+    let o1 = bloodsnap_core.scroll_context_push_frame(mut ctx, tick1, false)
+    let o2 = bloodsnap_core.scroll_context_push_frame(mut ctx, tick2, false)
+    let actual = bloodsnap_core.scroll_context_export(ctx)
     let ok = actual.height == 120u32
         && ctx.stats.frames_ignored_idle_inset >= 1u32
         && o1 is .NoMove
@@ -286,10 +286,10 @@ pub fn run_longshot_replay_self_test() -> Vec<ReplayScenarioResult> {
 /// `<dir>/stitched.png`, and compares against `<dir>/golden.png` when present.
 pub fn run_longshot_replay_dir(
     dir_path: str,
-) -> u8 needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+) -> u8 needs { bloodsnap_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
     let entries = try { std.sys.Fs.list(dir_path)? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("myss[replay]: failed to list directory: $dir_path")
+            std.sys.Stdio.eprintln("BloodSnap[replay]: failed to list directory: $dir_path")
             return 2u8
         }
     }
@@ -305,39 +305,39 @@ pub fn run_longshot_replay_dir(
     }
     names.sort()
     if names.is_empty() {
-        std.sys.Stdio.eprintln("myss[replay]: no input PNG frames in $dir_path")
+        std.sys.Stdio.eprintln("BloodSnap[replay]: no input PNG frames in $dir_path")
         return 2u8
     }
 
-    let ctx = myss_core.scroll_context_stitcher_new(myss_core.SCROLL_DEFAULT_MAX_HEIGHT_PX)
+    let ctx = bloodsnap_core.scroll_context_stitcher_new(bloodsnap_core.SCROLL_DEFAULT_MAX_HEIGHT_PX)
     for i in 0..names.len() {
         let full = std.path.join(dir_path, names[i])
         let raw = try { std.sys.Fs.read(full)? } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("myss[replay]: failed to read $full")
+                std.sys.Stdio.eprintln("BloodSnap[replay]: failed to read $full")
                 return 2u8
             }
         }
-        let img = try { myss_mac.MacHost.decode_image(raw)? } catch {
+        let img = try { bloodsnap_mac.MacHost.decode_image(raw)? } catch {
             err => {
-                std.sys.Stdio.eprintln("myss[replay]: decode failed on $full (${std.text.show(err)})")
+                std.sys.Stdio.eprintln("BloodSnap[replay]: decode failed on $full (${std.text.show(err)})")
                 return 3u8
             }
         }
-        let _ = myss_core.scroll_context_push_frame(mut ctx, img, true)
+        let _ = bloodsnap_core.scroll_context_push_frame(mut ctx, img, true)
     }
 
-    let stitched = myss_core.scroll_context_export(ctx)
-    let out_png = try { myss_mac.MacHost.encode_png(stitched)? } catch {
+    let stitched = bloodsnap_core.scroll_context_export(ctx)
+    let out_png = try { bloodsnap_mac.MacHost.encode_png(stitched)? } catch {
         err => {
-            std.sys.Stdio.eprintln("myss[replay]: encode failed (${std.text.show(err)})")
+            std.sys.Stdio.eprintln("BloodSnap[replay]: encode failed (${std.text.show(err)})")
             return 3u8
         }
     }
     let out_path = std.path.join(dir_path, "stitched.png")
     let _ = try { std.sys.Fs.write(out_path, out_png)? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("myss[replay]: failed to write $out_path")
+            std.sys.Stdio.eprintln("BloodSnap[replay]: failed to write $out_path")
             return 2u8
         }
     }
@@ -347,13 +347,13 @@ pub fn run_longshot_replay_dir(
         let g_raw = try { std.sys.Fs.read(g_path)? } catch {
             std.sys.IoError { .. } => return 2u8
         }
-        let golden = try { myss_mac.MacHost.decode_image(g_raw)? } catch {
+        let golden = try { bloodsnap_mac.MacHost.decode_image(g_raw)? } catch {
             err => {
-                std.sys.Stdio.eprintln("myss[replay]: golden decode failed (${std.text.show(err)})")
+                std.sys.Stdio.eprintln("BloodSnap[replay]: golden decode failed (${std.text.show(err)})")
                 return 3u8
             }
         }
-        let report = myss_core.judge_stitched_against_golden(stitched, golden, 4i32, 0.05)
+        let report = bloodsnap_core.judge_stitched_against_golden(stitched, golden, 4i32, 0.05)
         let _ = try {
             std.sys.Stdio.write_out(
                 "longshot-replay dir=$dir_path frames=${names.len()} stitched=${stitched.width}x${stitched.height} golden_pass=${report.passed} height_diff=${report.height_diff_px} rmse=${report.pixel_rmse}\n",
@@ -377,7 +377,7 @@ pub fn run_longshot_replay_dir(
 /// CLI handler for `--longshot-replay [--self-test | --dir <folder>]`.
 pub fn run_longshot_replay_cli(
     args: [str],
-) -> u8 needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+) -> u8 needs { bloodsnap_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
     if args.len() >= 3u64 && args[1u64] == "--dir" {
         return run_longshot_replay_dir(args[2u64])
     }
@@ -396,7 +396,7 @@ pub fn run_longshot_replay_cli(
         }
     }
     let _ = try {
-        std.sys.Stdio.write_out("MySs longshot-replay: ${passed_count}/${results.len()} scenarios passed\n")?
+        std.sys.Stdio.write_out("BloodSnap longshot-replay: ${passed_count}/${results.len()} scenarios passed\n")?
     } catch {
         std.sys.IoError { .. } => return 5u8
     }

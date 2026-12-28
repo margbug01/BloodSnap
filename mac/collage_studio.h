@@ -1,6 +1,6 @@
 // Blood computes the placement. ImageIO decodes one cell at a time at the
 // requested output resolution so preview never needs all full-size bitmaps.
-@interface MyssCollageWindowController : NSObject <NSWindowDelegate>
+@interface BloodSnapCollageWindowController : NSObject <NSWindowDelegate>
 @property(nonatomic,strong) NSWindow *window;
 @property(nonatomic,strong) NSImageView *previewView;
 @property(nonatomic,strong) NSSegmentedControl *layoutSeg, *alignment;
@@ -12,19 +12,19 @@
 @property(nonatomic,strong) NSTextField *status;
 @property(nonatomic,strong) NSButton *save, *left, *right, *remove;
 @property(nonatomic,strong) NSScrollView *strip;
-@property(nonatomic,strong) NSMutableArray<MyssCapture *> *items;
+@property(nonatomic,strong) NSMutableArray<BloodSnapCapture *> *items;
 @property(nonatomic,strong) NSArray<NSValue *> *cells;
 @property NSSize canvas, output;
 @property NSInteger selected;
 @property int64_t revision;
 @end
-static MyssCollageWindowController *g_collage_ctrl;
+static BloodSnapCollageWindowController *g_collage_ctrl;
 static const NSUInteger collage_limit = 16;
 static int64_t collage_revision;
 
-@interface MyssCollagePreview : NSImageView
+@interface BloodSnapCollagePreview : NSImageView
 @end
-@implementation MyssCollagePreview
+@implementation BloodSnapCollagePreview
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     if (![sender.draggingPasteboard canReadObjectForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}]) return NSDragOperationNone;
     self.layer.borderColor = NSColor.systemBlueColor.CGColor;
@@ -35,13 +35,13 @@ static int64_t collage_revision;
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     self.layer.borderWidth = 0;
     NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
-    return urls.count && [(MyssCollageWindowController *)self.window.delegate importURLs:urls];
+    return urls.count && [(BloodSnapCollageWindowController *)self.window.delegate importURLs:urls];
 }
 @end
 
-@interface MyssCollageCard : NSButton
+@interface BloodSnapCollageCard : NSButton
 @end
-@implementation MyssCollageCard
+@implementation BloodSnapCollageCard
 - (void)mouseDown:(NSEvent *)event {
     [self sendAction:self.action to:self.target];
     NSView *strip = self.superview;
@@ -68,15 +68,15 @@ static int64_t collage_revision;
     self.alphaValue = 1;
     self.layer.zPosition = 0;
     self.frame = origin;
-    [(MyssCollageWindowController *)self.target moveFrom:self.tag to:destination];
+    [(BloodSnapCollageWindowController *)self.target moveFrom:self.tag to:destination];
 }
 @end
 
-@implementation MyssCollageWindowController
+@implementation BloodSnapCollageWindowController
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     _window.delegate = nil;
-    myss_mac_event_push(MYSS_EVENT_COLLAGE_CLOSED,0,0,0,0,0,0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_COLLAGE_CLOSED,0,0,0,0,0,0);
     if (g_collage_ctrl == self) g_collage_ctrl = nil;
 }
 - (CGImageRef)render:(BOOL)preview CF_RETURNS_RETAINED {
@@ -97,7 +97,7 @@ static int64_t collage_revision;
     CGContextScaleCTM(ctx,w/_canvas.width,h/_canvas.height);
     CGContextSetInterpolationQuality(ctx,kCGInterpolationHigh);
     for (NSUInteger i=0; i<_items.count; i++) @autoreleasepool {
-        MyssCapture *item = _items[i];
+        BloodSnapCapture *item = _items[i];
         NSRect cell = _cells[i].rectValue;
         cell.origin.y = _canvas.height-NSMaxY(cell);
         CGFloat scale = MIN(cell.size.width/item.pixels.width,cell.size.height/item.pixels.height);
@@ -137,7 +137,7 @@ static int64_t collage_revision;
     _columns.enabled = _layoutSeg.selectedSegment >= 2;
     _gapLabel.accessibilityLabel=_gap.accessibilityLabel;
     _alignment.enabled = _layoutSeg.selectedSegment == 2;
-    _gapLabel.stringValue = [NSString stringWithFormat:myss_ui(@"间距 %ld px",@"間距 %ld px",@"Gap %ld px"),(long)_gap.integerValue];
+    _gapLabel.stringValue = [NSString stringWithFormat:bloodsnap_ui(@"间距 %ld px",@"間距 %ld px",@"Gap %ld px"),(long)_gap.integerValue];
     _revision = ++collage_revision;
     _cells = nil;
     _save.enabled = NO;
@@ -146,8 +146,8 @@ static int64_t collage_revision;
     NSView *strip = [[NSView alloc] initWithFrame:NSMakeRect(0,0,MAX(1u,_items.count*112),84)];
     uint16_t sizes[2*collage_limit];
     for (NSUInteger i=0; i<_items.count; i++) {
-        MyssCapture *item = _items[i];
-        NSButton *card = [[MyssCollageCard alloc] initWithFrame:NSMakeRect(i*112+2,2,106,80)];
+        BloodSnapCapture *item = _items[i];
+        NSButton *card = [[BloodSnapCollageCard alloc] initWithFrame:NSMakeRect(i*112+2,2,106,80)];
         card.target = self;
         card.action = @selector(choose:);
         card.title = @"";
@@ -170,9 +170,9 @@ static int64_t collage_revision;
     }
     _strip.documentView = strip;
     [self selectIndex:MIN(_selected,(NSInteger)_items.count-1)];
-    if (_items.count && myss_mac_event_push_bytes(MYSS_EVENT_COLLAGE_LAYOUT,_layoutSeg.selectedSegment,_revision,_gap.integerValue,_columns.indexOfSelectedItem+2,
-            (const uint8_t *)sizes,4*_items.count) != MYSS_MAC_OK) {
-        _status.stringValue = myss_ui(@"无法预览",@"無法預覽",@"Preview unavailable");
+    if (_items.count && bloodsnap_mac_event_push_bytes(BLOODSNAP_EVENT_COLLAGE_LAYOUT,_layoutSeg.selectedSegment,_revision,_gap.integerValue,_columns.indexOfSelectedItem+2,
+            (const uint8_t *)sizes,4*_items.count) != BLOODSNAP_MAC_OK) {
+        _status.stringValue = bloodsnap_ui(@"无法预览",@"無法預覽",@"Preview unavailable");
     }
 }
 - (void)moveItem:(NSButton *)sender {
@@ -181,7 +181,7 @@ static int64_t collage_revision;
 }
 - (void)moveFrom:(NSInteger)from to:(NSInteger)to {
     if (from == to || (NSUInteger)from >= _items.count || (NSUInteger)to >= _items.count) return;
-    MyssCapture *item = _items[from];
+    BloodSnapCapture *item = _items[from];
     [_items removeObjectAtIndex:from];
     [_items insertObject:item atIndex:to];
     _selected = to;
@@ -192,10 +192,10 @@ static int64_t collage_revision;
     [_items removeObjectAtIndex:_selected];
     [self requestLayout:sender];
 }
-- (BOOL)append:(NSArray<MyssCapture *> *)items {
+- (BOOL)append:(NSArray<BloodSnapCapture *> *)items {
     if (!items.count) return YES;
     if (_items.count + items.count > collage_limit) {
-        _status.stringValue = myss_ui(@"最多 16 张图片",@"最多 16 張圖片",@"Up to 16 images");
+        _status.stringValue = bloodsnap_ui(@"最多 16 张图片",@"最多 16 張圖片",@"Up to 16 images");
         return NO;
     }
     _selected = _items.count;
@@ -205,7 +205,7 @@ static int64_t collage_revision;
 }
 - (BOOL)importURLs:(NSArray<NSURL *> *)urls {
     if (urls.count + _items.count > collage_limit) {
-        _status.stringValue = myss_ui(@"最多 16 张图片",@"最多 16 張圖片",@"Up to 16 images");
+        _status.stringValue = bloodsnap_ui(@"最多 16 张图片",@"最多 16 張圖片",@"Up to 16 images");
         return NO;
     }
     NSMutableArray *items = [NSMutableArray array];
@@ -213,9 +213,9 @@ static int64_t collage_revision;
         NSNumber *length = nil;
         [url getResourceValue:&length forKey:NSURLFileSizeKey error:nil];
         NSData *data = url.isFileURL && length && length.unsignedLongLongValue <= 128*1024*1024 ? [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil] : nil;
-        MyssCapture *item = [MyssCapture capture:data];
+        BloodSnapCapture *item = [BloodSnapCapture capture:data];
         if (!item) {
-            _status.stringValue = [myss_ui(@"无法读取或图片过大 · ",@"無法讀取或圖片過大 · ",@"Unreadable or oversized image · ") stringByAppendingString:url.lastPathComponent];
+            _status.stringValue = [bloodsnap_ui(@"无法读取或图片过大 · ",@"無法讀取或圖片過大 · ",@"Unreadable or oversized image · ") stringByAppendingString:url.lastPathComponent];
             return NO;
         }
         item.title = url.lastPathComponent;
@@ -245,18 +245,18 @@ static int64_t collage_revision;
     (void)sender;
     NSSavePanel *panel = NSSavePanel.savePanel;
     panel.allowedContentTypes = @[UTTypePNG];
-    panel.nameFieldStringValue = @"MySs-Collage.png";
+    panel.nameFieldStringValue = @"BloodSnap-Collage.png";
     if ([panel runModal] != NSModalResponseOK) return;
     @autoreleasepool {
-        _status.stringValue = [self exportPNG:panel.URL] ? myss_ui(@"已导出",@"已匯出",@"Exported") : myss_ui(@"导出失败",@"匯出失敗",@"Export failed");
+        _status.stringValue = [self exportPNG:panel.URL] ? bloodsnap_ui(@"已导出",@"已匯出",@"Exported") : bloodsnap_ui(@"导出失败",@"匯出失敗",@"Export failed");
     }
-    myss_mac_reclaim_memory();
+    bloodsnap_mac_reclaim_memory();
 }
 @end
 
-void myss_mac_collage_layout(int64_t revision, uint32_t w, uint32_t h, const int32_t *cells, uint64_t count) {
+void bloodsnap_mac_collage_layout(int64_t revision, uint32_t w, uint32_t h, const int32_t *cells, uint64_t count) {
     @autoreleasepool {
-        MyssCollageWindowController *c = g_collage_ctrl;
+        BloodSnapCollageWindowController *c = g_collage_ctrl;
         if (!c || revision != c.revision || !w || !h || !cells || count != 4*c.items.count) return;
         NSMutableArray *rects = [NSMutableArray array];
         for (NSUInteger i=0; i<count; i+=4) {
@@ -268,7 +268,7 @@ void myss_mac_collage_layout(int64_t revision, uint32_t w, uint32_t h, const int
         c.output = NSMakeSize(MAX(1,floor(w*scale)), MAX(1,floor(h*scale)));
         CGImageRef image = [c render:YES];
         if (!image) {
-            c.status.stringValue = myss_ui(@"无法预览",@"無法預覽",@"Preview unavailable");
+            c.status.stringValue = bloodsnap_ui(@"无法预览",@"無法預覽",@"Preview unavailable");
             return;
         }
         c.previewView.image = [[NSImage alloc] initWithCGImage:image size:NSZeroSize];
@@ -278,26 +278,26 @@ void myss_mac_collage_layout(int64_t revision, uint32_t w, uint32_t h, const int
     }
 }
 
-static MyssCollageWindowController *win_build_collage_controller(void) {
-    MyssCollageWindowController *c = [MyssCollageWindowController new];
+static BloodSnapCollageWindowController *win_build_collage_controller(void) {
+    BloodSnapCollageWindowController *c = [BloodSnapCollageWindowController new];
     c.items = [NSMutableArray array];
     c.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,770,564) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
     c.window.contentMinSize = NSMakeSize(700,420);
     c.window.releasedWhenClosed = NO;
     c.window.sharingType = NSWindowSharingNone;
-    c.window.title = myss_ui(@"拼图工作室",@"拼圖工作室",@"Collage Studio");
+    c.window.title = bloodsnap_ui(@"拼图工作室",@"拼圖工作室",@"Collage Studio");
     c.window.delegate = c;
     NSView *v = c.window.contentView;
-    NSArray *labels = @[myss_ui(@"横向",@"橫向",@"Horizontal"),myss_ui(@"纵向",@"縱向",@"Vertical"),myss_ui(@"网格",@"網格",@"Grid"),myss_ui(@"瀑布流",@"瀑布流",@"Masonry")];
+    NSArray *labels = @[bloodsnap_ui(@"横向",@"橫向",@"Horizontal"),bloodsnap_ui(@"纵向",@"縱向",@"Vertical"),bloodsnap_ui(@"网格",@"網格",@"Grid"),bloodsnap_ui(@"瀑布流",@"瀑布流",@"Masonry")];
     c.layoutSeg = [NSSegmentedControl segmentedControlWithLabels:labels trackingMode:NSSegmentSwitchTrackingSelectOne target:c action:@selector(requestLayout:)];
     c.layoutSeg.selectedSegment = 0;
     c.layoutSeg.frame = NSMakeRect(16,520,380,28);
     c.layoutSeg.autoresizingMask = NSViewMinYMargin;
     [v addSubview:c.layoutSeg];
-    NSButton *importButton = capture_button(myss_ui(@"导入图片…",@"匯入圖片…",@"Import…"),c,@selector(onImport:),NSMakeRect(488,520,128,28));
+    NSButton *importButton = capture_button(bloodsnap_ui(@"导入图片…",@"匯入圖片…",@"Import…"),c,@selector(onImport:),NSMakeRect(488,520,128,28));
     importButton.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
     [v addSubview:importButton];
-    c.save = capture_button(myss_ui(@"导出 PNG…",@"匯出 PNG…",@"Export PNG…"),c,@selector(onExport:),NSMakeRect(622,520,132,28));
+    c.save = capture_button(bloodsnap_ui(@"导出 PNG…",@"匯出 PNG…",@"Export PNG…"),c,@selector(onExport:),NSMakeRect(622,520,132,28));
     c.save.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
     [v addSubview:c.save];
     c.save.bezelColor = NSColor.systemBlueColor;
@@ -310,33 +310,33 @@ static MyssCollageWindowController *win_build_collage_controller(void) {
     c.gap = [NSSlider sliderWithValue:24 minValue:0 maxValue:120 target:c action:@selector(requestLayout:)];
     c.gap.frame = NSMakeRect(108,486,130,22);
     c.gap.continuous = NO;
-    c.gap.accessibilityLabel = myss_ui(@"间距",@"間距",@"Spacing");
+    c.gap.accessibilityLabel = bloodsnap_ui(@"间距",@"間距",@"Spacing");
     c.background = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(254,484,134,26)];
-    [c.background addItemsWithTitles:@[myss_ui(@"浅灰背景",@"淺灰背景",@"Light gray"),myss_ui(@"纯白背景",@"純白背景",@"White"),myss_ui(@"深色背景",@"深色背景",@"Charcoal"),myss_ui(@"透明背景",@"透明背景",@"Transparent")]];
-    c.background.accessibilityLabel = myss_ui(@"背景",@"背景",@"Background");
+    [c.background addItemsWithTitles:@[bloodsnap_ui(@"浅灰背景",@"淺灰背景",@"Light gray"),bloodsnap_ui(@"纯白背景",@"純白背景",@"White"),bloodsnap_ui(@"深色背景",@"深色背景",@"Charcoal"),bloodsnap_ui(@"透明背景",@"透明背景",@"Transparent")]];
+    c.background.accessibilityLabel = bloodsnap_ui(@"背景",@"背景",@"Background");
     c.columns = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(400,484,110,26)];
-    for (int i=2;i<=4;i++) [c.columns addItemWithTitle:[NSString stringWithFormat:myss_ui(@"%d 列",@"%d 欄",@"%d columns"),i]];
-    c.columns.accessibilityLabel=myss_ui(@"网格列数",@"網格欄數",@"Grid columns");
+    for (int i=2;i<=4;i++) [c.columns addItemWithTitle:[NSString stringWithFormat:bloodsnap_ui(@"%d 列",@"%d 欄",@"%d columns"),i]];
+    c.columns.accessibilityLabel=bloodsnap_ui(@"网格列数",@"網格欄數",@"Grid columns");
     c.columns.target = c.background.target = c;
     c.columns.action = c.background.action = @selector(requestLayout:);
-    c.alignment = [NSSegmentedControl segmentedControlWithLabels:@[myss_ui(@"起始",@"起始",@"Start"),myss_ui(@"居中",@"置中",@"Center"),myss_ui(@"末尾",@"末尾",@"End")] trackingMode:NSSegmentSwitchTrackingSelectOne target:c action:@selector(requestLayout:)];
+    c.alignment = [NSSegmentedControl segmentedControlWithLabels:@[bloodsnap_ui(@"起始",@"起始",@"Start"),bloodsnap_ui(@"居中",@"置中",@"Center"),bloodsnap_ui(@"末尾",@"末尾",@"End")] trackingMode:NSSegmentSwitchTrackingSelectOne target:c action:@selector(requestLayout:)];
     c.alignment.frame = NSMakeRect(520,484,164,26);
     c.alignment.selectedSegment = 1;
-    c.alignment.accessibilityLabel = myss_ui(@"网格内对齐",@"網格內對齊",@"Alignment in grid cells");
-    c.alignment.toolTip = myss_ui(@"网格内对齐",@"網格內對齊",@"Alignment in grid cells");
+    c.alignment.accessibilityLabel = bloodsnap_ui(@"网格内对齐",@"網格內對齊",@"Alignment in grid cells");
+    c.alignment.toolTip = bloodsnap_ui(@"网格内对齐",@"網格內對齊",@"Alignment in grid cells");
     for (NSControl *control in @[c.gapLabel,c.gap,c.background,c.columns,c.alignment]) {
         control.autoresizingMask = NSViewMinYMargin;
         [v addSubview:control];
     }
-    c.previewView = [[MyssCollagePreview alloc] initWithFrame:NSMakeRect(16,158,738,314)];
+    c.previewView = [[BloodSnapCollagePreview alloc] initWithFrame:NSMakeRect(16,158,738,314)];
     [c.previewView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     c.previewView.wantsLayer = YES;
     c.previewView.layer.cornerRadius = 10;
     c.previewView.layer.backgroundColor = [NSColor.systemGrayColor colorWithAlphaComponent:.09].CGColor;
-    c.previewView.toolTip = myss_ui(@"拖入图片，在下方拖动缩略图排序",@"拖入圖片，在下方拖曳縮圖排序",@"Drop images here. Drag thumbnails below to reorder.");
+    c.previewView.toolTip = bloodsnap_ui(@"拖入图片，在下方拖动缩略图排序",@"拖入圖片，在下方拖曳縮圖排序",@"Drop images here. Drag thumbnails below to reorder.");
     c.previewView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     c.previewView.imageScaling = NSImageScaleProportionallyUpOrDown;
-    c.previewView.accessibilityLabel = myss_ui(@"拼图预览",@"拼圖預覽",@"Collage preview");
+    c.previewView.accessibilityLabel = bloodsnap_ui(@"拼图预览",@"拼圖預覽",@"Collage preview");
     [v addSubview:c.previewView];
     c.strip = [[NSScrollView alloc] initWithFrame:NSMakeRect(16,50,738,100)];
     c.strip.autoresizingMask = NSViewWidthSizable;
@@ -349,9 +349,9 @@ static MyssCollageWindowController *win_build_collage_controller(void) {
     c.status.accessibilityLabel = c.previewView.accessibilityLabel;
     c.status.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [v addSubview:c.status];
-    c.left = capture_button(myss_ui(@"左移",@"左移",@"Move Left"),c,@selector(moveItem:),NSMakeRect(438,12,100,28));
-    c.right = capture_button(myss_ui(@"右移",@"右移",@"Move Right"),c,@selector(moveItem:),NSMakeRect(542,12,110,28));
-    c.remove = capture_button(myss_ui(@"移除",@"移除",@"Remove"),c,@selector(removeItem:),NSMakeRect(656,12,98,28));
+    c.left = capture_button(bloodsnap_ui(@"左移",@"左移",@"Move Left"),c,@selector(moveItem:),NSMakeRect(438,12,100,28));
+    c.right = capture_button(bloodsnap_ui(@"右移",@"右移",@"Move Right"),c,@selector(moveItem:),NSMakeRect(542,12,110,28));
+    c.remove = capture_button(bloodsnap_ui(@"移除",@"移除",@"Remove"),c,@selector(removeItem:),NSMakeRect(656,12,98,28));
     for (NSButton *button in @[c.left,c.right,c.remove]) {
         button.autoresizingMask = NSViewMinXMargin;
         [v addSubview:button];
@@ -359,7 +359,7 @@ static MyssCollageWindowController *win_build_collage_controller(void) {
     [c requestLayout:nil];
     return c;
 }
-static BOOL collage_open(NSArray<MyssCapture *> *items) {
+static BOOL collage_open(NSArray<BloodSnapCapture *> *items) {
     if (!g_collage_ctrl) {
         g_collage_ctrl = win_build_collage_controller();
         [g_collage_ctrl.window center];
@@ -369,8 +369,8 @@ static BOOL collage_open(NSArray<MyssCapture *> *items) {
     [g_collage_ctrl.window makeKeyAndOrderFront:nil];
     return ok;
 }
-int32_t myss_mac_collage_window_show(void) {
-    if (!NSApp) return MYSS_MAC_ERR_NO_APP;
-    return collage_open(@[]) ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+int32_t bloodsnap_mac_collage_window_show(void) {
+    if (!NSApp) return BLOODSNAP_MAC_ERR_NO_APP;
+    return collage_open(@[]) ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
 }
-void myss_mac_collage_window_close(void) { [g_collage_ctrl.window close]; }
+void bloodsnap_mac_collage_window_close(void) { [g_collage_ctrl.window close]; }

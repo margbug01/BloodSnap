@@ -1,4 +1,4 @@
-# MySs 与 MSnip 1.5.4 功能核对（早期基线）
+# BloodSnap 与 MSnip 1.5.4 功能核对（早期基线）
 
 以下保留改造前的功能差距与历史测量。当前版本新增了历史落盘、翻译工作区、系统声音、长图重锁等能力，最新测试范围及未验收项请看 [64 项验收记录](CHECKS.md)。
 
@@ -24,7 +24,7 @@
 | [智能粘贴](mac/mac_windows.m#L1383) | 区域和全屏共用入口。普通应用获得 PNG，访达获得图片与文件 URL，常见终端获得路径。 | 专用剪贴板测试三种表示，未向真实应用粘贴。自动生成的 PNG 在后续复制时清理超过一天的文件。 |
 | [设置](mac/settings_window.h#L11) | 六页、三语、经典或磨砂或液态玻璃外观、识字窗口位置、服务配置。 | 设置回显和三语渲染通过。外观用于设置、识字和翻译窗口，旧系统玻璃回退到磨砂。部分错误消息仍使用英文。 |
 | [快捷键](mac/shortcuts.h#L15) | 录制、查冲突和恢复默认。区域 ⌥A，全屏 ⌥⇧A，延时 ⌥W，长截图 ⌥F，贴图 ⌥P，识字 ⌥E，录屏 ⌥R，暂存 ⌥Q，截图翻译 ⌥D，划词 ⌥X，替换 ⌥⇧X。 | 已测默认键位与重复组合，其他应用占用以系统注册结果为准。 |
-| [更新](mac/update_check.h#L18) | 模型与服务页可设置 HTTPS 发布地址，返回 JSON 的 `tag_name` 或 `version`，如 `v1.2.3`。 | 仓库没有 MySs 发布源。未配置时提示设置，未验证真实发布端。 |
+| [更新](mac/update_check.h#L18) | 模型与服务页可设置 HTTPS 发布地址，返回 JSON 的 `tag_name` 或 `version`，如 `v1.2.3`。 | 仓库没有 BloodSnap 发布源。未配置时提示设置，未验证真实发布端。 |
 
 ## 识字与翻译
 
@@ -59,4 +59,4 @@
 
 另在同一安装版主进程中连续执行 `swift scripts/measure-longshot.swift 20`。20 轮全部达到目标尺寸并确认子进程退出。停止后中位数为 35.00 MiB，范围 25.24–35.38 MiB。第 8 轮出现一次阶跃，最后 5 轮为 34.92–35.25 MiB。此轮合计采样峰值最高 89.64 MiB。结束后 `leaks` 报告 0 个泄漏，`vmmap` 未再列出空闲大块。尚未确定第 8 轮变化的原因。
 
-以上数字仅覆盖停止路径。另用 `swift scripts/measure-longshot.swift --export /Applications/MySs.app/Contents/MacOS/MySs` 直接启动同一子进程，解码实际输出并核对 140 条横线的位置、缩略图尺寸和进程退出。`bash scripts/check-recording.sh` 逐像素验证横向、纵向、短选区、撤销后覆盖和 DPI。`bash scripts/check-overlay.sh --library` 用专用剪贴板验证映射跨文件关闭仍可读取、历史淘汰后释放及 JPEG 写出。
+以上数字仅覆盖停止路径。另用 `swift scripts/measure-longshot.swift --export /Applications/BloodSnap.app/Contents/MacOS/BloodSnap` 直接启动同一子进程，解码实际输出并核对 140 条横线的位置、缩略图尺寸和进程退出。`bash scripts/check-recording.sh` 逐像素验证横向、纵向、短选区、撤销后覆盖和 DPI。`bash scripts/check-overlay.sh --library` 用专用剪贴板验证映射跨文件关闭仍可读取、历史淘汰后释放及 JPEG 写出。

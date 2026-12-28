@@ -23,8 +23,8 @@ void showSettings(HWND);
 namespace {
 struct ReleaseBitmap { void operator()(HBITMAP p) const { DeleteObject(p); } };
 using Image = std::unique_ptr<HBITMAP__, ReleaseBitmap>;
-constexpr wchar_t mainClass[]=L"MySs.Windows.Preview";
-constexpr wchar_t pinClass[]=L"MySs.Image.Pin";
+constexpr wchar_t mainClass[]=L"BloodSnap.Windows.Preview";
+constexpr wchar_t pinClass[]=L"BloodSnap.Image.Pin";
 constexpr UINT trayMessage=WM_APP+1;
 enum Action { Region=10, Screen, Delayed, PinClipboard, QuickCopy, ClosePins, Open, Quit, History=20, Translation, Diagnostics, Collage, Settings };
 enum class Phase { Ready, Waiting, Capturing };
@@ -40,14 +40,14 @@ Command commands[]={
     {Delayed,L"延时截图",L"3 秒后框选",0}, {QuickCopy,L"全屏复制",L"直接复制到剪贴板",0},
     {PinClipboard,L"剪贴板贴图",L"Alt + P",'P'}, {ClosePins,L"收起全部贴图",L"双击单张也可关闭",0}
 };
-void error(const wchar_t *message) { MessageBoxW(home,message,L"MySs",MB_ICONWARNING|MB_OK); }
+void error(const wchar_t *message) { MessageBoxW(home,message,L"BloodSnap",MB_ICONWARNING|MB_OK); }
 void diagnostics() {
     wchar_t version[256]; OSVERSIONINFOEXW os{}; os.dwOSVersionInfoSize=sizeof os;
     GetVersionExW(reinterpret_cast<OSVERSIONINFOW*>(&os));
     UINT dpi=home ? GetDpiForWindow(home) : GetDpiForSystem();
     swprintf_s(version,L"Windows %lu.%lu（构建 %lu）\\nDPI %u\\n托盘 %s\\n截图编辑器 已连接\\nWindows OCR 已连接\\n翻译工作区 已连接\\n历史记录 默认关闭",
                os.dwMajorVersion,os.dwMinorVersion,os.dwBuildNumber,dpi,tray.hWnd?L"可用":L"不可用");
-    MessageBoxW(home,version,L"MySs 诊断",MB_ICONINFORMATION|MB_OK);
+    MessageBoxW(home,version,L"BloodSnap 诊断",MB_ICONINFORMATION|MB_OK);
 }
 int px(int value,UINT dpi) { return MulDiv(value,dpi,96); }
 Image capture(RECT bounds) {
@@ -73,7 +73,7 @@ bool writePng(HBITMAP bitmap,const wchar_t *path) {
 bool save(HWND owner,HBITMAP bitmap) {
     SYSTEMTIME t; GetLocalTime(&t);
     wchar_t path[MAX_PATH];
-    swprintf_s(path,L"MySs-%04u%02u%02u-%02u%02u%02u.png",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
+    swprintf_s(path,L"BloodSnap-%04u%02u%02u-%02u%02u%02u.png",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
     OPENFILENAMEW dialog{}; dialog.lStructSize=sizeof dialog;
     dialog.hwndOwner=owner; dialog.lpstrFile=path; dialog.nMaxFile=MAX_PATH;
     dialog.lpstrFilter=L"PNG 图片\0*.png\0"; dialog.lpstrDefExt=L"png";
@@ -159,7 +159,7 @@ bool pin(HBITMAP bitmap) {
     RECT r=m.rcWork;
     double scale=std::min({1.,.75*(r.right-r.left)/info.bmWidth,.75*(r.bottom-r.top)/info.bmHeight});
     int w=std::max(1,int(info.bmWidth*scale)), h=std::max(1,int(info.bmHeight*scale));
-    HWND p=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,pinClass,L"MySs 贴图",WS_POPUP,
+    HWND p=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,pinClass,L"BloodSnap 贴图",WS_POPUP,
         std::clamp(pt.x-w/2,r.left,r.right-w),std::clamp(pt.y-h/2,r.top,r.bottom-h),w,h,nullptr,nullptr,instance,nullptr);
     if(!p) return false;
     SetWindowLongPtrW(p,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(image.release()));
@@ -209,7 +209,7 @@ void startCapture() {
     if(!tray.hWnd) showHome();
 }
 void trayMenu() {
-    HMENU menu=CreatePopupMenu(); AppendMenuW(menu,MF_STRING,Open,L"打开 MySs");
+    HMENU menu=CreatePopupMenu(); AppendMenuW(menu,MF_STRING,Open,L"打开 BloodSnap");
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     for(auto &c:commands) AppendMenuW(menu,MF_STRING,c.action,c.label);
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
@@ -218,7 +218,7 @@ void trayMenu() {
     AppendMenuW(menu,MF_STRING,Diagnostics,L"诊断信息");
     AppendMenuW(menu,MF_STRING,Collage,L"拼图工作室");
     AppendMenuW(menu,MF_STRING,Settings,L"设置");
-    AppendMenuW(menu,MF_SEPARATOR,0,nullptr); AppendMenuW(menu,MF_STRING,Quit,L"退出 MySs");
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr); AppendMenuW(menu,MF_STRING,Quit,L"退出 BloodSnap");
     POINT pt; GetCursorPos(&pt); SetForegroundWindow(home);
     int action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,home,nullptr);
     DestroyMenu(menu); PostMessageW(home,WM_NULL,0,0);
@@ -227,7 +227,7 @@ void trayMenu() {
 void installTray() {
     tray.cbSize=sizeof tray; tray.hWnd=home; tray.uID=1;
     tray.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP; tray.uCallbackMessage=trayMessage;
-    tray.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101)); wcscpy_s(tray.szTip,L"MySs · 截图与贴图");
+    tray.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101)); wcscpy_s(tray.szTip,L"BloodSnap · 截图与贴图");
     if(!Shell_NotifyIconW(NIM_ADD,&tray)) { tray.hWnd=nullptr; showHome(); }
 }
 void layout(HWND window) {
@@ -260,7 +260,7 @@ LRESULT CALLBACK homeProc(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
         PAINTSTRUCT ps; HDC dc=BeginPaint(window,&ps); UINT dpi=GetDpiForWindow(window);
         HBRUSH bg=CreateSolidBrush(RGB(242,246,251)); FillRect(dc,&ps.rcPaint,bg); DeleteObject(bg);
         DrawIconEx(dc,px(16,dpi),px(12,dpi),tray.hIcon,px(58,dpi),px(58,dpi),0,nullptr,DI_NORMAL);
-        text(dc,dpi,82,16,21,700,RGB(26,36,54),L"MySs");
+        text(dc,dpi,82,16,21,700,RGB(26,36,54),L"BloodSnap");
         text(dc,dpi,82,46,13,400,RGB(80,95,117),L"快捷操作    /    Windows 预览版");
         text(dc,dpi,22,355,13,400,RGB(73,91,116),tray.hWnd ? L"关闭窗口后仍在托盘运行，右键托盘图标可退出。" : L"托盘不可用，关闭窗口将退出。");
         EndPaint(window,&ps);return 0;
@@ -331,7 +331,7 @@ static int runApp(HINSTANCE app,LPWSTR args) {
     ULONG_PTR gdip=0; Gdiplus::GdiplusStartupInput input;
     if(Gdiplus::GdiplusStartup(&gdip,&input,nullptr)!=Gdiplus::Ok) return 1;
     if(!wcscmp(args,L"--self-test")) { int rc=selfTest(); Gdiplus::GdiplusShutdown(gdip);return rc; }
-    HANDLE guard=CreateMutexW(nullptr,FALSE,L"Local\\MySs.Preview.Desktop");
+    HANDLE guard=CreateMutexW(nullptr,FALSE,L"Local\\BloodSnap.Preview.Desktop");
     if(guard && GetLastError()==ERROR_ALREADY_EXISTS) {
         HWND other=FindWindowW(mainClass,nullptr); if(other) PostMessageW(other,WM_COMMAND,Open,0);
         CloseHandle(guard); Gdiplus::GdiplusShutdown(gdip);return 0;
@@ -344,7 +344,7 @@ static int runApp(HINSTANCE app,LPWSTR args) {
     taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
     UINT dpi=GetDpiForSystem(); DWORD style=WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN;
     RECT r{0,0,px(450,dpi),px(395,dpi)}; AdjustWindowRectExForDpi(&r,style,FALSE,0,dpi);
-    if(!CreateWindowW(mainClass,L"MySs",style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,app,nullptr)) return 6;
+    if(!CreateWindowW(mainClass,L"BloodSnap",style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,app,nullptr)) return 6;
     installTray(); showHome();
     MSG message{};
     while(GetMessageW(&message,nullptr,0,0)>0) {
@@ -369,11 +369,11 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,LPWSTR args,int) {
         if (setDpi) setDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         return runApp(app,args);
     } catch (const std::exception& e) {
-        wchar_t message[512]; swprintf_s(message,L"MySs 启动失败：%hs",e.what());
-        MessageBoxW(nullptr,message,L"MySs",MB_ICONERROR|MB_OK); return 1;
+        wchar_t message[512]; swprintf_s(message,L"BloodSnap 启动失败：%hs",e.what());
+        MessageBoxW(nullptr,message,L"BloodSnap",MB_ICONERROR|MB_OK); return 1;
     } catch (const wchar_t* message) {
-        MessageBoxW(nullptr,message,L"MySs",MB_ICONERROR|MB_OK); return 1;
+        MessageBoxW(nullptr,message,L"BloodSnap",MB_ICONERROR|MB_OK); return 1;
     } catch (...) {
-        MessageBoxW(nullptr,L"MySs 遇到未处理错误，程序已安全退出。",L"MySs",MB_ICONERROR|MB_OK); return 1;
+        MessageBoxW(nullptr,L"BloodSnap 遇到未处理错误，程序已安全退出。",L"BloodSnap",MB_ICONERROR|MB_OK); return 1;
     }
 }

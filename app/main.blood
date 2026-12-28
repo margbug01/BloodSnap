@@ -1,4 +1,4 @@
-/// MySs entry point: pure-Blood rewrite of xy-tuoren/MSnip on macOS.
+/// BloodSnap entry point: pure-Blood rewrite of xy-tuoren/MSnip on macOS.
 /// Modes:
 ///   (default)                          Run menu-bar macOS app
 ///   --vision-worker                    Run binary `'MSVW'`/`'MSVR'` stdin/stdout OCR subprocess
@@ -8,8 +8,9 @@
 ///   --self-test                        Run end-to-end core + native macOS self-verification
 ///   --version                          Print version and native ABI info
 ///   --help                             Print usage
-namespace myss
+namespace bloodsnap
 
+priv const APP_NAME: str = "BloodSnap"
 priv const APP_VERSION: str = "0.1.0"
 priv const KEYCHAIN_SERVICE: str = "myss"
 
@@ -32,21 +33,21 @@ priv enum RecordOutputKind {
 
 priv struct AppRuntime {
     pub home: str
-    pub config: myss_core.AppConfig
-    pub settings_tracker: myss_core.SettingsDirtyTracker
+    pub config: bloodsnap_core.AppConfig
+    pub settings_tracker: bloodsnap_core.SettingsDirtyTracker
     pub longshot_active: bool
     pub longshot_auto_mode: bool
-    pub longshot_ctx: Option<myss_core.ScrollContextStitcher>
-    pub longshot_pilot: Option<myss_core.ScrollAutoPilot>
-    pub longshot_bounds: myss_core.Rect
+    pub longshot_ctx: Option<bloodsnap_core.ScrollContextStitcher>
+    pub longshot_pilot: Option<bloodsnap_core.ScrollAutoPilot>
+    pub longshot_bounds: bloodsnap_core.Rect
     pub longshot_display: u32
-    pub longshot_plan: myss_core.ScrollCapturePlan
+    pub longshot_plan: bloodsnap_core.ScrollCapturePlan
     pub longshot_tick_ms: f64
     pub longshot_lost: bool
     pub recording_active: bool
     pub recording_kind: RecordOutputKind
     pub recording_out_path: str
-    pub sse_parser: myss_core.SseChunkParser
+    pub sse_parser: bloodsnap_core.SseChunkParser
     pub sse_accumulated: str
     pub active_stream_id: u64
     pub next_stream_id: u64
@@ -56,24 +57,24 @@ priv struct AppRuntime {
 }
 
 priv fn runtime_new(home: str) -> AppRuntime {
-    let cfg = myss_core.default_app_config()
+    let cfg = bloodsnap_core.default_app_config()
     AppRuntime {
         home: home.clone(),
         config: cfg,
-        settings_tracker: myss_core.settings_tracker_new(),
+        settings_tracker: bloodsnap_core.settings_tracker_new(),
         longshot_active: false,
         longshot_auto_mode: false,
         longshot_ctx: .None,
         longshot_pilot: .None,
-        longshot_bounds: myss_core.rect(0.0, 0.0, 0.0, 0.0),
+        longshot_bounds: bloodsnap_core.rect(0.0, 0.0, 0.0, 0.0),
         longshot_display: 0u32,
-        longshot_plan: myss_core.plan_scroll_capture(myss_core.rect(0.0,0.0,0.0,0.0), myss_core.rect(0.0,0.0,0.0,0.0), 1.0, .Vertical),
+        longshot_plan: bloodsnap_core.plan_scroll_capture(bloodsnap_core.rect(0.0,0.0,0.0,0.0), bloodsnap_core.rect(0.0,0.0,0.0,0.0), 1.0, .Vertical),
         longshot_tick_ms: 0.0,
         longshot_lost: false,
         recording_active: false,
         recording_kind: .Mp4,
         recording_out_path: "",
-        sse_parser: myss_core.sse_parser_new(.OpenAIChat),
+        sse_parser: bloodsnap_core.sse_parser_new(.OpenAIChat),
         sse_accumulated: "",
         active_stream_id: 0u64,
         next_stream_id: 1u64,
@@ -84,26 +85,29 @@ priv fn runtime_new(home: str) -> AppRuntime {
 }
 
 priv fn config_file_path(home: str) -> str {
-    std.path.join(home, ".config/myss/config.json")
+    std.path.join(home, ".config/bloodsnap/config.json")
 }
 
-priv fn load_or_default_config(home: str) -> myss_core.AppConfig needs { std.sys.Fs } {
-    let path = config_file_path(home)
+priv fn load_or_default_config(home: str) -> bloodsnap_core.AppConfig needs { std.sys.Fs } {
+    let current = config_file_path(home)
+    let path = if (try std.sys.Fs.exists(current)).ok() == .Some(false) {
+        std.path.join(home, ".config/myss/config.json")
+    } else { current }
     let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => return myss_core.default_app_config()
-        std.Malformed { .. } => return myss_core.default_app_config()
+        std.sys.IoError { .. } => return bloodsnap_core.default_app_config()
+        std.Malformed { .. } => return bloodsnap_core.default_app_config()
     }
-    try { myss_core.decode_app_config(raw)? } catch {
-        std.json.Bad { .. } => myss_core.default_app_config()
+    try { bloodsnap_core.decode_app_config(raw)? } catch {
+        std.json.Bad { .. } => bloodsnap_core.default_app_config()
     }
 }
 
-priv fn save_config_file(home: str, cfg: myss_core.AppConfig) -> bool needs { std.sys.Fs } {
-    let dir = std.path.join(home, ".config/myss")
+priv fn save_config_file(home: str, cfg: bloodsnap_core.AppConfig) -> bool needs { std.sys.Fs } {
+    let dir = std.path.join(home, ".config/bloodsnap")
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
         std.sys.IoError { .. } => return false
     }
-    let json = myss_core.encode_app_config(cfg)
+    let json = bloodsnap_core.encode_app_config(cfg)
     try {
         std.sys.Fs.write(config_file_path(home), std.bytes.of_str(json))?
         true
@@ -112,18 +116,18 @@ priv fn save_config_file(home: str, cfg: myss_core.AppConfig) -> bool needs { st
     }
 }
 
-priv fn log_mac_error(context: str, err: myss_mac.MacError) needs { std.sys.Stdio } {
+priv fn log_mac_error(context: str, err: bloodsnap_mac.MacError) needs { std.sys.Stdio } {
     let tag = std.text.show(err)
-    std.sys.Stdio.eprintln("myss[$context]: $tag")
+    std.sys.Stdio.eprintln("BloodSnap[$context]: $tag")
 }
 
-priv fn write_toast(title: str, body: str) needs { myss_mac.MacHost, std.sys.Stdio } {
-    try { myss_mac.MacHost.show_toast(title, body, 2200u32)? } catch {
+priv fn write_toast(title: str, body: str) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    try { bloodsnap_mac.MacHost.show_toast(title, body, 2200u32)? } catch {
         err => log_mac_error("toast", err)
     }
 }
 
-priv fn lang_to_tag(lang: myss_core.InterfaceLanguage) -> str {
+priv fn lang_to_tag(lang: bloodsnap_core.InterfaceLanguage) -> str {
     match lang {
         .ZhHans => "zh-Hans",
         .ZhHant => "zh-Hant",
@@ -133,19 +137,19 @@ priv fn lang_to_tag(lang: myss_core.InterfaceLanguage) -> str {
 
 priv fn open_permission_guide(
     rt: AppRuntime,
-    focus: myss_mac.PermissionKind,
-) needs { myss_mac.MacHost, std.sys.Stdio } {
+    focus: bloodsnap_mac.PermissionKind,
+) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
     let tag = lang_to_tag(rt.config.interface_language)
-    try { myss_mac.MacHost.permission_guide_show(focus, tag)? } catch {
+    try { bloodsnap_mac.MacHost.permission_guide_show(focus, tag)? } catch {
         err => log_mac_error("permission_guide_show", err)
     }
 }
 
 priv fn ensure_permission(
     rt: AppRuntime,
-    kind: myss_mac.PermissionKind,
-) -> bool needs { myss_mac.MacHost, std.sys.Stdio } {
-    if myss_mac.MacHost.permission_status(kind) is .Granted {
+    kind: bloodsnap_mac.PermissionKind,
+) -> bool needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    if bloodsnap_mac.MacHost.permission_status(kind) is .Granted {
         return true
     }
     open_permission_guide(rt, kind)
@@ -156,93 +160,93 @@ priv fn decode_utf8_payload(bytes: [u8]) -> str {
     (try std.text.from_utf8_slice(bytes)).ok() ?? ""
 }
 
-priv fn remember_capture(image: [u8]) needs { myss_mac.MacHost, std.sys.Stdio } {
-    try { myss_mac.MacHost.history_add(image)? } catch {
+priv fn remember_capture(image: [u8]) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    try { bloodsnap_mac.MacHost.history_add(image)? } catch {
         err => log_mac_error("history_add", err)
     }
 }
 
 priv fn handle_copy_image(
     mut rt: AppRuntime,
-    img: myss_core.PixelBuffer,
-) needs { myss_mac.MacHost, std.sys.Stdio } {
+    img: bloodsnap_core.PixelBuffer,
+) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
     let lang = rt.config.interface_language
-    let png = try { myss_mac.MacHost.encode_png(img)? } catch {
+    let png = try { bloodsnap_mac.MacHost.encode_png(img)? } catch {
         err => {
             log_mac_error("encode_png", err)
-            write_toast("MySs", myss_core.localize("导出失败", lang))
-            myss_mac.MacHost.reclaim_memory()
+            write_toast(APP_NAME, bloodsnap_core.localize("导出失败", lang))
+            bloodsnap_mac.MacHost.reclaim_memory()
             return
         }
     }
 
     let seq = rt.next_capture_seq
-    let copied = if (try myss_mac.MacHost.clipboard_write_smart(png, "", .LazyImagePromise)).is_ok() {
+    let copied = if (try bloodsnap_mac.MacHost.clipboard_write_smart(png, "", .LazyImagePromise)).is_ok() {
         true
     } else {
         try {
-            myss_mac.MacHost.clipboard_write_png(png)?
+            bloodsnap_mac.MacHost.clipboard_write_png(png)?
             true
         } catch {
             err => {
                 log_mac_error("clipboard_write_png", err)
-                write_toast("MySs", myss_core.localize("复制失败", lang))
+                write_toast(APP_NAME, bloodsnap_core.localize("复制失败", lang))
                 false
             }
         }
     }
     if !copied {
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
 
     rt.next_capture_seq += 1u64
     remember_capture(png)
-    if myss_core.capture_preferences(rt.config).show_thumbnail {
-        try { myss_mac.MacHost.quick_access_show(img, "MySs #${seq}")? } catch {
+    if bloodsnap_core.capture_preferences(rt.config).show_thumbnail {
+        try { bloodsnap_mac.MacHost.quick_access_show(img, "BloodSnap #${seq}")? } catch {
             err => log_mac_error("quick_access_show", err)
         }
     }
     let msg = "${img.width}x${img.height} PNG"
-    write_toast(myss_core.localize("已复制截图", lang), msg)
-    myss_mac.MacHost.reclaim_memory()
+    write_toast(bloodsnap_core.localize("已复制截图", lang), msg)
+    bloodsnap_mac.MacHost.reclaim_memory()
 }
 
 priv fn handle_save_image(
     rt: AppRuntime,
-    img: myss_core.PixelBuffer,
-) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+    img: bloodsnap_core.PixelBuffer,
+) needs { bloodsnap_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
     let lang = rt.config.interface_language
     let is_jpeg = rt.config.default_capture_format is .Jpeg
     let ext = if is_jpeg { "jpg" } else { "png" }
-    let suggested = "MySs-${rt.next_capture_seq}.${ext}"
-    let chosen = try { myss_mac.MacHost.save_panel(suggested)? } catch {
+    let suggested = "BloodSnap-${rt.next_capture_seq}.${ext}"
+    let chosen = try { bloodsnap_mac.MacHost.save_panel(suggested)? } catch {
         err => {
             log_mac_error("save_panel", err)
-            myss_mac.MacHost.reclaim_memory()
+            bloodsnap_mac.MacHost.reclaim_memory()
             return
         }
     }
     let .Some(dest) = chosen else {
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
     let encoded = if is_jpeg {
         let q = rt.config.jpeg_quality.to_f64() / 100.0
-        try { myss_mac.MacHost.encode_jpeg(img, q)? } catch {
+        try { bloodsnap_mac.MacHost.encode_jpeg(img, q)? } catch {
             err => {
                 log_mac_error("encode_jpeg", err)
-                write_toast("MySs", myss_core.localize("导出失败", lang))
-                myss_mac.MacHost.reclaim_memory()
+                write_toast(APP_NAME, bloodsnap_core.localize("导出失败", lang))
+                bloodsnap_mac.MacHost.reclaim_memory()
                 return
             }
         }
     } else {
-        try { myss_mac.MacHost.encode_png(img)? } catch {
+        try { bloodsnap_mac.MacHost.encode_png(img)? } catch {
             err => {
                 log_mac_error("encode_png", err)
-                write_toast("MySs", myss_core.localize("导出失败", lang))
-                myss_mac.MacHost.reclaim_memory()
+                write_toast(APP_NAME, bloodsnap_core.localize("导出失败", lang))
+                bloodsnap_mac.MacHost.reclaim_memory()
                 return
             }
         }
@@ -257,17 +261,17 @@ priv fn handle_save_image(
         remember_capture(encoded)
         if rt.config.auto_copy_on_capture {
             try {
-                let png = if is_jpeg { myss_mac.MacHost.encode_png(img)? } else { encoded }
-                myss_mac.MacHost.clipboard_write_png(png)?
+                let png = if is_jpeg { bloodsnap_mac.MacHost.encode_png(img)? } else { encoded }
+                bloodsnap_mac.MacHost.clipboard_write_png(png)?
             } catch {
                 err => log_mac_error("copy_saved_image", err)
             }
         }
-        write_toast(myss_core.localize("已保存", lang), dest)
+        write_toast(bloodsnap_core.localize("已保存", lang), dest)
     } else {
-        write_toast("MySs", myss_core.localize("保存失败", lang))
+        write_toast(APP_NAME, bloodsnap_core.localize("保存失败", lang))
     }
-    myss_mac.MacHost.reclaim_memory()
+    bloodsnap_mac.MacHost.reclaim_memory()
 }
 
 priv fn looks_like_latex_formula(text: str) -> bool {
@@ -280,146 +284,146 @@ priv fn looks_like_latex_formula(text: str) -> bool {
 
 priv fn handle_ocr_image(
     mut rt: AppRuntime,
-    img: myss_core.PixelBuffer,
-) needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    img: bloodsnap_core.PixelBuffer,
+) needs { bloodsnap_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let lang = rt.config.interface_language
     let now_ms = rt.next_capture_seq.to_i64() * 1000i64
     let res = try { vision_ocr_isolated(rt.home, img, .Accurate, now_ms)? } catch {
         err => {
             log_mac_error("vision_ocr", err)
-            write_toast("MySs", myss_core.localize("识别失败", lang))
+            write_toast(APP_NAME, bloodsnap_core.localize("识别失败", lang))
             return
         }
     }
 
-    let table_md = myss_core.ocr_format_table_markdown(res.observations)
-    let plain_text = myss_core.ocr_format_text(res.observations, .PreserveLines)
-    let prefs = myss_core.capture_preferences(rt.config)
+    let table_md = bloodsnap_core.ocr_format_table_markdown(res.observations)
+    let plain_text = bloodsnap_core.ocr_format_text(res.observations, .PreserveLines)
+    let prefs = bloodsnap_core.capture_preferences(rt.config)
     let display_text = if prefs.markdown_tables { table_md.clone() ?? plain_text } else { plain_text }
-    let pii = myss_core.detect_sensitive_pii(display_text)
+    let pii = bloodsnap_core.detect_sensitive_pii(display_text)
     let line_count = res.observations.len()
     let barcode_count = res.barcodes.len()
 
     if display_text.is_empty() && barcode_count == 0u64 {
-        write_toast("MySs OCR", myss_core.localize("未识别到文字", lang))
+        write_toast("BloodSnap OCR", bloodsnap_core.localize("未识别到文字", lang))
         return
     }
 
     if display_text.is_empty() {
-        write_toast("MySs OCR", "QR × ${barcode_count}")
+        write_toast("BloodSnap OCR", "QR × ${barcode_count}")
         return
     }
     let copy_text = display_text.clone()
     rt.last_ocr_text = copy_text.clone()
 
-    try { myss_mac.MacHost.clipboard_write_text(copy_text)? } catch {
+    try { bloodsnap_mac.MacHost.clipboard_write_text(copy_text)? } catch {
         err => log_mac_error("clipboard_write_text", err)
     }
 
     if looks_like_latex_formula(copy_text) {
-        let html = myss_core.build_latex_preview_html(copy_text, true)
-        let _ = try { myss_mac.MacHost.latex_window_show(copy_text, html)? } catch {
+        let html = bloodsnap_core.build_latex_preview_html(copy_text, true)
+        let _ = try { bloodsnap_mac.MacHost.latex_window_show(copy_text, html)? } catch {
             err => log_mac_error("latex_window_show", err)
         }
     }
 
-    let policy = myss_core.ocr_auto_open_policy_default()
+    let policy = bloodsnap_core.ocr_auto_open_policy_default()
     let scale = if img.scale > 0.0 { img.scale } else { 2.0 }
-    let img_pt = myss_core.size(img.width.to_f64() / scale, img.height.to_f64() / scale)
-    let mode: myss_core.OCRDefaultPresentation = match prefs.ocr_mode {
+    let img_pt = bloodsnap_core.size(img.width.to_f64() / scale, img.height.to_f64() / scale)
+    let mode: bloodsnap_core.OCRDefaultPresentation = match prefs.ocr_mode {
         1u8 => .SilentCopy,
         2u8 => .DualPane,
         _ => .Auto,
     }
-    let decision = myss_core.ocr_decide_presentation(
+    let decision = bloodsnap_core.ocr_decide_presentation(
         mode,
-        myss_core.OCRPresentationInput {
+        bloodsnap_core.OCRPresentationInput {
             image_size_pt: img_pt,
-            screen_size_pt: myss_core.size(1440.0, 900.0),
+            screen_size_pt: bloodsnap_core.size(1440.0, 900.0),
             is_long_image: img.height > img.width * 3u32,
             option_held: false,
         },
         policy,
     )
     let needs_review = decision.opens_dual_pane
-        || (decision.reviews_long_result && myss_core.ocr_needs_dual_pane_review(copy_text, table_md.is_some(), policy))
+        || (decision.reviews_long_result && bloodsnap_core.ocr_needs_dual_pane_review(copy_text, table_md.is_some(), policy))
     if needs_review {
-        let boxes: Vec<myss_core.Rect> = []
+        let boxes: Vec<bloodsnap_core.Rect> = []
         for i in 0..res.observations.len() {
             boxes.push(res.observations[i].box_norm)
         }
-        let _ = try { myss_mac.MacHost.ocr_window_show(img, boxes, copy_text, observation_lines(res.observations))? } catch {
+        let _ = try { bloodsnap_mac.MacHost.ocr_window_show(img, boxes, copy_text, observation_lines(res.observations))? } catch {
             err => log_mac_error("ocr_window_show", err)
         }
     }
 
     let summary = "已复制 ${line_count} 行（二维码 ${barcode_count} / 敏感项 ${pii.len()}）"
-    write_toast("MySs OCR", summary)
+    write_toast("BloodSnap OCR", summary)
 }
 
 priv fn handle_ocr_done_meta(
     mut rt: AppRuntime,
-    move ev: myss_mac.HostEvent,
-) needs { myss_mac.MacHost, std.sys.Stdio } {
+    move ev: bloodsnap_mac.HostEvent,
+) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
     let lang = rt.config.interface_language
     if ev.param4 == 0i64 {
-        myss_mac.MacHost.ocr_clear_cached_image()
-        write_toast("MySs OCR", myss_core.localize("识别失败", lang))
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.ocr_clear_cached_image()
+        write_toast("BloodSnap OCR", bloodsnap_core.localize("识别失败", lang))
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
     let raw_tsv = decode_utf8_payload(ev.payload)
-    let parsed = myss_mac.parse_vision_ocr_output(raw_tsv)
+    let parsed = bloodsnap_mac.parse_vision_ocr_output(raw_tsv)
     let (observations, barcodes) = convert_host_ocr_observations(parsed)
 
-    let table_md = myss_core.ocr_format_table_markdown(observations)
-    let plain_text = myss_core.ocr_format_text(observations, .PreserveLines)
+    let table_md = bloodsnap_core.ocr_format_table_markdown(observations)
+    let plain_text = bloodsnap_core.ocr_format_text(observations, .PreserveLines)
     if ev.param4 == 2i64 || ev.param4 == 3i64 {
-        myss_mac.MacHost.ocr_clear_cached_image()
+        bloodsnap_mac.MacHost.ocr_clear_cached_image()
         if plain_text.is_empty() {
-            write_toast("MySs OCR", myss_core.localize("未识别到文字", lang))
+            write_toast("BloodSnap OCR", bloodsnap_core.localize("未识别到文字", lang))
         } else if ev.param4 == 2i64 {
-            let html = myss_core.build_latex_preview_html(plain_text, true)
-            try { myss_mac.MacHost.latex_window_show(plain_text, html)? } catch {
+            let html = bloodsnap_core.build_latex_preview_html(plain_text, true)
+            try { bloodsnap_mac.MacHost.latex_window_show(plain_text, html)? } catch {
                 err => log_mac_error("latex_window_show", err)
             }
         } else {
             // Let the user review recognized text before sending it to a translation provider.
-            try { myss_mac.MacHost.translate_window_show(plain_text, "")? } catch {
+            try { bloodsnap_mac.MacHost.translate_window_show(plain_text, "")? } catch {
                 err => log_mac_error("translate_window_show", err)
             }
         }
         return
     }
-    let prefs = myss_core.capture_preferences(rt.config)
+    let prefs = bloodsnap_core.capture_preferences(rt.config)
     let display_text = if prefs.markdown_tables { table_md.clone() ?? plain_text } else { plain_text }
-    let pii = myss_core.detect_sensitive_pii(display_text)
+    let pii = bloodsnap_core.detect_sensitive_pii(display_text)
     let line_count = observations.len()
     let barcode_count = barcodes.len()
 
     if display_text.is_empty() && barcode_count == 0u64 {
-        myss_mac.MacHost.ocr_clear_cached_image()
-        write_toast("MySs OCR", myss_core.localize("未识别到文字", lang))
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.ocr_clear_cached_image()
+        write_toast("BloodSnap OCR", bloodsnap_core.localize("未识别到文字", lang))
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
 
     // Native code panels own barcode actions. Only an explicit click copies their contents.
     if display_text.is_empty() {
-        myss_mac.MacHost.ocr_clear_cached_image()
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.ocr_clear_cached_image()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
     let copy_text = display_text.clone()
     rt.last_ocr_text = copy_text.clone()
 
-    try { myss_mac.MacHost.clipboard_write_text(copy_text)? } catch {
+    try { bloodsnap_mac.MacHost.clipboard_write_text(copy_text)? } catch {
         err => log_mac_error("clipboard_write_text", err)
     }
 
     if looks_like_latex_formula(copy_text) {
-        let html = myss_core.build_latex_preview_html(copy_text, true)
-        let _ = try { myss_mac.MacHost.latex_window_show(copy_text, html)? } catch {
+        let html = bloodsnap_core.build_latex_preview_html(copy_text, true)
+        let _ = try { bloodsnap_mac.MacHost.latex_window_show(copy_text, html)? } catch {
             err => log_mac_error("latex_window_show", err)
         }
     }
@@ -427,97 +431,97 @@ priv fn handle_ocr_done_meta(
     let w = if ev.param1 > 0i64 { ev.param1.to_u32() } else { 0u32 }
     let h = if ev.param2 > 0i64 { ev.param2.to_u32() } else { 0u32 }
     let scale = if ev.param3 > 0i64 { ev.param3.to_f64() / 100.0 } else { 2.0 }
-    let policy = myss_core.ocr_auto_open_policy_default()
-    let img_pt = myss_core.size(w.to_f64() / scale, h.to_f64() / scale)
-    let mode: myss_core.OCRDefaultPresentation = match prefs.ocr_mode {
+    let policy = bloodsnap_core.ocr_auto_open_policy_default()
+    let img_pt = bloodsnap_core.size(w.to_f64() / scale, h.to_f64() / scale)
+    let mode: bloodsnap_core.OCRDefaultPresentation = match prefs.ocr_mode {
         1u8 => .SilentCopy,
         2u8 => .DualPane,
         _ => .Auto,
     }
-    let decision = myss_core.ocr_decide_presentation(
+    let decision = bloodsnap_core.ocr_decide_presentation(
         mode,
-        myss_core.OCRPresentationInput {
+        bloodsnap_core.OCRPresentationInput {
             image_size_pt: img_pt,
-            screen_size_pt: myss_core.size(1440.0, 900.0),
+            screen_size_pt: bloodsnap_core.size(1440.0, 900.0),
             is_long_image: h > w * 3u32,
             option_held: false,
         },
         policy,
     )
     let needs_review = decision.opens_dual_pane
-        || (decision.reviews_long_result && myss_core.ocr_needs_dual_pane_review(copy_text, table_md.is_some(), policy))
+        || (decision.reviews_long_result && bloodsnap_core.ocr_needs_dual_pane_review(copy_text, table_md.is_some(), policy))
     if needs_review {
-        let boxes: Vec<myss_core.Rect> = []
+        let boxes: Vec<bloodsnap_core.Rect> = []
         for i in 0..observations.len() {
             boxes.push(observations[i].box_norm)
         }
-        let _ = try { myss_mac.MacHost.ocr_window_show_cached(boxes, copy_text, observation_lines(observations))? } catch {
+        let _ = try { bloodsnap_mac.MacHost.ocr_window_show_cached(boxes, copy_text, observation_lines(observations))? } catch {
             err => log_mac_error("ocr_window_show_cached", err)
         }
     } else {
-        myss_mac.MacHost.ocr_clear_cached_image()
+        bloodsnap_mac.MacHost.ocr_clear_cached_image()
     }
 
     let summary = "已复制 ${line_count} 行（二维码 ${barcode_count} / 敏感项 ${pii.len()}）"
-    write_toast("MySs OCR", summary)
-    myss_mac.MacHost.reclaim_memory()
+    write_toast("BloodSnap OCR", summary)
+    bloodsnap_mac.MacHost.reclaim_memory()
 }
 
-priv fn start_area_capture(rt: AppRuntime, action: u32) needs { myss_mac.MacHost, std.sys.Stdio } {
-    myss_mac.MacHost.quick_access_close()
+priv fn start_area_capture(rt: AppRuntime, action: u32) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    bloodsnap_mac.MacHost.quick_access_close()
     let lang = rt.config.interface_language
     if !ensure_permission(rt, .ScreenRecording) {
         return
     }
-    try { myss_mac.MacHost.capture_and_begin_overlay(0u32, action, lang_to_tag(lang))? } catch {
+    try { bloodsnap_mac.MacHost.capture_and_begin_overlay(0u32, action, lang_to_tag(lang))? } catch {
         err => {
             log_mac_error("capture_and_begin_overlay", err)
-            write_toast("MySs", myss_core.localize("无法打开截图覆盖层", lang))
+            write_toast(APP_NAME, bloodsnap_core.localize("无法打开截图覆盖层", lang))
         }
     }
 }
 
 priv fn run_fullscreen_capture(
     mut rt: AppRuntime,
-) needs { myss_mac.MacHost, std.sys.Stdio } {
-    myss_mac.MacHost.quick_access_close()
+) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    bloodsnap_mac.MacHost.quick_access_close()
     let lang = rt.config.interface_language
     if !ensure_permission(rt, .ScreenRecording) {
         return
     }
-    let frame = try { myss_mac.MacHost.capture_display_rgba(0u32)? } catch {
+    let frame = try { bloodsnap_mac.MacHost.capture_display_rgba(0u32)? } catch {
         err => {
             log_mac_error("capture_display_rgba", err)
-            write_toast("MySs", myss_core.localize("全屏截图失败", lang))
+            write_toast(APP_NAME, bloodsnap_core.localize("全屏截图失败", lang))
             return
         }
     }
     handle_copy_image(mut rt, frame)
 }
 
-priv fn run_pin_clipboard(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
+priv fn run_pin_clipboard(rt: AppRuntime) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
     let lang = rt.config.interface_language
-    let png_opt = try { myss_mac.MacHost.clipboard_read_png()? } catch {
+    let png_opt = try { bloodsnap_mac.MacHost.clipboard_read_png()? } catch {
         err => {
             log_mac_error("clipboard_read_png", err)
             .None
         }
     }
     let .Some(png) = png_opt else {
-        write_toast("MySs", myss_core.localize("剪贴板中没有图片", lang))
+        write_toast(APP_NAME, bloodsnap_core.localize("剪贴板中没有图片", lang))
         return
     }
-    let img = try { myss_mac.MacHost.decode_image(png)? } catch {
+    let img = try { bloodsnap_mac.MacHost.decode_image(png)? } catch {
         err => {
             log_mac_error("decode_image", err)
-            write_toast("MySs", myss_core.localize("图片解码失败", lang))
+            write_toast(APP_NAME, bloodsnap_core.localize("图片解码失败", lang))
             return
         }
     }
-    let _ = try { myss_mac.MacHost.pin_show(img, std.f64.NAN, std.f64.NAN)? } catch {
+    let _ = try { bloodsnap_mac.MacHost.pin_show(img, std.f64.NAN, std.f64.NAN)? } catch {
         err => {
             log_mac_error("pin_show", err)
-            write_toast("MySs", myss_core.localize("创建贴图失败", lang))
+            write_toast(APP_NAME, bloodsnap_core.localize("创建贴图失败", lang))
             0u32
         }
     }
@@ -525,37 +529,37 @@ priv fn run_pin_clipboard(rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
 
 // ---- LongShot Live Pipeline ----
 
-priv fn start_longshot(mut rt: AppRuntime, display_id: u32, axis: myss_core.ScrollAxis) needs { myss_mac.MacHost, std.sys.Stdio } {
+priv fn start_longshot(mut rt: AppRuntime, display_id: u32, axis: bloodsnap_core.ScrollAxis) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
     let lang = rt.config.interface_language
     if !ensure_permission(rt, .ScreenRecording) {
         return
     }
     let bounds = rt.longshot_bounds
-    let plan = myss_mac.MacHost.longshot_plan(display_id, bounds, axis)
+    let plan = bloodsnap_mac.MacHost.longshot_plan(display_id, bounds, axis)
     rt.longshot_display = display_id
     rt.longshot_plan = plan
     // The stream filter needs the panel's window ID before the first sample.
-    try { myss_mac.MacHost.longshot_preview_show(myss_core.point(bounds.x + bounds.w / 2.0, bounds.y + bounds.h / 2.0))? } catch {
+    try { bloodsnap_mac.MacHost.longshot_preview_show(bloodsnap_core.point(bounds.x + bounds.w / 2.0, bounds.y + bounds.h / 2.0))? } catch {
         err => {
             log_mac_error("longshot_preview_show", err)
             return
         }
     }
     let started = try {
-        myss_mac.MacHost.longshot_stream_start(display_id, plan, 30u32)?
+        bloodsnap_mac.MacHost.longshot_stream_start(display_id, plan, 30u32)?
         true
     } catch {
         err => {
             log_mac_error("longshot_stream_start", err)
-            write_toast("MySs", myss_core.localize("截屏失败", lang))
+            write_toast(APP_NAME, bloodsnap_core.localize("截屏失败", lang))
             false
         }
     }
     if !started {
-        myss_mac.MacHost.longshot_preview_close()
+        bloodsnap_mac.MacHost.longshot_preview_close()
         return
     }
-    let ctx = myss_core.scroll_context_stitcher_new(myss_core.SCROLL_DEFAULT_MAX_HEIGHT_PX)
+    let ctx = bloodsnap_core.scroll_context_stitcher_new(bloodsnap_core.SCROLL_DEFAULT_MAX_HEIGHT_PX)
     ctx.inner.allow_page_breaks = false
     rt.longshot_ctx = .Some(ctx)
     rt.longshot_lost = false
@@ -565,44 +569,44 @@ priv fn start_longshot(mut rt: AppRuntime, display_id: u32, axis: myss_core.Scro
     rt.longshot_tick_ms = 0.0
 }
 
-priv fn stop_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost } {
+priv fn stop_longshot(mut rt: AppRuntime) needs { bloodsnap_mac.MacHost } {
     rt.longshot_active = false
     rt.longshot_auto_mode = false
     rt.longshot_ctx = .None
     rt.longshot_pilot = .None
-    myss_mac.MacHost.longshot_stream_stop()
-    myss_mac.MacHost.longshot_preview_close()
-    myss_mac.MacHost.longshot_store_close()
-    myss_mac.MacHost.reclaim_memory()
+    bloodsnap_mac.MacHost.longshot_stream_stop()
+    bloodsnap_mac.MacHost.longshot_preview_close()
+    bloodsnap_mac.MacHost.longshot_store_close()
+    bloodsnap_mac.MacHost.reclaim_memory()
 }
 
-priv fn finish_longshot(mut rt: AppRuntime, save: bool) needs { myss_mac.MacHost } {
-    myss_mac.MacHost.longshot_stream_stop()
-    myss_mac.MacHost.longshot_preview_close()
+priv fn finish_longshot(mut rt: AppRuntime, save: bool) needs { bloodsnap_mac.MacHost } {
+    bloodsnap_mac.MacHost.longshot_stream_stop()
+    bloodsnap_mac.MacHost.longshot_preview_close()
     let encoded = false
     if std.mem.take(mut rt.longshot_ctx) is .Some(ctx) {
         if ctx.inner.canvas is .Some(canvas) {
-            encoded = myss_mac.MacHost.longshot_render(canvas, rt.longshot_plan, false, "")
+            encoded = bloodsnap_mac.MacHost.longshot_render(canvas, rt.longshot_plan, false, "")
         }
     }
     rt.longshot_active = false
     rt.longshot_auto_mode = false
     rt.longshot_pilot = .None
-    myss_mac.MacHost.longshot_store_close()
-    myss_mac.MacHost.reclaim_memory()
-    if encoded { myss_mac.MacHost.longshot_committed(save) }
+    bloodsnap_mac.MacHost.longshot_store_close()
+    bloodsnap_mac.MacHost.reclaim_memory()
+    if encoded { bloodsnap_mac.MacHost.longshot_committed(save) }
 }
 
-priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
+priv fn tick_longshot(mut rt: AppRuntime) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
     if !rt.longshot_active {
         return
     }
     rt.longshot_tick_ms += 16.0
-    let frame_opt = try { myss_mac.MacHost.longshot_stream_poll_frame()? } catch {
+    let frame_opt = try { bloodsnap_mac.MacHost.longshot_stream_poll_frame()? } catch {
         err => {
             log_mac_error("longshot_stream_poll_frame", err)
             stop_longshot(mut rt)
-            write_toast("MySs", myss_core.localize("截屏失败", rt.config.interface_language))
+            write_toast(APP_NAME, bloodsnap_core.localize("截屏失败", rt.config.interface_language))
             return
         }
     }
@@ -610,11 +614,11 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
     if frame_opt is .Some(frame) {
         if frame.image.height != rt.longshot_plan.total_length_px {
             stop_longshot(mut rt)
-            write_toast("MySs", myss_core.localize("截屏失败", rt.config.interface_language))
+            write_toast(APP_NAME, bloodsnap_core.localize("截屏失败", rt.config.interface_language))
             return
         }
-        let idle_ms = myss_mac.MacHost.seconds_since_user_input() * 1000.0
-        let input_active = myss_core.scroll_input_is_active(
+        let idle_ms = bloodsnap_mac.MacHost.seconds_since_user_input() * 1000.0
+        let input_active = bloodsnap_core.scroll_input_is_active(
             idle_ms,
             rt.longshot_tick_ms,
             rt.longshot_auto_mode,
@@ -623,13 +627,13 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
             let plan = rt.longshot_plan
             let axis_length = if plan.axis is .Horizontal { plan.capture_rect.w } else { plan.capture_rect.h }
             frame.image.scale = plan.total_length_px.to_f64() / axis_length
-            let outcome = myss_core.scroll_live_push_frame(mut ctx.inner, frame.image, input_active)
+            let outcome = bloodsnap_core.scroll_live_push_frame(mut ctx.inner, frame.image, input_active)
             let lost = outcome is .Desynced || outcome is .Ambiguous || outcome is .LimitReached
             if std.mem.take(mut ctx.inner.canvas) is .Some(canvas) {
                 if outcome is .Extended { dy } {
-                    if !myss_mac.MacHost.longshot_append(mut canvas, dy, plan.axis) {
+                    if !bloodsnap_mac.MacHost.longshot_append(mut canvas, dy, plan.axis) {
                         // Only the newly appended strip failed. Keep the last complete canvas exportable.
-                        myss_mac.MacHost.longshot_stream_stop()
+                        bloodsnap_mac.MacHost.longshot_stream_stop()
                         rt.longshot_auto_mode = false
                         rt.longshot_pilot = .None
                         let status = match rt.config.interface_language {
@@ -637,7 +641,7 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
                             .ZhHant => "寫入失敗 · 請騰出空間後儲存已有部分",
                             .En => "Write failed · free space and save",
                         }
-                        if !myss_core.scroll_cancel_extension(mut canvas) || !myss_mac.MacHost.longshot_render(canvas, plan, true, status) {
+                        if !bloodsnap_core.scroll_cancel_extension(mut canvas) || !bloodsnap_mac.MacHost.longshot_render(canvas, plan, true, status) {
                             stop_longshot(mut rt)
                             return
                         }
@@ -646,9 +650,9 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
                         return
                     }
                 }
-                height = myss_core.scroll_canvas_total_height(canvas)
+                height = bloodsnap_core.scroll_canvas_total_height(canvas)
                 if outcome is .Initial || outcome is .Extended { dy: _ } || lost != rt.longshot_lost || (outcome is .LimitReached && rt.longshot_auto_mode) {
-                    let (w, h) = myss_core.scroll_selection_size(canvas, rt.longshot_plan)
+                    let (w, h) = bloodsnap_core.scroll_selection_size(canvas, rt.longshot_plan)
                     let status = if outcome is .LimitReached {
                         match rt.config.interface_language {
                             .ZhHans => "长截图已达上限，请复制或保存",
@@ -662,7 +666,7 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
                             .En => "No overlap · scroll back to resume",
                         }
                     } else { "${w} × ${h} px" }
-                    if !myss_mac.MacHost.longshot_render(canvas, plan, true, status) {
+                    if !bloodsnap_mac.MacHost.longshot_render(canvas, plan, true, status) {
                         stop_longshot(mut rt)
                         return
                     }
@@ -670,7 +674,7 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
                 ctx.inner.canvas = .Some(canvas)
             }
             if rt.longshot_auto_mode && std.mem.take(mut rt.longshot_pilot) is .Some(pilot) {
-                rt.longshot_auto_mode = myss_core.scroll_live_feedback(
+                rt.longshot_auto_mode = bloodsnap_core.scroll_live_feedback(
                     mut pilot, outcome, rt.longshot_lost, rt.longshot_tick_ms, frame.image.height.to_i32(),
                 )
                 rt.longshot_pilot = .Some(pilot)
@@ -682,17 +686,17 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
     // Still screens emit no complete frames. Drive probes from the timer.
     if !rt.longshot_auto_mode { return }
     if height == 0u32 && rt.longshot_ctx is .Some(ctx) {
-        if ctx.inner.canvas is .Some(canvas) { height = myss_core.scroll_canvas_total_height(canvas) }
+        if ctx.inner.canvas is .Some(canvas) { height = bloodsnap_core.scroll_canvas_total_height(canvas) }
     }
     if height == 0u32 { return }
     if std.mem.take(mut rt.longshot_pilot) is .Some(pilot) {
-        let cmd = myss_core.scroll_autopilot_next(mut pilot, rt.longshot_tick_ms, height.to_i32())
+        let cmd = bloodsnap_core.scroll_autopilot_next(mut pilot, rt.longshot_tick_ms, height.to_i32())
         match cmd {
             .Scroll(units) => {
-                let (dx, dy) = myss_core.scroll_autopilot_wheel_deltas(pilot, units)
-                let probes = myss_core.scroll_live_probes(rt.longshot_bounds, rt.longshot_plan.axis)
+                let (dx, dy) = bloodsnap_core.scroll_autopilot_wheel_deltas(pilot, units)
+                let probes = bloodsnap_core.scroll_live_probes(rt.longshot_bounds, rt.longshot_plan.axis)
                 let pt = probes[pilot.probe_index.to_u64() % probes.len()]
-                try { myss_mac.MacHost.post_synthetic_scroll(pt, dy, dx, 1u32)? } catch {
+                try { bloodsnap_mac.MacHost.post_synthetic_scroll(pt, dy, dx, 1u32)? } catch {
                     err => {
                         rt.longshot_auto_mode = false
                         log_mac_error("post_synthetic_scroll", err)
@@ -701,7 +705,7 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdi
             }
             .Finish(reason) => {
                 rt.longshot_auto_mode = false
-                write_toast("MySs", if reason is .Lost {
+                write_toast(APP_NAME, if reason is .Lost {
                     match rt.config.interface_language {
                         .ZhHans => "未找到重叠，请手动滚回上一段", .ZhHant => "未找到重疊，請手動捲回上一段", .En => "No overlap. Scroll back manually.",
                     }
@@ -725,26 +729,26 @@ priv fn start_recording(
     mut rt: AppRuntime,
     kind: RecordOutputKind,
     display_id: u32,
-    bounds: myss_core.Rect,
-) needs { myss_mac.MacHost, std.sys.Stdio } {
+    bounds: bloodsnap_core.Rect,
+) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
     if !ensure_permission(rt, .ScreenRecording) {
         return
     }
-    let capture_mic = kind is .Mp4 && myss_mac.MacHost.rec_mic_enabled()
+    let capture_mic = kind is .Mp4 && bloodsnap_mac.MacHost.rec_mic_enabled()
     if capture_mic && !ensure_permission(rt, .Microphone) { return }
-    let rec_dir = (try myss_mac.MacHost.rec_recovered_dir()).ok()
-        ?? std.path.join(rt.home, ".cache/myss/recordings")
+    let rec_dir = (try bloodsnap_mac.MacHost.rec_recovered_dir()).ok()
+        ?? std.path.join(rt.home, ".cache/bloodsnap/recordings")
     // GIF sessions use a silent, seekable source until the user chooses a trim range.
-    let prefix = if kind is .Gif { "MySs-GIF" } else { "MySs-Rec" }
+    let prefix = if kind is .Gif { "BloodSnap-GIF" } else { "BloodSnap-Rec" }
     let out_path = std.path.join(rec_dir, "${prefix}-${rt.next_capture_seq}.mp4")
     rt.next_capture_seq += 1u64
-    try { myss_mac.MacHost.rec_hud_show(bounds, 0u32)? } catch {
+    try { bloodsnap_mac.MacHost.rec_hud_show(bounds, 0u32)? } catch {
         err => {
             log_mac_error("rec_hud_show", err)
             return
         }
     }
-    let opts = myss_mac.RecLiveOptions {
+    let opts = bloodsnap_mac.RecLiveOptions {
         display_id,
         bounds,
         is_gif: kind is .Gif,
@@ -754,13 +758,13 @@ priv fn start_recording(
         out_path: out_path.clone(),
     }
     let started = try {
-        myss_mac.MacHost.rec_start_live(opts)?
+        bloodsnap_mac.MacHost.rec_start_live(opts)?
         true
     } catch {
         err => {
             log_mac_error("rec_start_live", err)
-            myss_mac.MacHost.rec_hud_close()
-            write_toast("MySs", match rt.config.interface_language {
+            bloodsnap_mac.MacHost.rec_hud_close()
+            write_toast(APP_NAME, match rt.config.interface_language {
                 .ZhHans => "无法开始录屏", .ZhHant => "無法開始錄影", .En => "Could not start recording",
             })
             false
@@ -775,7 +779,7 @@ priv fn start_recording(
 
 // ---- Translation, Streaming SSE, TTS, Dictionary & Input Replacement ----
 
-priv fn resolve_active_profile(cfg: myss_core.AppConfig) -> Option<myss_core.TranslationProfile> {
+priv fn resolve_active_profile(cfg: bloodsnap_core.AppConfig) -> Option<bloodsnap_core.TranslationProfile> {
     for i in 0..cfg.translation_profiles.len() {
         let p = cfg.translation_profiles[i]
         if p.id == cfg.active_translation_profile_id && p.enabled {
@@ -791,7 +795,7 @@ priv fn resolve_active_profile(cfg: myss_core.AppConfig) -> Option<myss_core.Tra
     .None
 }
 
-priv fn observation_lines(items: [myss_core.OcrLineObservation]) -> str {
+priv fn observation_lines(items: [bloodsnap_core.OcrLineObservation]) -> str {
     let lines = std.bytes.Bytes.new()
     for i in 0..items.len() {
         if i > 0 { lines.push_str("\n") }
@@ -800,12 +804,12 @@ priv fn observation_lines(items: [myss_core.OcrLineObservation]) -> str {
     std.bytes.Bytes.into_str_lossy(move lines)
 }
 
-priv fn resolve_llm_url(p: myss_core.TranslationProfile) -> str {
+priv fn resolve_llm_url(p: bloodsnap_core.TranslationProfile) -> str {
     match p.kind {
-        .OpenAIChat => myss_core.resolve_openai_chat_url(p.endpoint)
-        .OpenAIResponses => myss_core.resolve_openai_responses_url(p.endpoint)
-        .AnthropicMessages => myss_core.resolve_anthropic_messages_url(p.endpoint)
-        .GeminiNative => myss_core.resolve_gemini_generate_url(p.endpoint, p.model, true)
+        .OpenAIChat => bloodsnap_core.resolve_openai_chat_url(p.endpoint)
+        .OpenAIResponses => bloodsnap_core.resolve_openai_responses_url(p.endpoint)
+        .AnthropicMessages => bloodsnap_core.resolve_anthropic_messages_url(p.endpoint)
+        .GeminiNative => bloodsnap_core.resolve_gemini_generate_url(p.endpoint, p.model, true)
     }
 }
 
@@ -828,39 +832,39 @@ priv fn start_translation(
     source: str,
     from_lang: i64,
     to_lang: i64,
-) needs { myss_mac.MacHost, std.sys.Stdio } {
-    if to_lang >= 0 && !myss_mac.MacHost.translate_profile_pending() { return }
+) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    if to_lang >= 0 && !bloodsnap_mac.MacHost.translate_profile_pending() { return }
     rt.sse_accumulated = ""
     if rt.active_stream_id != 0u64 {
-        myss_mac.MacHost.http_stream_cancel(rt.active_stream_id)
+        bloodsnap_mac.MacHost.http_stream_cancel(rt.active_stream_id)
         rt.active_stream_id = 0u64
     }
-    if myss_mac.MacHost.translate_native(source, false, resolve_active_profile(rt.config).is_some()) {
+    if bloodsnap_mac.MacHost.translate_native(source, false, resolve_active_profile(rt.config).is_some()) {
         return
     }
-    let detected = translation_language(from_lang, (try myss_mac.MacHost.nl_detect_language(source)).ok() ?? "und")
-    let target = if to_lang < 0 { myss_core.capture_preferences(rt.config).translation_target.to_i64() } else { to_lang }
+    let detected = translation_language(from_lang, (try bloodsnap_mac.MacHost.nl_detect_language(source)).ok() ?? "und")
+    let target = if to_lang < 0 { bloodsnap_core.capture_preferences(rt.config).translation_target.to_i64() } else { to_lang }
     let target_lang = translation_language(target, if detected.starts_with("zh") { "en" } else { "zh-Hans" })
 
     let .Some(profile) = resolve_active_profile(rt.config) else {
-        let dict_fb = (try myss_mac.MacHost.dict_lookup(source)).ok() ?? .None
-        let msg = dict_fb ?? "No active translation profile configured in ~/.config/myss/config.json"
-        try { myss_mac.MacHost.translate_window_update(msg, "Local ($detected)")? } catch {
+        let dict_fb = (try bloodsnap_mac.MacHost.dict_lookup(source)).ok() ?? .None
+        let msg = dict_fb ?? "No active translation profile configured in ~/.config/bloodsnap/config.json"
+        try { bloodsnap_mac.MacHost.translate_window_update(msg, "Local ($detected)")? } catch {
             err => log_mac_error("translate_window_update", err)
         }
         return
     }
 
-    let api_key = if (try myss_mac.MacHost.keychain_get(KEYCHAIN_SERVICE, profile.keychain_account)).ok() is .Some(raw) {
+    let api_key = if (try bloodsnap_mac.MacHost.keychain_get(KEYCHAIN_SERVICE, profile.keychain_account)).ok() is .Some(raw) {
         decode_utf8_payload(raw)
     } else {
         ""
     }
     let url = resolve_llm_url(profile)
-    let is_local = myss_core.is_local_or_private_endpoint(url)
+    let is_local = bloodsnap_core.is_local_or_private_endpoint(url)
     if api_key.is_empty() && !is_local {
         try {
-            myss_mac.MacHost.translate_window_update(
+            bloodsnap_mac.MacHost.translate_window_update(
                 match rt.config.interface_language {
                     .ZhHans => "当前翻译服务缺少 API 密钥。请在「模型与服务」中配置服务，或切换到 Apple 翻译。",
                     .ZhHant => "目前的翻譯服務缺少 API 金鑰。請在「模型與服務」中設定服務，或切換到 Apple 翻譯。",
@@ -875,7 +879,7 @@ priv fn start_translation(
     }
 
     let sys_prompt = "Translate the user text accurately from ${detected} into ${target_lang}. Return only the translation."
-    let body_json = myss_core.build_llm_request_json(
+    let body_json = bloodsnap_core.build_llm_request_json(
         profile.kind,
         profile.model,
         sys_prompt,
@@ -887,9 +891,9 @@ priv fn start_translation(
     let stream_id = rt.next_stream_id
     rt.next_stream_id += 1u64
     rt.active_stream_id = stream_id
-    rt.sse_parser = myss_core.sse_parser_new(profile.kind)
+    rt.sse_parser = bloodsnap_core.sse_parser_new(profile.kind)
 
-    let spec = myss_mac.SsePostSpec {
+    let spec = bloodsnap_mac.SsePostSpec {
         stream_id,
         url,
         auth_header,
@@ -897,23 +901,23 @@ priv fn start_translation(
         timeout_ms: 45000u32,
     }
     let _ = try {
-        myss_mac.MacHost.translate_window_update("", "Streaming ($detected -> $target_lang)...")?
-        myss_mac.MacHost.http_stream_post_start(spec)?
+        bloodsnap_mac.MacHost.translate_window_update("", "Streaming ($detected -> $target_lang)...")?
+        bloodsnap_mac.MacHost.http_stream_post_start(spec)?
     } catch {
         err => {
             log_mac_error("http_stream_post_start", err)
             rt.active_stream_id = 0u64
-            let _ = try myss_mac.MacHost.translate_window_update("", "Error")
+            let _ = try bloodsnap_mac.MacHost.translate_window_update("", "Error")
         }
     }
 }
 
-priv fn open_translate_for_selection(mut rt: AppRuntime) needs { myss_mac.MacHost, std.sys.Stdio } {
-    let ax_granted = myss_mac.MacHost.permission_status(.Accessibility) is .Granted
+priv fn open_translate_for_selection(mut rt: AppRuntime) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    let ax_granted = bloodsnap_mac.MacHost.permission_status(.Accessibility) is .Granted
     let source = if ax_granted {
-        if (try myss_mac.MacHost.ax_read_selection_ex()).ok() is .Some(ax) {
+        if (try bloodsnap_mac.MacHost.ax_read_selection_ex()).ok() is .Some(ax) {
             if ax.is_secure {
-                write_toast("MySs", match rt.config.interface_language { .En => "Protected field skipped", .ZhHant => "已略過受保護欄位", .ZhHans => "已跳过受保护的输入框" })
+                write_toast(APP_NAME, match rt.config.interface_language { .En => "Protected field skipped", .ZhHant => "已略過受保護欄位", .ZhHans => "已跳过受保护的输入框" })
                 return
             }
             ax.text ?? ""
@@ -927,7 +931,7 @@ priv fn open_translate_for_selection(mut rt: AppRuntime) needs { myss_mac.MacHos
         open_permission_guide(rt, .Accessibility)
         return
     }
-    let _ = try { myss_mac.MacHost.translate_window_show(source, "")? } catch {
+    let _ = try { bloodsnap_mac.MacHost.translate_window_show(source, "")? } catch {
         err => {
             log_mac_error("translate_window_show", err)
             return
@@ -940,7 +944,7 @@ priv fn open_translate_for_selection(mut rt: AppRuntime) needs { myss_mac.MacHos
 
 // ---- Collage, Shelf, History, Settings & Updates ----
 
-priv fn collage_mode_from_segment(seg: i64) -> myss_core.CollageLayoutMode {
+priv fn collage_mode_from_segment(seg: i64) -> bloodsnap_core.CollageLayoutMode {
     if seg == 1i64 {
         .Vertical
     } else if seg == 2i64 {
@@ -953,7 +957,7 @@ priv fn collage_mode_from_segment(seg: i64) -> myss_core.CollageLayoutMode {
 }
 
 // Only dimensions cross the event queue. Preview and export use this same plan.
-priv fn collage_layout(mode: i64, bytes: [u8], gap: i64, columns: i64) -> myss_core.CollagePlacement {
+priv fn collage_layout(mode: i64, bytes: [u8], gap: i64, columns: i64) -> bloodsnap_core.CollagePlacement {
     let sizes: Vec<(u32, u32)> = []
     for i in 0..(bytes.len() / 4u64) {
         let p = i * 4u64
@@ -961,35 +965,35 @@ priv fn collage_layout(mode: i64, bytes: [u8], gap: i64, columns: i64) -> myss_c
         let h = bytes[p + 2u64].to_u32() + bytes[p + 3u64].to_u32() * 256u32
         sizes.push((w, h))
     }
-    let opts = myss_core.collage_options_default()
+    let opts = bloodsnap_core.collage_options_default()
     opts.layout = collage_mode_from_segment(mode)
     if gap >= 0 && gap <= 120 {
         opts.gap_px = gap.to_u32()
         opts.pad_px = if gap == 0 { 0u32 } else { gap.to_u32()+8u32 }
     }
     if columns >= 2 && columns <= 4 { opts.grid_columns = columns.to_u32() }
-    myss_core.collage_compute_layout(sizes, opts)
+    bloodsnap_core.collage_compute_layout(sizes, opts)
 }
 
-priv fn open_collage_studio() needs { myss_mac.MacHost, std.sys.Stdio } {
-    try { myss_mac.MacHost.collage_window_show()? } catch {
+priv fn open_collage_studio() needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    try { bloodsnap_mac.MacHost.collage_window_show()? } catch {
         err => log_mac_error("collage_window_show", err)
     }
 }
 
-priv fn open_shelf() needs { myss_mac.MacHost, std.sys.Stdio } {
-    try { myss_mac.MacHost.shelf_show()? } catch {
+priv fn open_shelf() needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    try { bloodsnap_mac.MacHost.shelf_show()? } catch {
         err => log_mac_error("shelf_show", err)
     }
 }
 
-priv fn open_history_window() needs { myss_mac.MacHost, std.sys.Stdio } {
-    try { myss_mac.MacHost.history_window_show()? } catch {
+priv fn open_history_window() needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
+    try { bloodsnap_mac.MacHost.history_window_show()? } catch {
         err => log_mac_error("history_window_show", err)
     }
 }
 
-priv fn format_from_popup(idx: i64) -> myss_core.ExportFormat {
+priv fn format_from_popup(idx: i64) -> bloodsnap_core.ExportFormat {
     if idx == 1i64 {
         .Jpeg
     } else if idx == 2i64 {
@@ -1001,7 +1005,7 @@ priv fn format_from_popup(idx: i64) -> myss_core.ExportFormat {
     }
 }
 
-priv fn lang_from_popup(idx: i64) -> myss_core.InterfaceLanguage {
+priv fn lang_from_popup(idx: i64) -> bloodsnap_core.InterfaceLanguage {
     if idx == 1i64 {
         .ZhHant
     } else if idx == 2i64 {
@@ -1013,8 +1017,8 @@ priv fn lang_from_popup(idx: i64) -> myss_core.InterfaceLanguage {
 
 priv fn handle_settings_saved(
     mut rt: AppRuntime,
-    ev: myss_mac.HostEvent,
-) needs { myss_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
+    ev: bloodsnap_mac.HostEvent,
+) needs { bloodsnap_mac.MacHost, std.sys.Fs, std.sys.Stdio } {
     let auto_copy = (ev.param1 & 1i64) != 0i64
     let login_item = (ev.param1 & 2i64) != 0i64
     let fmt = format_from_popup(ev.param2)
@@ -1033,144 +1037,144 @@ priv fn handle_settings_saved(
     local_edit.interface_language = lang
     local_edit.jpeg_quality = qual
 
-    if auto_copy != rt.config.auto_copy_on_capture { myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_AUTO_COPY) }
-    if fmt != rt.config.default_capture_format { myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_CAPTURE_FORMAT) }
-    if lang != rt.config.interface_language { myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_LANG) }
-    if qual != rt.config.jpeg_quality { myss_core.settings_tracker_mark(mut rt.settings_tracker, myss_core.SETTING_BIT_QUALITY) }
+    if auto_copy != rt.config.auto_copy_on_capture { bloodsnap_core.settings_tracker_mark(mut rt.settings_tracker, bloodsnap_core.SETTING_BIT_AUTO_COPY) }
+    if fmt != rt.config.default_capture_format { bloodsnap_core.settings_tracker_mark(mut rt.settings_tracker, bloodsnap_core.SETTING_BIT_CAPTURE_FORMAT) }
+    if lang != rt.config.interface_language { bloodsnap_core.settings_tracker_mark(mut rt.settings_tracker, bloodsnap_core.SETTING_BIT_LANG) }
+    if qual != rt.config.jpeg_quality { bloodsnap_core.settings_tracker_mark(mut rt.settings_tracker, bloodsnap_core.SETTING_BIT_QUALITY) }
 
     let disk_latest = load_or_default_config(rt.home)
-    let merged = myss_core.settings_merge_dirty(disk_latest, local_edit, mut rt.settings_tracker)
+    let merged = bloodsnap_core.settings_merge_dirty(disk_latest, local_edit, mut rt.settings_tracker)
     // Bits 0–1 are the original copy/login flags. Bit 9 marks a complete preferences form.
     if (ev.param1 & 512i64) != 0i64 {
-        let prefs = myss_core.CapturePreferences {
+        let prefs = bloodsnap_core.CapturePreferences {
             show_thumbnail: (ev.param1 & 4i64) != 0i64,
             markdown_tables: (ev.param1 & 8i64) != 0i64,
             ocr_mode: ((ev.param1 >> 4i64) & 3i64).to_u8(),
             translation_target: ((ev.param1 >> 6i64) & 7i64).to_u8(),
         }
-        if prefs != myss_core.capture_preferences(rt.config) { merged.capture_preferences = .Some(prefs) }
+        if prefs != bloodsnap_core.capture_preferences(rt.config) { merged.capture_preferences = .Some(prefs) }
     }
     if !save_config_file(rt.home, merged) {
-        write_toast("MySs", match lang { .En => "Failed to save settings", .ZhHant => "設定儲存失敗", .ZhHans => "设置保存失败" })
+        write_toast(APP_NAME, match lang { .En => "Failed to save settings", .ZhHant => "設定儲存失敗", .ZhHans => "设置保存失败" })
         return
     }
     rt.config = merged
-    myss_mac.MacHost.settings_apply(myss_core.encode_app_config(rt.config))
-    myss_mac.MacHost.history_configure(rt.config.history_limit)
-    if login_item != myss_mac.MacHost.login_item_get() {
-        try { myss_mac.MacHost.login_item_set(login_item)? } catch {
+    bloodsnap_mac.MacHost.settings_apply(bloodsnap_core.encode_app_config(rt.config))
+    bloodsnap_mac.MacHost.history_configure(rt.config.history_limit)
+    if login_item != bloodsnap_mac.MacHost.login_item_get() {
+        try { bloodsnap_mac.MacHost.login_item_set(login_item)? } catch {
             err => {
                 log_mac_error("login_item_set", err)
-                write_toast("MySs", match lang { .En => "Could not change login item", .ZhHant => "無法變更登入項目", .ZhHans => "无法更改登录启动项" })
+                write_toast(APP_NAME, match lang { .En => "Could not change login item", .ZhHant => "無法變更登入項目", .ZhHans => "无法更改登录启动项" })
                 return
             }
         }
     }
-    myss_mac.MacHost.settings_window_close()
-    write_toast("MySs", match lang { .En => "Settings saved", .ZhHant => "設定已儲存", .ZhHans => "设置已保存" })
+    bloodsnap_mac.MacHost.settings_window_close()
+    write_toast(APP_NAME, match lang { .En => "Settings saved", .ZhHant => "設定已儲存", .ZhHans => "设置已保存" })
 }
 
-/// Dispatches a single native host event into MySs core/mac handlers.
+/// Dispatches a single native host event into BloodSnap core/mac handlers.
 pub fn dispatch_event(
     mut rt: AppRuntime,
-    move ev: myss_mac.HostEvent,
-) needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    move ev: bloodsnap_mac.HostEvent,
+) needs { bloodsnap_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let k = ev.kind
-    if k == myss_mac.EVENT_MENU_QUIT {
+    if k == bloodsnap_mac.EVENT_MENU_QUIT {
         rt.running = false
         return
     }
     // A completed region carries the originating display ID and global Quartz bounds.
-    if (k == myss_mac.EVENT_MENU_LONG_SHOT || k == myss_mac.EVENT_MENU_RECORD_MP4 || k == myss_mac.EVENT_MENU_RECORD_GIF) && !ev.payload.is_empty() {
+    if (k == bloodsnap_mac.EVENT_MENU_LONG_SHOT || k == bloodsnap_mac.EVENT_MENU_RECORD_MP4 || k == bloodsnap_mac.EVENT_MENU_RECORD_GIF) && !ev.payload.is_empty() {
         let display: Option<u64> = try std.num.parse_u64(decode_utf8_payload(ev.payload))
         let .Some(id) = display else { return }
         if id == 0u64 || id > 4294967295u64 || ev.param3 < 32i64 || ev.param4 < 32i64 { return }
-        let bounds = myss_core.rect(ev.param1.to_f64(), ev.param2.to_f64(), ev.param3.to_f64(), ev.param4.to_f64())
-        if k == myss_mac.EVENT_MENU_LONG_SHOT {
+        let bounds = bloodsnap_core.rect(ev.param1.to_f64(), ev.param2.to_f64(), ev.param3.to_f64(), ev.param4.to_f64())
+        if k == bloodsnap_mac.EVENT_MENU_LONG_SHOT {
             if rt.longshot_active { return }
             rt.longshot_bounds = bounds
             start_longshot(mut rt, id.to_u32(), .Vertical)
         } else if !rt.recording_active {
-            let kind: RecordOutputKind = if k == myss_mac.EVENT_MENU_RECORD_GIF { .Gif } else { .Mp4 }
+            let kind: RecordOutputKind = if k == bloodsnap_mac.EVENT_MENU_RECORD_GIF { .Gif } else { .Mp4 }
             start_recording(mut rt, kind, id.to_u32(), bounds)
         }
         return
     }
-    if k == myss_mac.EVENT_MENU_CAPTURE_AREA
-        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_AREA_CAPTURE.to_i64())
+    if k == bloodsnap_mac.EVENT_MENU_CAPTURE_AREA
+        || (k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_AREA_CAPTURE.to_i64())
     {
-        start_area_capture(rt, myss_mac.EVENT_MENU_CAPTURE_AREA)
+        start_area_capture(rt, bloodsnap_mac.EVENT_MENU_CAPTURE_AREA)
         return
     }
-    if k == myss_mac.EVENT_MENU_CAPTURE_FULL
-        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_FULL_CAPTURE.to_i64())
+    if k == bloodsnap_mac.EVENT_MENU_CAPTURE_FULL
+        || (k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_FULL_CAPTURE.to_i64())
     {
         run_fullscreen_capture(mut rt)
         return
     }
-    if k == myss_mac.EVENT_MENU_LONG_SHOT
-        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_LONG_SHOT.to_i64())
+    if k == bloodsnap_mac.EVENT_MENU_LONG_SHOT
+        || (k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_LONG_SHOT.to_i64())
     {
-        start_area_capture(rt, myss_mac.EVENT_MENU_LONG_SHOT)
+        start_area_capture(rt, bloodsnap_mac.EVENT_MENU_LONG_SHOT)
         return
     }
-    if k == myss_mac.EVENT_MENU_PIN_CLIPBOARD
-        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_PIN_CLIPBOARD.to_i64())
+    if k == bloodsnap_mac.EVENT_MENU_PIN_CLIPBOARD
+        || (k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_PIN_CLIPBOARD.to_i64())
     {
         run_pin_clipboard(rt)
         return
     }
-    if k == myss_mac.EVENT_MENU_CAPTURE_OCR
-        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_OCR_CAPTURE.to_i64())
+    if k == bloodsnap_mac.EVENT_MENU_CAPTURE_OCR
+        || (k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_OCR_CAPTURE.to_i64())
     {
-        myss_mac.MacHost.vision_worker_prewarm()
-        start_area_capture(rt, myss_mac.EVENT_MENU_CAPTURE_OCR)
+        bloodsnap_mac.MacHost.vision_worker_prewarm()
+        start_area_capture(rt, bloodsnap_mac.EVENT_MENU_CAPTURE_OCR)
         return
     }
-    if k == myss_mac.EVENT_MENU_RECORD_MP4
-        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_RECORD_MP4.to_i64())
+    if k == bloodsnap_mac.EVENT_MENU_RECORD_MP4
+        || (k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_RECORD_MP4.to_i64())
     {
-        start_area_capture(rt, myss_mac.EVENT_MENU_RECORD_MP4)
+        start_area_capture(rt, bloodsnap_mac.EVENT_MENU_RECORD_MP4)
         return
     }
-    if k == myss_mac.EVENT_MENU_RECORD_GIF {
-        start_area_capture(rt, myss_mac.EVENT_MENU_RECORD_GIF)
+    if k == bloodsnap_mac.EVENT_MENU_RECORD_GIF {
+        start_area_capture(rt, bloodsnap_mac.EVENT_MENU_RECORD_GIF)
         return
     }
-    if k == myss_mac.EVENT_MENU_TRANSLATE
-        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_TRANSLATE.to_i64())
+    if k == bloodsnap_mac.EVENT_MENU_TRANSLATE
+        || (k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_TRANSLATE.to_i64())
     {
         open_translate_for_selection(mut rt)
         return
     }
-    if k == myss_mac.EVENT_MENU_COLLAGE {
+    if k == bloodsnap_mac.EVENT_MENU_COLLAGE {
         open_collage_studio()
         return
     }
-    if k == myss_mac.EVENT_MENU_SHELF
-        || (k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_SHELF.to_i64())
+    if k == bloodsnap_mac.EVENT_MENU_SHELF
+        || (k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_SHELF.to_i64())
     {
         open_shelf()
         return
     }
-    if k == myss_mac.EVENT_MENU_HISTORY {
+    if k == bloodsnap_mac.EVENT_MENU_HISTORY {
         open_history_window()
         return
     }
-    if k == myss_mac.EVENT_MENU_SETTINGS {
-        let json = myss_core.encode_app_config(rt.config)
-        let _ = try { myss_mac.MacHost.settings_window_show(json)? } catch {
+    if k == bloodsnap_mac.EVENT_MENU_SETTINGS {
+        let json = bloodsnap_core.encode_app_config(rt.config)
+        let _ = try { bloodsnap_mac.MacHost.settings_window_show(json)? } catch {
             err => log_mac_error("settings_window_show", err)
         }
         return
     }
-    if k == myss_mac.EVENT_MENU_PERMISSIONS {
+    if k == bloodsnap_mac.EVENT_MENU_PERMISSIONS {
         open_permission_guide(rt, .All)
         return
     }
-    if k == myss_mac.EVENT_PERMISSION_RELAUNCH {
+    if k == bloodsnap_mac.EVENT_PERMISSION_RELAUNCH {
         let relaunched = try {
-            myss_mac.MacHost.relaunch_app()?
+            bloodsnap_mac.MacHost.relaunch_app()?
             true
         } catch {
             err => {
@@ -1181,117 +1185,117 @@ pub fn dispatch_event(
         if relaunched {
             rt.running = false
         } else {
-            write_toast("MySs", match rt.config.interface_language { .En => "Reopen MySs from Applications", .ZhHant => "請從應用程式重新開啟 MySs", .ZhHans => "请从应用程序重新打开 MySs" })
+            write_toast(APP_NAME, match rt.config.interface_language { .En => "Reopen BloodSnap from Applications", .ZhHant => "請從應用程式重新開啟 BloodSnap", .ZhHans => "请从应用程序重新打开 BloodSnap" })
         }
         return
     }
-    if k == myss_mac.EVENT_PERMISSION_CLOSED {
-        myss_mac.MacHost.permission_guide_close()
-        myss_mac.MacHost.reclaim_memory()
+    if k == bloodsnap_mac.EVENT_PERMISSION_CLOSED {
+        bloodsnap_mac.MacHost.permission_guide_close()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
-    if k == myss_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_TRANSLATE_IMAGE.to_i64() {
-        start_area_capture(rt, myss_mac.EVENT_MENU_TRANSLATE)
+    if k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_TRANSLATE_IMAGE.to_i64() {
+        start_area_capture(rt, bloodsnap_mac.EVENT_MENU_TRANSLATE)
         return
     }
 
     // Overlay & Pin actions
-    if k == myss_mac.EVENT_OVERLAY_CANCEL || k == myss_mac.EVENT_PIN_CLOSED {
-        myss_mac.MacHost.reclaim_memory()
+    if k == bloodsnap_mac.EVENT_OVERLAY_CANCEL || k == bloodsnap_mac.EVENT_PIN_CLOSED {
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
-    if k == myss_mac.EVENT_OVERLAY_COPIED_META {
+    if k == bloodsnap_mac.EVENT_OVERLAY_COPIED_META {
         let lang = rt.config.interface_language
         let w = if ev.param1 > 0i64 { ev.param1.to_u32() } else { 0u32 }
         let h = if ev.param2 > 0i64 { ev.param2.to_u32() } else { 0u32 }
         rt.next_capture_seq += 1u64
-        write_toast(myss_core.localize("已复制截图", lang), "${w}x${h} PNG")
-        myss_mac.MacHost.reclaim_memory()
+        write_toast(bloodsnap_core.localize("已复制截图", lang), "${w}x${h} PNG")
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
-    if k == myss_mac.EVENT_OVERLAY_SAVED_META {
+    if k == bloodsnap_mac.EVENT_OVERLAY_SAVED_META {
         let lang = rt.config.interface_language
         let dest = decode_utf8_payload(ev.payload)
         if !dest.is_empty() {
-            write_toast(myss_core.localize("已保存", lang), dest)
+            write_toast(bloodsnap_core.localize("已保存", lang), dest)
         }
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
-    if k == myss_mac.EVENT_OVERLAY_OCR_DONE {
+    if k == bloodsnap_mac.EVENT_OVERLAY_OCR_DONE {
         handle_ocr_done_meta(mut rt, move ev)
         return
     }
-    if k == myss_mac.EVENT_OVERLAY_COPY || k == myss_mac.EVENT_PIN_COPY {
-        if myss_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
+    if k == bloodsnap_mac.EVENT_OVERLAY_COPY || k == bloodsnap_mac.EVENT_PIN_COPY {
+        if bloodsnap_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
             handle_copy_image(mut rt, buf)
         }
         return
     }
-    if k == myss_mac.EVENT_OVERLAY_SAVE || k == myss_mac.EVENT_PIN_SAVE {
-        if myss_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
+    if k == bloodsnap_mac.EVENT_OVERLAY_SAVE || k == bloodsnap_mac.EVENT_PIN_SAVE {
+        if bloodsnap_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
             handle_save_image(rt, buf)
         }
         return
     }
-    if k == myss_mac.EVENT_OVERLAY_PIN {
-        if myss_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
-            let _ = try { myss_mac.MacHost.pin_show(buf, std.f64.NAN, std.f64.NAN)? } catch {
+    if k == bloodsnap_mac.EVENT_OVERLAY_PIN {
+        if bloodsnap_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
+            let _ = try { bloodsnap_mac.MacHost.pin_show(buf, std.f64.NAN, std.f64.NAN)? } catch {
                 err => {
                     log_mac_error("pin_show", err)
                     0u32
                 }
             }
         }
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
-    if k == myss_mac.EVENT_OVERLAY_OCR || k == myss_mac.EVENT_PIN_OCR {
-        if myss_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
+    if k == bloodsnap_mac.EVENT_OVERLAY_OCR || k == bloodsnap_mac.EVENT_PIN_OCR {
+        if bloodsnap_mac.event_to_pixel_buffer(move ev) is .Some(buf) {
             handle_ocr_image(mut rt, buf)
         }
         return
     }
 
     // LongShot preview controls
-    if k == myss_mac.EVENT_LONGSHOT_AXIS && rt.longshot_active {
+    if k == bloodsnap_mac.EVENT_LONGSHOT_AXIS && rt.longshot_active {
         let display = rt.longshot_display
         stop_longshot(mut rt)
         start_longshot(mut rt, display, if ev.param1 == 1i64 { .Horizontal } else { .Vertical })
         return
     }
-    if k == myss_mac.EVENT_LONGSHOT_AUTO {
+    if k == bloodsnap_mac.EVENT_LONGSHOT_AUTO {
         if !ensure_permission(rt, .Accessibility) {
             return
         }
         let plan = rt.longshot_plan
         let length = if plan.axis is .Horizontal { plan.capture_rect.w } else { plan.capture_rect.h }
-        let probes = myss_core.scroll_live_probes(rt.longshot_bounds, rt.longshot_plan.axis)
-        rt.longshot_pilot = .Some(myss_core.scroll_autopilot_new(
+        let probes = bloodsnap_core.scroll_live_probes(rt.longshot_bounds, rt.longshot_plan.axis)
+        rt.longshot_pilot = .Some(bloodsnap_core.scroll_autopilot_new(
             plan.total_length_px.to_i32(), plan.total_length_px.to_f64() / length, probes.len().to_i32(),
             if plan.axis is .Horizontal { .Horizontal } else { .Vertical }, .Forward, false,
         ))
         rt.longshot_auto_mode = true
         return
     }
-    if k == myss_mac.EVENT_LONGSHOT_MANUAL {
+    if k == bloodsnap_mac.EVENT_LONGSHOT_MANUAL {
         rt.longshot_auto_mode = false
         return
     }
-    if k == myss_mac.EVENT_LONGSHOT_UNDO {
+    if k == bloodsnap_mac.EVENT_LONGSHOT_UNDO {
         rt.longshot_auto_mode = false
         if std.mem.take(mut rt.longshot_ctx) is .Some(ctx) {
             if std.mem.take(mut ctx.inner.canvas) is .Some(canvas) {
-                if !myss_mac.MacHost.longshot_restore(mut canvas) {
+                if !bloodsnap_mac.MacHost.longshot_restore(mut canvas) {
                     stop_longshot(mut rt)
                     return
                 }
                 ctx.inner.canvas = .Some(canvas)
             }
-            let _ = myss_core.scroll_stitcher_undo(mut ctx.inner)
+            let _ = bloodsnap_core.scroll_stitcher_undo(mut ctx.inner)
             if ctx.inner.canvas is .Some(canvas) {
-                let (w,h) = myss_core.scroll_selection_size(canvas, rt.longshot_plan)
-                if !myss_mac.MacHost.longshot_render(canvas, rt.longshot_plan, true, "${w} × ${h} px") {
+                let (w,h) = bloodsnap_core.scroll_selection_size(canvas, rt.longshot_plan)
+                if !bloodsnap_mac.MacHost.longshot_render(canvas, rt.longshot_plan, true, "${w} × ${h} px") {
                     stop_longshot(mut rt)
                     return
                 }
@@ -1301,73 +1305,73 @@ pub fn dispatch_event(
         }
         return
     }
-    if k == myss_mac.EVENT_LONGSHOT_COPY || k == myss_mac.EVENT_LONGSHOT_SAVE {
-        finish_longshot(mut rt, k == myss_mac.EVENT_LONGSHOT_SAVE)
+    if k == bloodsnap_mac.EVENT_LONGSHOT_COPY || k == bloodsnap_mac.EVENT_LONGSHOT_SAVE {
+        finish_longshot(mut rt, k == bloodsnap_mac.EVENT_LONGSHOT_SAVE)
         return
     }
-    if k == myss_mac.EVENT_LONGSHOT_STOP {
+    if k == bloodsnap_mac.EVENT_LONGSHOT_STOP {
         stop_longshot(mut rt)
         return
     }
 
     // Recording HUD & Trim window events
-    if k == myss_mac.EVENT_REC_PAUSE_TOGGLE {
-        let _ = try myss_mac.MacHost.rec_pause_toggle()
+    if k == bloodsnap_mac.EVENT_REC_PAUSE_TOGGLE {
+        let _ = try bloodsnap_mac.MacHost.rec_pause_toggle()
         return
     }
-    if k == myss_mac.EVENT_REC_STOP {
+    if k == bloodsnap_mac.EVENT_REC_STOP {
         if !rt.recording_active { return }
         rt.recording_active = false
-        let summary_opt: Option<myss_mac.RecStopSummary> = try {
-            let s = myss_mac.MacHost.rec_stop_live()?
+        let summary_opt: Option<bloodsnap_mac.RecStopSummary> = try {
+            let s = bloodsnap_mac.MacHost.rec_stop_live()?
             Option.Some(s)
         } catch {
             err => {
                 log_mac_error("rec_stop_live", err)
-                write_toast("MySs", myss_core.localize("保存失败", rt.config.interface_language))
+                write_toast(APP_NAME, bloodsnap_core.localize("保存失败", rt.config.interface_language))
                 .None
             }
         }
-        myss_mac.MacHost.rec_hud_close()
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.rec_hud_close()
+        bloodsnap_mac.MacHost.reclaim_memory()
         if summary_opt is .Some(summary) {
-            let _ = try { myss_mac.MacHost.rec_trim_show(summary.final_path)? } catch {
+            let _ = try { bloodsnap_mac.MacHost.rec_trim_show(summary.final_path)? } catch {
                 err => {
                     log_mac_error("rec_trim_show", err)
-                    write_toast("MySs", summary.final_path)
+                    write_toast(APP_NAME, summary.final_path)
                 }
             }
         }
         return
     }
-    if k == myss_mac.EVENT_REC_CANCEL {
-        myss_mac.MacHost.rec_hud_close()
+    if k == bloodsnap_mac.EVENT_REC_CANCEL {
+        bloodsnap_mac.MacHost.rec_hud_close()
         rt.recording_active = false
-        myss_mac.MacHost.rec_cancel_live()
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.rec_cancel_live()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
-    if k == myss_mac.EVENT_REC_TRIM_EXPORT {
+    if k == bloodsnap_mac.EVENT_REC_TRIM_EXPORT {
         let src_path = decode_utf8_payload(ev.payload)
         if src_path.is_empty() {
             return
         }
         let to_gif = ev.param3 != 0i64
-        let default_name = if to_gif { "MySs-Clip.gif" } else { "MySs-Clip.mp4" }
-        let chosen = (try myss_mac.MacHost.save_panel(default_name)).ok() ?? .None
+        let default_name = if to_gif { "BloodSnap-Clip.gif" } else { "BloodSnap-Clip.mp4" }
+        let chosen = (try bloodsnap_mac.MacHost.save_panel(default_name)).ok() ?? .None
         let .Some(dst_path) = chosen else { return }
         let speed = if ev.param4 > 0i64 { ev.param4.to_f64() / 100.0 } else { 1.0 }
-        let spec = myss_mac.RecExportSpec {
+        let spec = bloodsnap_mac.RecExportSpec {
             src_path,
             dst_path: dst_path.clone(),
             trim_start_sec: ev.param1.to_f64() / 1000.0,
             trim_end_sec: ev.param2.to_f64() / 1000.0,
             speed_mult: speed,
-            crop: myss_core.IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
+            crop: bloodsnap_core.IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
             to_gif,
         }
         let ok = try {
-            myss_mac.MacHost.rec_export_clip(spec)?
+            bloodsnap_mac.MacHost.rec_export_clip(spec)?
             true
         } catch {
             err => {
@@ -1375,188 +1379,188 @@ pub fn dispatch_event(
                 false
             }
         }
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.reclaim_memory()
         if ok {
-            write_toast(myss_core.localize("已保存", rt.config.interface_language), dst_path)
-            try { myss_mac.MacHost.reveal_file(dst_path)? } catch {
+            write_toast(bloodsnap_core.localize("已保存", rt.config.interface_language), dst_path)
+            try { bloodsnap_mac.MacHost.reveal_file(dst_path)? } catch {
                 err => log_mac_error("reveal_file", err)
             }
         } else {
-            write_toast("MySs", myss_core.localize("导出失败", rt.config.interface_language))
+            write_toast(APP_NAME, bloodsnap_core.localize("导出失败", rt.config.interface_language))
         }
         return
     }
-    if k == myss_mac.EVENT_REC_TRIM_CLOSED {
-        myss_mac.MacHost.rec_trim_close()
-        myss_mac.MacHost.reclaim_memory()
+    if k == bloodsnap_mac.EVENT_REC_TRIM_CLOSED {
+        bloodsnap_mac.MacHost.rec_trim_close()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
 
     // Streaming SSE & Translation window events
-    if k == myss_mac.EVENT_TRANSLATE_SUBMIT || k == myss_mac.EVENT_OCR_TRANSLATE {
+    if k == bloodsnap_mac.EVENT_TRANSLATE_SUBMIT || k == bloodsnap_mac.EVENT_OCR_TRANSLATE {
         let src = decode_utf8_payload(ev.payload)
         if !src.is_empty() {
             start_translation(mut rt, src, ev.param1, ev.param2)
         }
         return
     }
-    if k == myss_mac.EVENT_TRANSLATE_SPEAK {
+    if k == bloodsnap_mac.EVENT_TRANSLATE_SPEAK {
         let txt = decode_utf8_payload(ev.payload)
         if !txt.is_empty() {
-            let lang_code = (try myss_mac.MacHost.nl_detect_language(txt)).ok() ?? "en-US"
-            try { myss_mac.MacHost.tts_speak(txt, lang_code)? } catch {
+            let lang_code = (try bloodsnap_mac.MacHost.nl_detect_language(txt)).ok() ?? "en-US"
+            try { bloodsnap_mac.MacHost.tts_speak(txt, lang_code)? } catch {
                 err => log_mac_error("tts_speak", err)
             }
         }
         return
     }
-    if k == myss_mac.EVENT_TRANSLATE_CLOSED {
+    if k == bloodsnap_mac.EVENT_TRANSLATE_CLOSED {
         rt.sse_accumulated = ""
-        rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
+        rt.sse_parser = bloodsnap_core.sse_parser_new(.OpenAIChat)
         if rt.active_stream_id != 0u64 {
-            myss_mac.MacHost.http_stream_cancel(rt.active_stream_id)
+            bloodsnap_mac.MacHost.http_stream_cancel(rt.active_stream_id)
             rt.active_stream_id = 0u64
         }
-        myss_mac.MacHost.tts_stop()
-        if ev.param1 == 0i64 { myss_mac.MacHost.translate_window_close() }
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.tts_stop()
+        if ev.param1 == 0i64 { bloodsnap_mac.MacHost.translate_window_close() }
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
-    if k == myss_mac.EVENT_SSE_CHUNK {
+    if k == bloodsnap_mac.EVENT_SSE_CHUNK {
         if ev.param1.to_u64() != rt.active_stream_id {
             return
         }
         if rt.sse_accumulated.len() + ev.payload.len() > 2097152u64 {
-            myss_mac.MacHost.http_stream_cancel(rt.active_stream_id)
+            bloodsnap_mac.MacHost.http_stream_cancel(rt.active_stream_id)
             rt.active_stream_id = 0u64
             rt.sse_accumulated = ""
-            rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
-            let _ = try myss_mac.MacHost.translate_window_update("", "Error: 413")
+            rt.sse_parser = bloodsnap_core.sse_parser_new(.OpenAIChat)
+            let _ = try bloodsnap_mac.MacHost.translate_window_update("", "Error: 413")
             return
         }
         let raw_chunk = decode_utf8_payload(ev.payload)
-        let deltas = myss_core.sse_parser_feed(mut rt.sse_parser, raw_chunk)
+        let deltas = bloodsnap_core.sse_parser_feed(mut rt.sse_parser, raw_chunk)
         for i in 0..deltas.len() {
             rt.sse_accumulated.push(deltas[i])
         }
-        let cleaned = myss_core.strip_thinking_tags(rt.sse_accumulated)
-        try { myss_mac.MacHost.translate_window_update(cleaned, "Streaming...")? } catch {
+        let cleaned = bloodsnap_core.strip_thinking_tags(rt.sse_accumulated)
+        try { bloodsnap_mac.MacHost.translate_window_update(cleaned, "Streaming...")? } catch {
             err => log_mac_error("translate_window_update", err)
         }
         return
     }
-    if k == myss_mac.EVENT_SSE_DONE {
+    if k == bloodsnap_mac.EVENT_SSE_DONE {
         if ev.param1.to_u64() != rt.active_stream_id {
             return
         }
-        let rest = myss_core.sse_parser_flush(mut rt.sse_parser)
+        let rest = bloodsnap_core.sse_parser_flush(mut rt.sse_parser)
         for i in 0..rest.len() {
             rt.sse_accumulated.push(rest[i])
         }
         rt.active_stream_id = 0u64
-        let final_text = myss_core.strip_thinking_tags(rt.sse_accumulated)
+        let final_text = bloodsnap_core.strip_thinking_tags(rt.sse_accumulated)
         rt.sse_accumulated = final_text.clone()
-        rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
-        try { myss_mac.MacHost.translate_window_update(final_text, "Done")? } catch {
+        rt.sse_parser = bloodsnap_core.sse_parser_new(.OpenAIChat)
+        try { bloodsnap_mac.MacHost.translate_window_update(final_text, "Done")? } catch {
             err => log_mac_error("translate_window_update", err)
         }
         return
     }
-    if k == myss_mac.EVENT_SSE_ERROR {
+    if k == bloodsnap_mac.EVENT_SSE_ERROR {
         if ev.param1.to_u64() != rt.active_stream_id {
             return
         }
         rt.active_stream_id = 0u64
         let err_msg = decode_utf8_payload(ev.payload)
         rt.sse_accumulated = ""
-        rt.sse_parser = myss_core.sse_parser_new(.OpenAIChat)
-        try { myss_mac.MacHost.translate_window_update("", "Error: $err_msg")? } catch {
+        rt.sse_parser = bloodsnap_core.sse_parser_new(.OpenAIChat)
+        try { bloodsnap_mac.MacHost.translate_window_update("", "Error: $err_msg")? } catch {
             err => log_mac_error("translate_window_update", err)
         }
         return
     }
-    if k == myss_mac.EVENT_SELECTION_ACTION {
-        myss_mac.MacHost.selection_bubble_close()
+    if k == bloodsnap_mac.EVENT_SELECTION_ACTION {
+        bloodsnap_mac.MacHost.selection_bubble_close()
         if !ensure_permission(rt, .Accessibility) {
             return
         }
-        let .Some(ax) = (try myss_mac.MacHost.ax_read_selection_ex()).ok() else { return }
+        let .Some(ax) = (try bloodsnap_mac.MacHost.ax_read_selection_ex()).ok() else { return }
         if ax.is_secure {
             return
         }
         let .Some(sel_text) = ax.text else { return }
         if ev.param1 == 1i64 {
-            try { myss_mac.MacHost.translate_window_show(sel_text, "")? } catch {
+            try { bloodsnap_mac.MacHost.translate_window_show(sel_text, "")? } catch {
                 err => log_mac_error("translate_window_show", err)
             }
             start_translation(mut rt, sel_text, 0i64, -1i64)
         } else if ev.param1 == 2i64 {
-            let def_opt = (try myss_mac.MacHost.dict_lookup(sel_text)).ok() ?? .None
-            try { myss_mac.MacHost.translate_window_show(sel_text, def_opt ?? "Not found")? } catch {
+            let def_opt = (try bloodsnap_mac.MacHost.dict_lookup(sel_text)).ok() ?? .None
+            try { bloodsnap_mac.MacHost.translate_window_show(sel_text, def_opt ?? "Not found")? } catch {
                 err => log_mac_error("translate_window_show", err)
             }
         } else if ev.param1 == 3i64 {
-            let lang_code = (try myss_mac.MacHost.nl_detect_language(sel_text)).ok() ?? "en-US"
-            try { myss_mac.MacHost.tts_speak(sel_text, lang_code)? } catch {
+            let lang_code = (try bloodsnap_mac.MacHost.nl_detect_language(sel_text)).ok() ?? "en-US"
+            try { bloodsnap_mac.MacHost.tts_speak(sel_text, lang_code)? } catch {
                 err => log_mac_error("tts_speak", err)
             }
         } else if ev.param1 == 4i64 && ax.is_editable {
-            let _ = myss_mac.MacHost.translate_native(sel_text, true, false)
+            let _ = bloodsnap_mac.MacHost.translate_native(sel_text, true, false)
         }
         return
     }
 
     // OCR window events
-    if k == myss_mac.EVENT_OCR_COPY_TEXT {
+    if k == bloodsnap_mac.EVENT_OCR_COPY_TEXT {
         let txt = decode_utf8_payload(ev.payload)
-        try { myss_mac.MacHost.clipboard_write_text(txt)? } catch {
+        try { bloodsnap_mac.MacHost.clipboard_write_text(txt)? } catch {
             err => log_mac_error("clipboard_write_text", err)
         }
-        write_toast("MySs OCR", match rt.config.interface_language { .En => "Copied", .ZhHant => "已複製", .ZhHans => "已复制" })
+        write_toast("BloodSnap OCR", match rt.config.interface_language { .En => "Copied", .ZhHant => "已複製", .ZhHans => "已复制" })
         return
     }
-    if k == myss_mac.EVENT_OCR_CLOSED {
+    if k == bloodsnap_mac.EVENT_OCR_CLOSED {
         rt.last_ocr_text = ""
-        myss_mac.MacHost.ocr_window_close()
-        myss_mac.MacHost.reclaim_memory()
+        bloodsnap_mac.MacHost.ocr_window_close()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
 
     // Collage, Shelf, History, Settings window events
-    if k == myss_mac.EVENT_COLLAGE_LAYOUT {
+    if k == bloodsnap_mac.EVENT_COLLAGE_LAYOUT {
         let plan = collage_layout(ev.param1, ev.payload, ev.param3, ev.param4)
-        myss_mac.MacHost.collage_layout(ev.param2, plan.canvas_w, plan.canvas_h, plan.cells)
+        bloodsnap_mac.MacHost.collage_layout(ev.param2, plan.canvas_w, plan.canvas_h, plan.cells)
         return
     }
-    if k == myss_mac.EVENT_COLLAGE_CLOSED || k == myss_mac.EVENT_SHELF_CLOSED || k == myss_mac.EVENT_HISTORY_CLOSED {
-        myss_mac.MacHost.reclaim_memory()
+    if k == bloodsnap_mac.EVENT_COLLAGE_CLOSED || k == bloodsnap_mac.EVENT_SHELF_CLOSED || k == bloodsnap_mac.EVENT_HISTORY_CLOSED {
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
-    if k == myss_mac.EVENT_SETTINGS_SAVED {
+    if k == bloodsnap_mac.EVENT_SETTINGS_SAVED {
         handle_settings_saved(mut rt, ev)
         return
     }
-    if k == myss_mac.EVENT_SETTINGS_CLOSED {
-        myss_mac.MacHost.settings_window_close()
-        myss_mac.MacHost.reclaim_memory()
+    if k == bloodsnap_mac.EVENT_SETTINGS_CLOSED {
+        bloodsnap_mac.MacHost.settings_window_close()
+        bloodsnap_mac.MacHost.reclaim_memory()
         return
     }
 }
 
 // A worker owns one selection, including direction changes. Only the menu process owns hotkeys.
-priv fn run_longshot_worker() -> u8 needs { myss_mac.MacSys, myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    if myss_mac.MacSys.longshot_worker_init() != 0i32 { return 1u8 }
+priv fn run_longshot_worker() -> u8 needs { bloodsnap_mac.MacSys, bloodsnap_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if bloodsnap_mac.MacSys.longshot_worker_init() != 0i32 { return 1u8 }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let rt = runtime_new(home)
     rt.config = load_or_default_config(home)
-    let .Some(first) = (try myss_mac.MacHost.poll_event()).ok() ?? .None else { return 1u8 }
-    if first.kind != myss_mac.EVENT_MENU_LONG_SHOT { return 1u8 }
+    let .Some(first) = (try bloodsnap_mac.MacHost.poll_event()).ok() ?? .None else { return 1u8 }
+    if first.kind != bloodsnap_mac.EVENT_MENU_LONG_SHOT { return 1u8 }
     dispatch_event(mut rt, move first)
     while rt.longshot_active && rt.running {
-        let _ = try myss_mac.MacHost.pump_events(16u32)
+        let _ = try bloodsnap_mac.MacHost.pump_events(16u32)
         loop () {
-            let .Some(ev) = (try myss_mac.MacHost.poll_event()).ok() ?? .None else { break }
-            let cancelled = ev.kind == myss_mac.EVENT_LONGSHOT_STOP
+            let .Some(ev) = (try bloodsnap_mac.MacHost.poll_event()).ok() ?? .None else { break }
+            let cancelled = ev.kind == bloodsnap_mac.EVENT_LONGSHOT_STOP
             dispatch_event(mut rt, move ev)
             if cancelled { return 0u8 }
             if !rt.longshot_active || !rt.running { break }
@@ -1565,16 +1569,16 @@ priv fn run_longshot_worker() -> u8 needs { myss_mac.MacSys, myss_mac.MacHost, s
         if rt.longshot_active { tick_longshot(mut rt) }
     }
     if rt.longshot_active { stop_longshot(mut rt) }
-    myss_mac.MacSys.longshot_worker_result().to_u8()
+    bloodsnap_mac.MacSys.longshot_worker_result().to_u8()
 }
 
-priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn run_gui_app() -> u8 needs { bloodsnap_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let rt = runtime_new(home)
     rt.config = load_or_default_config(home)
 
     let init_ok = try {
-        myss_mac.MacHost.app_init()?
+        bloodsnap_mac.MacHost.app_init()?
         true
     } catch {
         err => {
@@ -1586,17 +1590,17 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
         return 1u8
     }
 
-    myss_mac.MacHost.settings_apply(myss_core.encode_app_config(rt.config))
-    myss_mac.MacHost.history_configure(rt.config.history_limit)
+    bloodsnap_mac.MacHost.settings_apply(bloodsnap_core.encode_app_config(rt.config))
+    bloodsnap_mac.MacHost.history_configure(rt.config.history_limit)
 
     // Show the guided permission window automatically on startup when Screen Recording is missing.
-    if !(myss_mac.MacHost.permission_status(.ScreenRecording) is .Granted) {
+    if !(bloodsnap_mac.MacHost.permission_status(.ScreenRecording) is .Granted) {
         open_permission_guide(rt, .ScreenRecording)
     }
 
     while rt.running {
         let pump_ms = if rt.longshot_active { 16u32 } else { 60000u32 }
-        let _ = try { myss_mac.MacHost.pump_events(pump_ms)? } catch {
+        let _ = try { bloodsnap_mac.MacHost.pump_events(pump_ms)? } catch {
             err => {
                 log_mac_error("pump_events", err)
                 0i32
@@ -1606,7 +1610,7 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
             tick_longshot(mut rt)
         }
         loop () {
-            let ev_opt = try { myss_mac.MacHost.poll_event()? } catch {
+            let ev_opt = try { bloodsnap_mac.MacHost.poll_event()? } catch {
                 err => {
                     log_mac_error("poll_event", err)
                     .None
@@ -1622,40 +1626,40 @@ priv fn run_gui_app() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, s
     if rt.longshot_active {
         stop_longshot(mut rt)
     }
-    myss_mac.MacHost.unregister_all_hotkeys()
-    myss_mac.MacHost.overlay_close()
-    myss_mac.MacHost.pin_close_all()
+    bloodsnap_mac.MacHost.unregister_all_hotkeys()
+    bloodsnap_mac.MacHost.overlay_close()
+    bloodsnap_mac.MacHost.pin_close_all()
     if rt.recording_active {
-        try { let _ = myss_mac.MacHost.rec_stop_live()? } catch {
+        try { let _ = bloodsnap_mac.MacHost.rec_stop_live()? } catch {
             err => log_mac_error("rec_stop_live", err)
         }
     }
-    myss_mac.MacHost.rec_hud_close()
-    myss_mac.MacHost.rec_trim_close()
-    myss_mac.MacHost.ocr_window_close()
-    myss_mac.MacHost.latex_window_close()
-    myss_mac.MacHost.translate_window_close()
-    myss_mac.MacHost.collage_window_close()
-    myss_mac.MacHost.shelf_close()
-    myss_mac.MacHost.settings_window_close()
-    myss_mac.MacHost.permission_guide_close()
-    myss_mac.MacHost.history_window_close()
-    myss_mac.MacHost.history_shutdown()
-    myss_mac.MacHost.quick_access_close()
-    myss_mac.MacHost.vision_worker_shutdown()
+    bloodsnap_mac.MacHost.rec_hud_close()
+    bloodsnap_mac.MacHost.rec_trim_close()
+    bloodsnap_mac.MacHost.ocr_window_close()
+    bloodsnap_mac.MacHost.latex_window_close()
+    bloodsnap_mac.MacHost.translate_window_close()
+    bloodsnap_mac.MacHost.collage_window_close()
+    bloodsnap_mac.MacHost.shelf_close()
+    bloodsnap_mac.MacHost.settings_window_close()
+    bloodsnap_mac.MacHost.permission_guide_close()
+    bloodsnap_mac.MacHost.history_window_close()
+    bloodsnap_mac.MacHost.history_shutdown()
+    bloodsnap_mac.MacHost.quick_access_close()
+    bloodsnap_mac.MacHost.vision_worker_shutdown()
     0u8
 }
 
 /// Runs the isolated `--vision-worker` binary stdin/stdout subprocess using MSnip's
-/// `'MSVW'`/`'MSVR'` wire framing (`myss_core.decode_vision_request` / `encode_vision_response`).
-priv fn run_vision_worker() -> u8 needs { myss_mac.MacHost, std.sys.Stdio } {
+/// `'MSVW'`/`'MSVR'` wire framing (`bloodsnap_core.decode_vision_request` / `encode_vision_response`).
+priv fn run_vision_worker() -> u8 needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
     let raw = try { std.sys.Stdio.read_all_bytes(70000000u64)? } catch {
         std.sys.IoError { .. } => return 2u8
     }
-    let .Some(req) = myss_core.decode_vision_request(raw) else {
+    let .Some(req) = bloodsnap_core.decode_vision_request(raw) else {
         return 3u8
     }
-    let img = myss_core.PixelBuffer {
+    let img = bloodsnap_core.PixelBuffer {
         width: req.header.width,
         height: req.header.height,
         bytes_per_row: req.header.bytes_per_row,
@@ -1664,18 +1668,18 @@ priv fn run_vision_worker() -> u8 needs { myss_mac.MacHost, std.sys.Stdio } {
         data: req.rgba,
     }
     let accurate = req.header.op is .Ocr || req.header.op is .Formula
-    let ocr_res = try { myss_mac.MacHost.vision_ocr(img, accurate)? } catch {
+    let ocr_res = try { bloodsnap_mac.MacHost.vision_ocr(img, accurate)? } catch {
         err => {
             log_mac_error("vision_worker", err)
-            let empty = myss_core.VisionWorkerResponse {
+            let empty = bloodsnap_core.VisionWorkerResponse {
                 observations: [],
                 barcodes: [],
                 sensitive_boxes: [],
                 barcode_items: [],
             }
-            if myss_core.encode_vision_response(empty, 1u32) is .Some(wire) {
+            if bloodsnap_core.encode_vision_response(empty, 1u32) is .Some(wire) {
                 try { std.sys.Stdio.write_out(wire)? } catch {
-                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("myss[vision_worker]: write err failed")
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("BloodSnap[vision_worker]: write err failed")
                 }
             }
             return 4u8
@@ -1686,13 +1690,13 @@ priv fn run_vision_worker() -> u8 needs { myss_mac.MacHost, std.sys.Stdio } {
     for i in 0..bc_items.len() {
         bcs.push(bc_items[i].payload.clone())
     }
-    let resp = myss_core.VisionWorkerResponse {
+    let resp = bloodsnap_core.VisionWorkerResponse {
         observations: obs,
         barcodes: bcs,
         sensitive_boxes: [],
         barcode_items: bc_items,
     }
-    let .Some(encoded) = myss_core.encode_vision_response(resp, 0u32) else {
+    let .Some(encoded) = bloodsnap_core.encode_vision_response(resp, 0u32) else {
         return 5u8
     }
     let ok = try {
@@ -1706,14 +1710,14 @@ priv fn run_vision_worker() -> u8 needs { myss_mac.MacHost, std.sys.Stdio } {
 
 priv fn run_ocr_file(
     path: str,
-) -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> u8 needs { bloodsnap_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let raw = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("myss: failed to read file: $path")
+            std.sys.Stdio.eprintln("BloodSnap: failed to read file: $path")
             return 2u8
         }
     }
-    let img = try { myss_mac.MacHost.decode_image(raw)? } catch {
+    let img = try { bloodsnap_mac.MacHost.decode_image(raw)? } catch {
         err => {
             log_mac_error("decode_image", err)
             return 3u8
@@ -1726,16 +1730,16 @@ priv fn run_ocr_file(
             return 4u8
         }
     }
-    let text = myss_core.ocr_format_text(res.observations, .PreserveLines)
+    let text = bloodsnap_core.ocr_format_text(res.observations, .PreserveLines)
     let _ = try { std.sys.Stdio.write_out("$text\n")? } catch {
         std.sys.IoError { .. } => return 5u8
     }
     0u8
 }
 
-priv fn run_debug_render_cli(args: [str]) -> u8 needs { myss_mac.MacHost, std.sys.Stdio } {
+priv fn run_debug_render_cli(args: [str]) -> u8 needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
     if args.len() < 2u64 {
-        std.sys.Stdio.eprintln("myss: --debug-render requires <out_dir> [--lang zh-Hans|zh-Hant|en]")
+        std.sys.Stdio.eprintln("BloodSnap: --debug-render requires <out_dir> [--lang zh-Hans|zh-Hant|en]")
         return 2u8
     }
     let out_dir = args[1u64]
@@ -1744,25 +1748,25 @@ priv fn run_debug_render_cli(args: [str]) -> u8 needs { myss_mac.MacHost, std.sy
     } else {
         "zh-Hans"
     }
-    let rc = myss_mac.MacHost.debug_render_audit(out_dir, lang)
+    let rc = bloodsnap_mac.MacHost.debug_render_audit(out_dir, lang)
     let _ = try {
-        std.sys.Stdio.write_out("MySs debug-render ($lang) -> $out_dir: exit=$rc\n")?
+        std.sys.Stdio.write_out("BloodSnap debug-render ($lang) -> $out_dir: exit=$rc\n")?
     } catch {
         std.sys.IoError { .. } => return 5u8
     }
     if rc < 0i32 { 1u8 } else { rc.to_u8() }
 }
 
-priv fn check_unit1_self_test(canvas: myss_core.PixelBuffer) -> u8 needs { std.sys.Stdio } {
+priv fn check_unit1_self_test(canvas: bloodsnap_core.PixelBuffer) -> u8 needs { std.sys.Stdio } {
     // Visual beautifier + collage stitcher + QR classifier
-    let styled = myss_core.render_backdrop(canvas, myss_core.backdrop_style_default())
+    let styled = bloodsnap_core.render_backdrop(canvas, bloodsnap_core.backdrop_style_default())
     if styled.width <= canvas.width || styled.height <= canvas.height {
         std.sys.Stdio.eprintln("self-test FAIL: backdrop beautifier did not expand canvas")
         return 30u8
     }
-    let tile_a = myss_core.pixel_buffer_blank(48u32, 32u32, myss_core.rgba(40u8, 90u8, 180u8, 255u8), 1.0)
-    let tile_b = myss_core.pixel_buffer_blank(48u32, 32u32, myss_core.rgba(180u8, 70u8, 90u8, 255u8), 1.0)
-    let collage_opt = myss_core.stitch_collage([tile_a, tile_b], myss_core.collage_options_default())
+    let tile_a = bloodsnap_core.pixel_buffer_blank(48u32, 32u32, bloodsnap_core.rgba(40u8, 90u8, 180u8, 255u8), 1.0)
+    let tile_b = bloodsnap_core.pixel_buffer_blank(48u32, 32u32, bloodsnap_core.rgba(180u8, 70u8, 90u8, 255u8), 1.0)
+    let collage_opt = bloodsnap_core.stitch_collage([tile_a, tile_b], bloodsnap_core.collage_options_default())
     let .Some(collage) = collage_opt else {
         std.sys.Stdio.eprintln("self-test FAIL: collage stitcher returned None")
         return 31u8
@@ -1771,18 +1775,18 @@ priv fn check_unit1_self_test(canvas: myss_core.PixelBuffer) -> u8 needs { std.s
         std.sys.Stdio.eprintln("self-test FAIL: collage width=${collage.width}")
         return 32u8
     }
-    if !(myss_core.classify_qr_payload("https://example.com") is .OpenUrl) {
+    if !(bloodsnap_core.classify_qr_payload("https://example.com") is .OpenUrl) {
         std.sys.Stdio.eprintln("self-test FAIL: QR URL classification mismatch")
         return 33u8
     }
 
     // Workspace models: smart clipboard projection, settings dirty-merge, cloud translate
-    let proj = myss_core.plan_clipboard_projection("com.googlecode.iterm2", "/tmp", 1u64, true)
+    let proj = bloodsnap_core.plan_clipboard_projection("com.googlecode.iterm2", "/tmp", 1u64, true)
     if !(proj.mode is .TempPngPathText) {
         std.sys.Stdio.eprintln("self-test FAIL: terminal clipboard projection mismatch")
         return 34u8
     }
-    let cloud = myss_core.build_cloud_translate_request(myss_core.CloudTranslateInput {
+    let cloud = bloodsnap_core.build_cloud_translate_request(bloodsnap_core.CloudTranslateInput {
         provider: .DeepL,
         endpoint: "https://api-free.deepl.com/v2/translate",
         api_key: "test-key",
@@ -1794,7 +1798,7 @@ priv fn check_unit1_self_test(canvas: myss_core.PixelBuffer) -> u8 needs { std.s
         std.sys.Stdio.eprintln("self-test FAIL: DeepL cloud translate request mismatch")
         return 35u8
     }
-    let html = myss_core.build_latex_preview_html("\\frac{1}{2}", true)
+    let html = bloodsnap_core.build_latex_preview_html("\\frac{1}{2}", true)
     if !html.contains("<!doctype html>") {
         std.sys.Stdio.eprintln("self-test FAIL: LaTeX preview HTML invalid")
         return 36u8
@@ -1811,18 +1815,18 @@ priv fn check_unit1_self_test(canvas: myss_core.PixelBuffer) -> u8 needs { std.s
     0u8
 }
 
-priv fn check_units2_3_native_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let tmp = try { std.r#test.TempDir.with_prefix("myss-selftest-")? } catch {
+priv fn check_units2_3_native_self_test() -> u8 needs { bloodsnap_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let tmp = try { std.r#test.TempDir.with_prefix("bloodsnap-selftest-")? } catch {
         std.sys.IoError { .. } => return 40u8
     }
     defer { tmp.close_quiet() }
 
     // Native H.264 MP4 encode + SparseGIF GIF89a binary patch + AVAssetExportSession trim/MP4->GIF
-    let f0 = myss_core.pixel_buffer_blank(64u32, 48u32, myss_core.rgba(25u8, 40u8, 70u8, 255u8), 1.0)
+    let f0 = bloodsnap_core.pixel_buffer_blank(64u32, 48u32, bloodsnap_core.rgba(25u8, 40u8, 70u8, 255u8), 1.0)
     let f1 = f0.clone()
     for y in 12..28u32 {
         for x in 16..40u32 {
-            let _ = myss_core.set_pixel(mut f1, x, y, myss_core.rgba(235u8, 120u8, 30u8, 255u8))
+            let _ = bloodsnap_core.set_pixel(mut f1, x, y, bloodsnap_core.rgba(235u8, 120u8, 30u8, 255u8))
         }
     }
     let packed: Vec<u8> = []
@@ -1834,13 +1838,13 @@ priv fn check_units2_3_native_self_test() -> u8 needs { myss_mac.MacHost, std.sy
     }
     let root = tmp.path()
     let mp4_path = std.path.join(root, "sample.mp4")
-    let _ = try { myss_mac.MacHost.rec_encode_mp4_frames(packed, 64u32, 48u32, 4u32, 10u32, mp4_path)? } catch {
+    let _ = try { bloodsnap_mac.MacHost.rec_encode_mp4_frames(packed, 64u32, 48u32, 4u32, 10u32, mp4_path)? } catch {
         err => {
             log_mac_error("rec_encode_mp4_frames", err)
             return 41u8
         }
     }
-    let gif_bytes = try { myss_mac.MacHost.rec_encode_sparse_gif(packed, 64u32, 48u32, 4u32, 10u32)? } catch {
+    let gif_bytes = try { bloodsnap_mac.MacHost.rec_encode_sparse_gif(packed, 64u32, 48u32, 4u32, 10u32)? } catch {
         err => {
             log_mac_error("rec_encode_sparse_gif", err)
             return 42u8
@@ -1853,13 +1857,13 @@ priv fn check_units2_3_native_self_test() -> u8 needs { myss_mac.MacHost, std.sy
 
     let trimmed_gif = std.path.join(root, "trimmed.gif")
     let _ = try {
-        myss_mac.MacHost.rec_export_clip(myss_mac.RecExportSpec {
+        bloodsnap_mac.MacHost.rec_export_clip(bloodsnap_mac.RecExportSpec {
             src_path: mp4_path,
             dst_path: trimmed_gif.clone(),
             trim_start_sec: 0.0,
             trim_end_sec: 0.3,
             speed_mult: 1.0,
-            crop: myss_core.IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
+            crop: bloodsnap_core.IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
             to_gif: true,
         })?
     } catch {
@@ -1877,7 +1881,7 @@ priv fn check_units2_3_native_self_test() -> u8 needs { myss_mac.MacHost, std.sy
     }
 
     // Native NLLanguageRecognizer + OS build + offscreen debug-render audit
-    let detected = try { myss_mac.MacHost.nl_detect_language("Hello world from Blood on macOS")? } catch {
+    let detected = try { bloodsnap_mac.MacHost.nl_detect_language("Hello world from Blood on macOS")? } catch {
         err => {
             log_mac_error("nl_detect_language", err)
             return 46u8
@@ -1887,7 +1891,7 @@ priv fn check_units2_3_native_self_test() -> u8 needs { myss_mac.MacHost, std.sy
         std.sys.Stdio.eprintln("self-test FAIL: NLLanguageRecognizer returned $detected")
         return 47u8
     }
-    let os_build = try { myss_mac.MacHost.os_build_version()? } catch {
+    let os_build = try { bloodsnap_mac.MacHost.os_build_version()? } catch {
         err => {
             log_mac_error("os_build_version", err)
             return 48u8
@@ -1898,57 +1902,57 @@ priv fn check_units2_3_native_self_test() -> u8 needs { myss_mac.MacHost, std.sy
         return 49u8
     }
     let audit_dir = std.path.join(root, "audit-en")
-    let audit_rc = myss_mac.MacHost.debug_render_audit(audit_dir, "en")
+    let audit_rc = bloodsnap_mac.MacHost.debug_render_audit(audit_dir, "en")
     if audit_rc != 0i32 {
         std.sys.Stdio.eprintln("self-test FAIL: offscreen debug-render audit returned $audit_rc")
         return 50u8
     }
-    myss_mac.MacHost.reclaim_memory()
+    bloodsnap_mac.MacHost.reclaim_memory()
     0u8
 }
 
 /// End-to-end verification exercising pure Blood core + native macOS host pipeline across all 4 units.
-pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn run_self_test() -> u8 needs { bloodsnap_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     // 1. Native ABI & P3 color matrix
-    let ver = myss_mac.MacHost.abi_version()
+    let ver = bloodsnap_mac.MacHost.abi_version()
     if ver != 1u32 {
         std.sys.Stdio.eprintln("self-test FAIL: unexpected ABI version $ver")
         return 11u8
     }
-    let p3_red = myss_core.p3_to_srgb(myss_core.rgba(234u8, 51u8, 35u8, 255u8))
+    let p3_red = bloodsnap_core.p3_to_srgb(bloodsnap_core.rgba(234u8, 51u8, 35u8, 255u8))
     if p3_red.r < 245u8 {
         std.sys.Stdio.eprintln("self-test FAIL: P3->sRGB transform out of range")
         return 12u8
     }
 
     // 2. Document + 12-tool annotation serialization -> native CGContext + vImage blur render
-    let doc = myss_core.document_new()
-    let style = myss_core.annotation_style_default()
-    let _ = myss_core.document_add(
+    let doc = bloodsnap_core.document_new()
+    let style = bloodsnap_core.annotation_style_default()
+    let _ = bloodsnap_core.document_add(
         mut doc,
-        myss_core.annotation_new_box(1u64, .Rect, myss_core.rect(8.0, 8.0, 40.0, 30.0), style),
+        bloodsnap_core.annotation_new_box(1u64, .Rect, bloodsnap_core.rect(8.0, 8.0, 40.0, 30.0), style),
     )
-    let _ = myss_core.document_add(
+    let _ = bloodsnap_core.document_add(
         mut doc,
-        myss_core.annotation_new_box(2u64, .Blur, myss_core.rect(52.0, 10.0, 32.0, 28.0), style),
+        bloodsnap_core.annotation_new_box(2u64, .Blur, bloodsnap_core.rect(52.0, 10.0, 32.0, 28.0), style),
     )
-    let _ = myss_core.document_add(
+    let _ = bloodsnap_core.document_add(
         mut doc,
-        myss_core.annotation_new_segment(
+        bloodsnap_core.annotation_new_segment(
             3u64,
             .Arrow,
-            myss_core.point(12.0, 50.0),
-            myss_core.point(80.0, 56.0),
+            bloodsnap_core.point(12.0, 50.0),
+            bloodsnap_core.point(80.0, 56.0),
             style,
         ),
     )
-    let cmds = myss_core.document_serialize_cmds(doc)
+    let cmds = bloodsnap_core.document_serialize_cmds(doc)
     if cmds.len() != 36u64 {
         std.sys.Stdio.eprintln("self-test FAIL: expected 36 f64 cmd elements")
         return 13u8
     }
     let canvas = make_replay_page(128u32, 96u32)
-    let baked = try { myss_mac.MacHost.render_annotations(canvas, cmds)? } catch {
+    let baked = try { bloodsnap_mac.MacHost.render_annotations(canvas, cmds)? } catch {
         err => {
             log_mac_error("render_annotations", err)
             return 14u8
@@ -1960,7 +1964,7 @@ pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, 
     }
 
     // 3. Display P3 / @2x ImageIO PNG round-trip
-    let p3_img = myss_core.PixelBuffer {
+    let p3_img = bloodsnap_core.PixelBuffer {
         width: baked.width,
         height: baked.height,
         bytes_per_row: baked.bytes_per_row,
@@ -1968,13 +1972,13 @@ pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, 
         scale: 2.0,
         data: baked.data,
     }
-    let png = try { myss_mac.MacHost.encode_png(p3_img)? } catch {
+    let png = try { bloodsnap_mac.MacHost.encode_png(p3_img)? } catch {
         err => {
             log_mac_error("encode_png", err)
             return 16u8
         }
     }
-    let decoded = try { myss_mac.MacHost.decode_image(png)? } catch {
+    let decoded = try { bloodsnap_mac.MacHost.decode_image(png)? } catch {
         err => {
             log_mac_error("decode_image", err)
             return 17u8
@@ -1987,33 +1991,33 @@ pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, 
 
     // 4. Long-screenshot ScrollStitcher multi-frame exact stitch
     let page = make_replay_page(160u32, 240u32)
-    let f0 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 0i32, w: 160i32, h: 120i32 })
-    let f1 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 40i32, w: 160i32, h: 120i32 })
-    let f2 = myss_core.pixel_buffer_crop(page, myss_core.IntRect { x: 0i32, y: 80i32, w: 160i32, h: 120i32 })
-    let stitcher = myss_core.scroll_stitcher_new(4000u32)
-    let o0 = myss_core.push_frame(mut stitcher, f0)
-    let o1 = myss_core.push_frame(mut stitcher, f1)
-    let o2 = myss_core.push_frame(mut stitcher, f2)
-    let stitched = myss_core.export_image(stitcher)
+    let f0 = bloodsnap_core.pixel_buffer_crop(page, bloodsnap_core.IntRect { x: 0i32, y: 0i32, w: 160i32, h: 120i32 })
+    let f1 = bloodsnap_core.pixel_buffer_crop(page, bloodsnap_core.IntRect { x: 0i32, y: 40i32, w: 160i32, h: 120i32 })
+    let f2 = bloodsnap_core.pixel_buffer_crop(page, bloodsnap_core.IntRect { x: 0i32, y: 80i32, w: 160i32, h: 120i32 })
+    let stitcher = bloodsnap_core.scroll_stitcher_new(4000u32)
+    let o0 = bloodsnap_core.push_frame(mut stitcher, f0)
+    let o1 = bloodsnap_core.push_frame(mut stitcher, f1)
+    let o2 = bloodsnap_core.push_frame(mut stitcher, f2)
+    let stitched = bloodsnap_core.export_image(stitcher)
     if !(o0 is .Initial) || !(o1 is .Extended { .. }) || !(o2 is .Extended { .. }) || stitched.height != 200u32 {
         std.sys.Stdio.eprintln("self-test FAIL: scroll stitcher height=${stitched.height}")
         return 19u8
     }
 
     // 5. SparseGIF changed-rect diff
-    let diff = myss_core.diff_changed_rect(canvas, decoded)
+    let diff = bloodsnap_core.diff_changed_rect(canvas, decoded)
     if diff is .None {
         std.sys.Stdio.eprintln("self-test FAIL: expected SparseGIF changed rect after annotation bake")
         return 20u8
     }
 
     // 6. VisionWorkerProtocol binary framing + isolated worker / Vision OCR smoke
-    let req_opt = myss_core.encode_vision_request(.Ocr, false, true, false, decoded)
+    let req_opt = bloodsnap_core.encode_vision_request(.Ocr, false, true, false, decoded)
     let .Some(req_wire) = req_opt else {
         std.sys.Stdio.eprintln("self-test FAIL: vision request encode failed")
         return 21u8
     }
-    let dec_req = myss_core.decode_vision_request(req_wire)
+    let dec_req = bloodsnap_core.decode_vision_request(req_wire)
     if dec_req is .None {
         std.sys.Stdio.eprintln("self-test FAIL: vision request decode failed")
         return 22u8
@@ -2027,7 +2031,7 @@ pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, 
     }
 
     // 7. CommonCrypto SHA-256 + LLM SSE parser + AppConfig JSON + Policies
-    let digest = try { myss_mac.MacHost.sha256(std.bytes.of_str(""))? } catch {
+    let digest = try { bloodsnap_mac.MacHost.sha256(std.bytes.of_str(""))? } catch {
         err => {
             log_mac_error("sha256", err)
             return 24u8
@@ -2037,8 +2041,8 @@ pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, 
         std.sys.Stdio.eprintln("self-test FAIL: SHA-256 vector mismatch")
         return 25u8
     }
-    let sse = myss_core.sse_parser_new(.OpenAIChat)
-    let deltas = myss_core.sse_parser_feed(
+    let sse = bloodsnap_core.sse_parser_new(.OpenAIChat)
+    let deltas = bloodsnap_core.sse_parser_feed(
         mut sse,
         "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
     )
@@ -2046,9 +2050,9 @@ pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, 
         std.sys.Stdio.eprintln("self-test FAIL: LLM SSE chunk parser mismatch")
         return 26u8
     }
-    let cfg_json = myss_core.encode_app_config(myss_core.default_app_config())
+    let cfg_json = bloodsnap_core.encode_app_config(bloodsnap_core.default_app_config())
     let cfg_ok = try {
-        let _ = myss_core.decode_app_config(cfg_json)?
+        let _ = bloodsnap_core.decode_app_config(cfg_json)?
         true
     } catch {
         std.json.Bad { .. } => false
@@ -2057,8 +2061,8 @@ pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, 
         std.sys.Stdio.eprintln("self-test FAIL: AppConfig JSON round-trip failed")
         return 27u8
     }
-    let copy_policy = myss_core.auto_copy_policy_new()
-    if myss_core.auto_copy_is_synthetic(copy_policy, 0i32, 500i64) {
+    let copy_policy = bloodsnap_core.auto_copy_policy_new()
+    if bloodsnap_core.auto_copy_is_synthetic(copy_policy, 0i32, 500i64) {
         std.sys.Stdio.eprintln("self-test FAIL: hardware pid=0 Cmd+C rejected")
         return 28u8
     }
@@ -2077,34 +2081,34 @@ pub fn run_self_test() -> u8 needs { myss_mac.MacHost, std.sys.Env, std.sys.Fs, 
 
     let _ = try {
         std.sys.Stdio.write_out(
-            "MySs self-test PASS: ABI v${ver}, baked ${baked.width}x${baked.height}, PNG ${png.len()}B, stitched ${stitched.width}x${stitched.height}, worker_ipc=${ocr_out.used_worker}, replay=6/6, MP4+SparseGIF+Trim+NL+Audit OK\n",
+            "BloodSnap self-test PASS: ABI v${ver}, baked ${baked.width}x${baked.height}, PNG ${png.len()}B, stitched ${stitched.width}x${stitched.height}, worker_ipc=${ocr_out.used_worker}, replay=6/6, MP4+SparseGIF+Trim+NL+Audit OK\n",
         )?
     } catch {
         std.sys.IoError { .. } => return 29u8
     }
-    myss_mac.MacHost.vision_worker_shutdown()
+    bloodsnap_mac.MacHost.vision_worker_shutdown()
     0u8
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("MySs ${APP_VERSION} (pure Blood macOS rewrite of MSnip)\n")?
+    std.sys.Stdio.write_out("${APP_NAME} ${APP_VERSION} (pure Blood macOS rewrite of MSnip)\n")?
     std.sys.Stdio.write_out(
-        "Usage: MySs [--version | --help | --self-test | --vision-worker | --ocr-file <path> | --longshot-replay [--self-test | --dir <dir>] | --debug-render <dir> [--lang zh-Hans|zh-Hant|en]]\n",
+        "Usage: ${APP_NAME} [--version | --help | --self-test | --vision-worker | --ocr-file <path> | --longshot-replay [--self-test | --dir <dir>] | --debug-render <dir> [--lang zh-Hans|zh-Hant|en]]\n",
     )?
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, myss_mac.MacSys, myss_mac.MacHost.Live } {
+    provide { std.sys.Host, bloodsnap_mac.MacSys, bloodsnap_mac.MacHost.Live } {
         let args = std.os.args()
         if args.len() > 0u64 {
             let cmd = args[0u64]
             if cmd == "--version" || cmd == "-v" {
-                let ver = myss_mac.MacHost.abi_version()
-                let scale = myss_mac.MacHost.main_screen_scale()
-                let perm = myss_mac.MacHost.has_screen_capture_permission()
-                let build = (try myss_mac.MacHost.os_build_version()).ok() ?? "unknown"
+                let ver = bloodsnap_mac.MacHost.abi_version()
+                let scale = bloodsnap_mac.MacHost.main_screen_scale()
+                let perm = bloodsnap_mac.MacHost.has_screen_capture_permission()
+                let build = (try bloodsnap_mac.MacHost.os_build_version()).ok() ?? "unknown"
                 std.sys.Stdio.write_out(
-                    "MySs ${APP_VERSION} (pure Blood 0.0.25, macOS ${build}, ABI v${ver}, scale ${scale}, screen_capture_perm=${perm})\n",
+                    "${APP_NAME} ${APP_VERSION} (pure Blood 0.0.25, macOS ${build}, ABI v${ver}, scale ${scale}, screen_capture_perm=${perm})\n",
                 )?
                 return 0u8
             }
@@ -2120,14 +2124,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
             if cmd == "--vision-worker" {
                 if args.len() >= 2u64 && args[1u64] == "--serve" {
-                    let rc = myss_mac.MacHost.vision_worker_serve()
+                    let rc = bloodsnap_mac.MacHost.vision_worker_serve()
                     return if rc < 0i32 { 1u8 } else { rc.to_u8() }
                 }
                 return run_vision_worker()
             }
             if cmd == "--ocr-file" {
                 if args.len() < 2u64 {
-                    std.sys.Stdio.eprintln("myss: --ocr-file requires a file path")
+                    std.sys.Stdio.eprintln("BloodSnap: --ocr-file requires a file path")
                     return 2u8
                 }
                 return run_ocr_file(args[1u64])
@@ -2138,7 +2142,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if cmd == "--debug-render" {
                 return run_debug_render_cli(args)
             }
-            std.sys.Stdio.eprintln("myss: unknown option: $cmd")
+            std.sys.Stdio.eprintln("BloodSnap: unknown option: $cmd")
             print_usage()?
             return 2u8
         }

@@ -1,4 +1,4 @@
-namespace myss_core
+namespace bloodsnap_core
 
 test "pixel_buffer_blank and read/write round trip" {
     let buf = pixel_buffer_blank(4u32, 3u32, rgba(10u8, 20u8, 30u8, 255u8), 2.0)

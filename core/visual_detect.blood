@@ -1,7 +1,7 @@
 /// Pure-Blood visual boundary detection, panel snapping, backdrop beautification,
 /// multi-image collage layout/compositing, and watermark/QR classification.
 /// Zero FFI and zero platform dependencies; operates directly on `PixelBuffer`.
-namespace myss_core
+namespace bloodsnap_core
 
 priv fn vd_abs_i32(v: i32) -> i32 {
     if v < 0i32 { -v } else { v }
@@ -1057,7 +1057,7 @@ pub enum QrActionKind {
     CopyText,
 }
 
-/// Classifies a decoded QR/barcode payload into the primary action offered in MySs UI.
+/// Classifies a decoded QR/barcode payload into the primary action offered in BloodSnap UI.
 pub fn classify_qr_payload(raw: str) -> QrActionKind {
     let trimmed = raw.trim()
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {

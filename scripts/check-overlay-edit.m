@@ -18,7 +18,7 @@ static void checkSensitive(void) {
     CGFloat ends[5];
     CGContextRef ctx=bitmap(900,500);
     for (NSUInteger i=0;i<lines.count;i++) {
-        CTLineRef line=myss_fx_line(lines[i],[NSFont systemFontOfSize:38],NSColor.blackColor);
+        CTLineRef line=bloodsnap_fx_line(lines[i],[NSFont systemFontOfSize:38],NSColor.blackColor);
         CGContextSetTextPosition(ctx,30,430-100*i);
         ends[i]=30+CTLineGetTypographicBounds(line,NULL,NULL,NULL);
         CTLineDraw(line,ctx);
@@ -26,7 +26,7 @@ static void checkSensitive(void) {
     }
     CGImageRef image=CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
-    NSArray *boxes=myss_sensitive_regions(image,1);
+    NSArray *boxes=bloodsnap_sensitive_regions(image,1);
     CGImageRelease(image);
     NSUInteger mask=0;
     for (NSValue *v in boxes) {
@@ -37,7 +37,7 @@ static void checkSensitive(void) {
     assert(mask==15);
     for (NSUInteger i=0;i<4;i++) {
         BOOL full=NO;
-        for (NSRegularExpression *rule in myss_sensitive_rules()) {
+        for (NSRegularExpression *rule in bloodsnap_sensitive_rules()) {
             NSRange range=NSMakeRange(0,[lines[i] length]);
             if (NSEqualRanges(range,[rule rangeOfFirstMatchInString:lines[i] options:0 range:range])) full=YES;
         }
@@ -53,10 +53,10 @@ static void checkLargeEffects(void) {
     CGRect all=CGRectMake(0,0,w/2,h/2);
     struct rusage_info_v4 before={0}, after={0};
     assert(!proc_pid_rusage(getpid(),RUSAGE_INFO_V4,(rusage_info_t *)&before));
-    assert(myss_apply_rgba_effect(ctx,MYSS_CMD_MOSAIC,all,2,12));
+    assert(bloodsnap_apply_rgba_effect(ctx,BLOODSNAP_CMD_MOSAIC,all,2,12));
     assert(pixels[0]==127 && pixels[w*h*4-4]==127);
     for (size_t x=0;x<w*h;x++) pixels[x*4]=x%2 ? 255 : 0;
-    assert(myss_apply_rgba_effect(ctx,MYSS_CMD_BLUR,all,2,24));
+    assert(bloodsnap_apply_rgba_effect(ctx,BLOODSNAP_CMD_BLUR,all,2,24));
     assert(pixels[0]>0 && pixels[w*h*4-4]<255);
     CGContextRelease(ctx);
     assert(!proc_pid_rusage(getpid(),RUSAGE_INFO_V4,(rusage_info_t *)&after));
@@ -76,7 +76,7 @@ static void checkBlur(void) {
         int k=radius*2+1;
         assert(!vImageTentConvolve_ARGB8888(&src,&tmp,NULL,0,0,k,k,NULL,kvImageEdgeExtend));
         assert(!vImageTentConvolve_ARGB8888(&tmp,&src,NULL,0,0,k,k,NULL,kvImageEdgeExtend));
-        assert(myss_apply_rgba_effect(ctx,MYSS_CMD_BLUR,CGRectMake(7,11,1100,1281),1,radius));
+        assert(bloodsnap_apply_rgba_effect(ctx,BLOODSNAP_CMD_BLUR,CGRectMake(7,11,1100,1281),1,radius));
         assert(memcmp(expected,pixels,stride*height)==0);
     }
     free(expected); free(intermediate); CGContextRelease(ctx);
@@ -88,14 +88,14 @@ static void checkBlur(void) {
 @implementation TestFrame
 @end
 
-static void checkSnap(MyssOverlayView *view) {
+static void checkSnap(BloodSnapOverlayView *view) {
     NSPoint origin=NSMakePoint(-1440,-220);
     NSRect window=NSMakeRect(30,20,600,450), inner=NSMakeRect(80,95,50,50);
     NSArray *global=@[[NSValue valueWithRect:NSMakeRect(-1410,-200,600,450)],
                       [NSValue valueWithRect:NSMakeRect(-1400,-190,300,300)],
                       [NSValue valueWithRect:NSMakeRect(-1360,-125,50,50)],
                       [NSValue valueWithRect:NSMakeRect(-1345,-135,120,80)]];
-    NSArray *stack=myss_snap_stack(myss_local_snaps(global,origin),NSMakePoint(100,110),window);
+    NSArray *stack=bloodsnap_snap_stack(bloodsnap_local_snaps(global,origin),NSMakePoint(100,110),window);
     assert(stack.count==3 && NSEqualRects([stack.firstObject rectValue],inner) && NSEqualRects([stack.lastObject rectValue],window));
     [view setValue:@YES forKey:@"hasHoveredSnap"];
     [view setValue:@YES forKey:@"hasAnimatedSnap"];
@@ -116,9 +116,9 @@ static void checkSnap(MyssOverlayView *view) {
 }
 
 static void checkToolbar(void) {
-    MyssOverlayToolbarView *bar=[[MyssOverlayToolbarView alloc] initWithLang:MyssLangZhHans scale:2];
+    BloodSnapOverlayToolbarView *bar=[[BloodSnapOverlayToolbarView alloc] initWithLang:BloodSnapLangZhHans scale:2];
     [bar setCanUndo:YES];
-    [bar setActiveTool:MyssOverlayToolText];
+    [bar setActiveTool:BloodSnapOverlayToolText];
     assert(bar.layer.contentsScale==2);
     NSUInteger width=NSWidth(bar.bounds)*2, height=NSHeight(bar.bounds)*2;
     CGContextRef ctx=bitmap(width,height);
@@ -129,8 +129,8 @@ static void checkToolbar(void) {
     [bar drawRect:bar.bounds];
     [NSGraphicsContext restoreGraphicsState];
     uint8_t *data=CGBitmapContextGetData(ctx);
-    for (int i=0;i<MYSS_TOOLBAR_ITEM_COUNT;i++) {
-        int action=kMyssToolbarSpecs[i].action_id;
+    for (int i=0;i<BLOODSNAP_TOOLBAR_ITEM_COUNT;i++) {
+        int action=kBloodSnapToolbarSpecs[i].action_id;
         NSRect rect=[bar buttonRectForAction:action];
         assert(NSContainsRect(bar.bounds,rect));
         assert([bar hitTestActionAtLocalPoint:NSMakePoint(NSMidX(rect),NSMidY(rect)) outButtonRect:NULL]==action);
@@ -149,7 +149,7 @@ static void checkEditor(int scale) {
     CGContextRef ctx=bitmap(900*scale,550*scale);
     CGImageRef image=CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
-    MyssOverlayView *view=[[MyssOverlayView alloc] initWithFrame:area cgImage:image scale:scale colorSpace:MYSS_CS_SRGB lang:MyssLangZhHans snapRects:@[]];
+    BloodSnapOverlayView *view=[[BloodSnapOverlayView alloc] initWithFrame:area cgImage:image scale:scale colorSpace:BLOODSNAP_CS_SRGB lang:BloodSnapLangZhHans snapRects:@[]];
     CGImageRelease(image);
     NSWindow *window=[[NSWindow alloc] initWithContentRect:area styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     window.contentView=view;
@@ -157,9 +157,9 @@ static void checkEditor(int scale) {
     [view setValue:@YES forKey:@"hasSelection"];
     [view setValue:[NSValue valueWithRect:selection] forKey:@"selectionRect"];
     [view syncSelectionChrome];
-    [view setActiveToolAndSync:MyssOverlayToolText];
-    MyssOverlayAnnotation *text=[MyssOverlayAnnotation new];
-    text.tool=MyssOverlayToolText;
+    [view setActiveToolAndSync:BloodSnapOverlayToolText];
+    BloodSnapOverlayAnnotation *text=[BloodSnapOverlayAnnotation new];
+    text.tool=BloodSnapOverlayToolText;
     text.startPt=text.endPt=NSMakePoint(590,420);
     [view beginText:text];
     NSTextField *field=[view valueForKey:@"textInput"];
@@ -187,13 +187,13 @@ static void checkEditor(int scale) {
         for (NSInteger x=0;x<rep.pixelsWide;x+=4) if ([rep colorAtX:x y:y].greenComponent<.7) { rows++; break; }
     }
     assert(rows>text.fontSize*2*scale);
-    MyssOverlayEffects *fx=[view valueForKey:@"effects"];
+    BloodSnapOverlayEffects *fx=[view valueForKey:@"effects"];
     fx.radiusRatio=.38;
     output=[view newFinishedImage];
     rep=[[NSBitmapImageRep alloc] initWithCGImage:output];
     assert([rep colorAtX:0 y:0].alphaComponent==0);
     CGImageRelease(output);
-    fx.text=@"SAMPLE"; fx.mark=MyssMarkTiled; fx.backdrop=1;
+    fx.text=@"SAMPLE"; fx.mark=BloodSnapMarkTiled; fx.backdrop=1;
     output=[view newFinishedImage];
     assert(CGImageGetWidth(output)==708u*scale && CGImageGetHeight(output)==558u*scale);
     rep=[[NSBitmapImageRep alloc] initWithCGImage:output];
@@ -203,8 +203,8 @@ static void checkEditor(int scale) {
     NSMutableArray *items=[view valueForKey:@"annotations"];
     for (int i=0;i<50;i++) {
         [view checkpointAnnotations];
-        MyssOverlayAnnotation *mark=[MyssOverlayAnnotation new];
-        mark.tool=i%2 ? MyssOverlayToolArrow : MyssOverlayToolPen;
+        BloodSnapOverlayAnnotation *mark=[BloodSnapOverlayAnnotation new];
+        mark.tool=i%2 ? BloodSnapOverlayToolArrow : BloodSnapOverlayToolPen;
         mark.startPt=NSMakePoint(40,i+50); mark.endPt=NSMakePoint(150,i+100);
         [items addObject:mark];
     }
@@ -232,7 +232,7 @@ static void checkEditor(int scale) {
 int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
-    if (getenv("MYSS_TEST_8K")) { checkLargeEffects(); return 0; }
+    if (getenv("BLOODSNAP_TEST_8K")) { checkLargeEffects(); return 0; }
     checkToolbar();
     checkBlur();
     checkSensitive();

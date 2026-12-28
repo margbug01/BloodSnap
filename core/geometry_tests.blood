@@ -1,7 +1,7 @@
 /// Unit tests for `core/geometry.blood`: Rect math, Retina mapping,
 /// 8-handle resizing, magnetic edge snapping, Display P3 -> sRGB color sampling,
 /// and lossless pixel buffer transforms.
-namespace myss_core
+namespace bloodsnap_core
 
 priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     std.f64.abs(a - b) <= eps

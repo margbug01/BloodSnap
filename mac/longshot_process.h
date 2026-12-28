@@ -12,14 +12,14 @@ typedef struct {
     CGRect bounds;
     double quality;
     bool jpeg;
-} MyssLongshotRequest;
+} BloodSnapLongshotRequest;
 enum { LS_CANCEL=0, LS_ERROR=1, LS_COPY=10, LS_SAVED=11, LS_FULL=12, LS_WRITE_ERROR=13, LS_INTERRUPTED=14 };
 static NSURL *ls_save_url;
 static NSFileHandle *ls_raw;
-@interface MyssLongshotExporter : NSObject
+@interface BloodSnapLongshotExporter : NSObject
 @end
 static NSTask *ls_child;
-static MyssLongshotRequest ls_request;
+static BloodSnapLongshotRequest ls_request;
 static int ls_result=LS_ERROR;
 static dispatch_source_t ls_parent_monitor;
 
@@ -39,14 +39,14 @@ static NSData *ls_map(int fd, size_t limit) {
     if (bytes==MAP_FAILED) return nil;
     return [[NSData alloc] initWithBytesNoCopy:bytes length:st.st_size deallocator:^(void *p,NSUInteger n){ munmap(p,n); }];
 }
-static void myss_longshot_io_error(int error) {
+static void bloodsnap_longshot_io_error(int error) {
     ls_result=(error==ENOSPC || error==EDQUOT) ? LS_FULL : LS_WRITE_ERROR;
 }
 static void ls_report(int status) {
-    if (status==LS_FULL) myss_feedback(myss_ui(@"磁盘空间不足，请腾出空间后重试",@"磁碟空間不足，請騰出空間後再試",@"Disk full. Free up space and try again."));
-    else if (status==LS_WRITE_ERROR) myss_feedback(myss_ui(@"无法写入长截图，请检查文件夹权限和可用空间",@"無法寫入長截圖，請檢查資料夾權限和可用空間",@"Could not write the capture. Check folder access and free space."));
-    else if (status==LS_INTERRUPTED) myss_feedback(myss_ui(@"长截图进程意外退出，请重新框选",@"長截圖程序意外退出，請重新框選",@"Scrolling capture exited unexpectedly. Select the area again."));
-    else myss_feedback(myss_ui(@"长截图失败，请检查可用空间和录屏权限",@"長截圖失敗，請檢查可用空間和錄製權限",@"Scrolling capture failed. Check disk space and screen recording access."));
+    if (status==LS_FULL) bloodsnap_feedback(bloodsnap_ui(@"磁盘空间不足，请腾出空间后重试",@"磁碟空間不足，請騰出空間後再試",@"Disk full. Free up space and try again."));
+    else if (status==LS_WRITE_ERROR) bloodsnap_feedback(bloodsnap_ui(@"无法写入长截图，请检查文件夹权限和可用空间",@"無法寫入長截圖，請檢查資料夾權限和可用空間",@"Could not write the capture. Check folder access and free space."));
+    else if (status==LS_INTERRUPTED) bloodsnap_feedback(bloodsnap_ui(@"长截图进程意外退出，请重新框选",@"長截圖程序意外退出，請重新框選",@"Scrolling capture exited unexpectedly. Select the area again."));
+    else bloodsnap_feedback(bloodsnap_ui(@"长截图失败，请检查可用空间和录屏权限",@"長截圖失敗，請檢查可用空間和錄製權限",@"Scrolling capture failed. Check disk space and screen recording access."));
 }
 static void ls_error(void) { ls_report(LS_ERROR); }
 static void ls_receive(NSFileHandle *output,NSFileHandle *control,int code,NSPasteboard *board,NSString *bundle) {
@@ -54,20 +54,20 @@ static void ls_receive(NSFileHandle *output,NSFileHandle *control,int code,NSPas
     NSData *small=ls_map(control.fileDescriptor,2*1024*1024);
     NSImage *thumb=small ? [[NSImage alloc] initWithData:small] : nil;
     if (!thumb || png.length<33 || memcmp(png.bytes,"\x89PNG\r\n\x1a\n",8)) { ls_error(); return; }
-    MyssCapture *item=nil;
+    BloodSnapCapture *item=nil;
     if (capture_limit) {
         CGImageRef image=[thumb CGImageForProposedRect:NULL context:nil hints:nil];
-        if (image) item=[MyssCapture capture:png mappedPreview:win_thumbnail_from_cgimage(image,240) ?: thumb];
+        if (image) item=[BloodSnapCapture capture:png mappedPreview:win_thumbnail_from_cgimage(image,240) ?: thumb];
     }
-    BOOL copy=code==LS_COPY || myss_mac_copy_after_save();
+    BOOL copy=code==LS_COPY || bloodsnap_mac_copy_after_save();
     if (copy) {
         int32_t result;
-        if (myss_projection(bundle)==3) {
+        if (bloodsnap_projection(bundle)==3) {
             [board clearContents];
-            result=myss_promise_png(board,png,nil,NO);
-        } else result=myss_write_projection(board,bundle,png.bytes,png.length,NULL,0,3);
-        if (result!=MYSS_MAC_OK) {
-            myss_feedback(myss_ui(@"复制失败",@"複製失敗",@"Copy failed"));
+            result=bloodsnap_promise_png(board,png,nil,NO);
+        } else result=bloodsnap_write_projection(board,bundle,png.bytes,png.length,NULL,0,3);
+        if (result!=BLOODSNAP_MAC_OK) {
+            bloodsnap_feedback(bloodsnap_ui(@"复制失败",@"複製失敗",@"Copy failed"));
             if (code==LS_COPY) return;
         }
     }
@@ -77,25 +77,25 @@ static void ls_receive(NSFileHandle *output,NSFileHandle *control,int code,NSPas
         capture_refresh();
     }
     if (code==LS_COPY) {
-        if (myss_mac_show_thumbnail()) win_quick_access_show_image(thumb,@"MySs");
+        if (bloodsnap_mac_show_thumbnail()) win_quick_access_show_image(thumb,@"BloodSnap");
         const uint8_t *bytes=png.bytes;
         uint32_t w=0,h=0;
         memcpy(&w,bytes+16,4); memcpy(&h,bytes+20,4);
-        myss_mac_event_push(MYSS_EVENT_OVERLAY_COPIED_META,ntohl(w),ntohl(h),0,0,0,0);
-    } else myss_feedback(myss_ui(@"已保存长截图",@"已儲存長截圖",@"Scrolling capture saved"));
-    myss_mac_reclaim_memory();
+        bloodsnap_mac_event_push(BLOODSNAP_EVENT_OVERLAY_COPIED_META,ntohl(w),ntohl(h),0,0,0,0);
+    } else bloodsnap_feedback(bloodsnap_ui(@"已保存长截图",@"已儲存長截圖",@"Scrolling capture saved"));
+    bloodsnap_mac_reclaim_memory();
 }
-void myss_mac_longshot_shutdown(void) {
+void bloodsnap_mac_longshot_shutdown(void) {
     NSTask *task=ls_child;
     ls_child=nil;
     if (task.running) [task terminate];
 }
-void myss_mac_longshot_launch(uint32_t display,CGRect bounds) {
+void bloodsnap_mac_longshot_launch(uint32_t display,CGRect bounds) {
     if (ls_child) { NSBeep(); return; }
     @autoreleasepool {
     NSFileHandle *control=ls_exchange_file(), *output=ls_exchange_file();
     NSString *bundle=NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
-    MyssLongshotRequest request={display,getpid(),bounds,myss_mac_jpeg_quality(),myss_mac_save_as_jpeg()};
+    BloodSnapLongshotRequest request={display,getpid(),bounds,bloodsnap_mac_jpeg_quality(),bloodsnap_mac_save_as_jpeg()};
     if (!control || !output || pwrite(control.fileDescriptor,&request,sizeof(request),0)!=sizeof(request)) { ls_report(errno==ENOSPC || errno==EDQUOT ? LS_FULL : LS_WRITE_ERROR);return; }
     NSTask *task=[NSTask new];
     task.executableURL=NSBundle.mainBundle.executableURL;
@@ -116,7 +116,7 @@ void myss_mac_longshot_launch(uint32_t display,CGRect bounds) {
     }
 }
 
-int32_t myss_mac_longshot_worker_init(void) {
+int32_t bloodsnap_mac_longshot_worker_init(void) {
     @autoreleasepool {
         struct stat st;
         if (fstat(STDIN_FILENO,&st) || !S_ISREG(st.st_mode) || st.st_nlink || st.st_size!=sizeof(ls_request) ||
@@ -134,23 +134,23 @@ int32_t myss_mac_longshot_worker_init(void) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [NSApp finishLaunching];
         NSData *idBytes=[@(ls_request.display).stringValue dataUsingEncoding:NSUTF8StringEncoding];
-        return myss_mac_event_push_bytes(MYSS_EVENT_MENU_LONG_SHOT,llround(r.origin.x),llround(r.origin.y),llround(r.size.width),llround(r.size.height),idBytes.bytes,idBytes.length);
+        return bloodsnap_mac_event_push_bytes(BLOODSNAP_EVENT_MENU_LONG_SHOT,llround(r.origin.x),llround(r.origin.y),llround(r.size.width),llround(r.size.height),idBytes.bytes,idBytes.length);
     }
 }
-@implementation MyssLongshotExporter
+@implementation BloodSnapLongshotExporter
 + (NSFileHandle *)rawFile { return ls_raw; }
-+ (void)ioError:(int)error { myss_longshot_io_error(error); }
++ (void)ioError:(int)error { bloodsnap_longshot_io_error(error); }
 + (BOOL)chooseFile {
     NSSavePanel *panel=NSSavePanel.savePanel;
     panel.allowedContentTypes=ls_request.jpeg ? @[UTTypeJPEG,UTTypePNG] : @[UTTypePNG,UTTypeJPEG];
-    panel.nameFieldStringValue=ls_request.jpeg ? @"MySs.jpg" : @"MySs.png";
+    panel.nameFieldStringValue=ls_request.jpeg ? @"BloodSnap.jpg" : @"BloodSnap.png";
     [NSApp activate];
     if ([panel runModal]!=NSModalResponseOK) { ls_result=LS_CANCEL; return NO; }
     ls_save_url=panel.URL;
     ls_raw=nil;
     if (![ls_save_url.pathExtension.lowercaseString isEqual:@"png"]) {
         ls_raw=ls_exchange_file();
-        if (!ls_raw) { myss_longshot_io_error(errno); return NO; }
+        if (!ls_raw) { bloodsnap_longshot_io_error(errno); return NO; }
     }
     return YES;
 }
@@ -187,20 +187,20 @@ static bool ls_save_jpeg(NSData *png,NSURL *url) {
     if (image) CGImageRelease(image);
     CFRelease(source);
     if (ok && !rename(temp.fileSystemRepresentation,url.fileSystemRepresentation)) return true;
-    myss_longshot_io_error(errno);
+    bloodsnap_longshot_io_error(errno);
     unlink(temp.fileSystemRepresentation);
     return false;
 }
-void myss_mac_longshot_committed(int32_t save) {
+void bloodsnap_mac_longshot_committed(int32_t save) {
     @autoreleasepool {
-        CGImageRef image=myss_mac_longshot_take_thumbnail();
+        CGImageRef image=bloodsnap_mac_longshot_take_thumbnail();
         if (!image) return;
         NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithCGImage:image];
         CGImageRelease(image);
         NSData *thumb=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
         if (!thumb.length) return;
         if (ftruncate(STDIN_FILENO,0) || pwrite(STDIN_FILENO,thumb.bytes,thumb.length,0)!=(ssize_t)thumb.length) {
-            myss_longshot_io_error(errno);
+            bloodsnap_longshot_io_error(errno);
             return;
         }
         if (!save) { ls_result=LS_COPY;return; }
@@ -214,4 +214,4 @@ void myss_mac_longshot_committed(int32_t save) {
         else ls_result=error.code==NSFileWriteOutOfSpaceError ? LS_FULL : LS_WRITE_ERROR;
     }
 }
-int32_t myss_mac_longshot_worker_result(void) { return ls_result; }
+int32_t bloodsnap_mac_longshot_worker_result(void) { return ls_result; }

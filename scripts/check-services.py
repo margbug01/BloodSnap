@@ -20,5 +20,5 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 with http.server.HTTPServer(('127.0.0.1', 0), Model) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    env = dict(os.environ, MYSS_TEST_MODEL_PORT=str(server.server_port))
+    env = dict(os.environ, BLOODSNAP_TEST_MODEL_PORT=str(server.server_port))
     subprocess.run(['bash', 'scripts/check-overlay.sh', '--lifetime'], env=env, check=True)

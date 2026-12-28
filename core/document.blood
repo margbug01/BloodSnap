@@ -1,6 +1,6 @@
 /// Annotation document state with 100-step snapshot undo/redo history
 /// and deterministic 12-f64 flat command serialization for native rendering.
-namespace myss_core
+namespace bloodsnap_core
 
 pub const MAX_UNDO_STEPS: u64 = 100
 pub const CMD_RECORD_STRIDE: u64 = 12

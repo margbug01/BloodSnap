@@ -42,7 +42,7 @@ static NSArray *mediaTracks(AVAsset *asset, AVMediaType type) {
 }
 
 static void checkLargeInk(NSString *dir) {
-    MyssLiveRecorder *rec = [MyssLiveRecorder new];
+    BloodSnapLiveRecorder *rec = [BloodSnapLiveRecorder new];
     rec.outputPath = [dir stringByAppendingPathComponent:@"ink.mp4"];
     rec->_fps = 120;
     assert(rec_open_writer(rec,3840,2160,NO,NO));
@@ -58,7 +58,7 @@ static void checkLargeInk(NSString *dir) {
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
         [NSColor.blackColor set];
         NSRectFill(NSMakeRect(0,0,3840,2160));
-        MyssInkStroke *stroke = [MyssInkStroke new];
+        BloodSnapInkStroke *stroke = [BloodSnapInkStroke new];
         stroke.tool = InkBox;
         stroke.start = NSMakePoint(600+i,750);
         stroke.end = NSMakePoint(2500,1540);
@@ -99,7 +99,7 @@ static void checkLargeInk(NSString *dir) {
 static void checkLargeGIF(NSString *dir) {
     NSString *path = [dir stringByAppendingPathComponent:@"large.mp4"];
     NSString *gif = [dir stringByAppendingPathComponent:@"large.gif"];
-    MyssLiveRecorder *rec = [MyssLiveRecorder new];
+    BloodSnapLiveRecorder *rec = [BloodSnapLiveRecorder new];
     rec.outputPath = path;
     rec->_fps = 1;
     assert(rec_open_writer(rec,1920,1080,NO,NO));
@@ -128,7 +128,7 @@ static void checkLargeGIF(NSString *dir) {
     dispatch_source_set_event_handler(timer,^{ peak = MAX(peak,recordingFootprint()); });
     dispatch_resume(timer);
     double start = CACurrentMediaTime();
-    assert(!myss_mac_rec_export_clip(PATH_ARGS(path),PATH_ARGS(gif),0,20,1,0,0,0,0,1));
+    assert(!bloodsnap_mac_rec_export_clip(PATH_ARGS(path),PATH_ARGS(gif),0,20,1,0,0,0,0,1));
     dispatch_source_cancel(timer);
     dispatch_sync(monitor,^{});
     printf("1920x1080 GIF 240 frames %.2fs, base/peak %.2f/%.2f MiB\n",CACurrentMediaTime()-start,base,peak);
@@ -148,7 +148,7 @@ static void checkLargeGIF(NSString *dir) {
 static void checkSyntheticSession(NSString *dir, BOOL longRun) {
     NSString *path = [dir stringByAppendingPathComponent:longRun ? @"hour.mp4" : @"audio.mp4"];
     NSString *snapshot = [dir stringByAppendingPathComponent:@"interrupted.mp4"];
-    MyssLiveRecorder *rec = g_recorder = [MyssLiveRecorder new];
+    BloodSnapLiveRecorder *rec = g_recorder = [BloodSnapLiveRecorder new];
     rec.outputPath = path;
     rec->_fps = 30;
     assert(rec_open_writer(rec, 160, 90, !longRun, !longRun));
@@ -185,7 +185,7 @@ static void checkSyntheticSession(NSString *dir, BOOL longRun) {
     }
     double end = recordingFootprint();
     uint32_t frames; double seconds; uint64_t token, bytes;
-    assert(myss_mac_rec_stop_live(&frames,&seconds,&token,&bytes) == MYSS_MAC_OK);
+    assert(bloodsnap_mac_rec_stop_live(&frames,&seconds,&token,&bytes) == BLOODSNAP_MAC_OK);
     assert(frames == (uint32_t)count && fabs(seconds - count/30.0) < 0.01);
     assert(fabs(duration(path) - seconds) < 0.05);
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
@@ -199,13 +199,13 @@ static void checkSyntheticSession(NSString *dir, BOOL longRun) {
         printf("synthetic %.1fs, %u frames, footprint 1/30/60 min %.2f/%.2f/%.2f MiB\n", seconds, frames, warm, half, end);
         assert(end - warm < 64 && end - half < 32);
         NSString *tail = [dir stringByAppendingPathComponent:@"tail.mp4"];
-        assert(!myss_mac_rec_export_clip(PATH_ARGS(path), PATH_ARGS(tail), 3595,3599,2,0,0,0,0,0));
+        assert(!bloodsnap_mac_rec_export_clip(PATH_ARGS(path), PATH_ARGS(tail), 3595,3599,2,0,0,0,0,0));
         assert(fabs(duration(tail)-2) < 0.05);
     } else {
         printf("synthetic %.1fs, %u frames, %lu audio tracks, recovered %.3fs\n",seconds,frames,audio.count,duration(snapshot));
         assert(duration(snapshot) > 0 && duration(snapshot) <= 12.1);
         NSString *mix = [dir stringByAppendingPathComponent:@"mix.mp4"];
-        assert(!myss_mac_rec_export_clip(PATH_ARGS(path),PATH_ARGS(mix),1,15,2,0,0,0,0,0));
+        assert(!bloodsnap_mac_rec_export_clip(PATH_ARGS(path),PATH_ARGS(mix),1,15,2,0,0,0,0,0));
         printf("mix duration %.6f\n", duration(mix));
         assert(fabs(duration(mix)-7) < 0.05);
         AVURLAsset *mixed = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:mix] options:nil];

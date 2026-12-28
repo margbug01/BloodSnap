@@ -1,6 +1,6 @@
 /// Synthetic multi-frame verification suite for ScrollRowDigest, RowSearch,
 /// ScrollCapturePlan, ScrollPageCanvas, and ScrollStitcher.
-namespace myss_core
+namespace bloodsnap_core
 
 @overflow(wrap)
 priv fn st_hash_u32(x: u32) -> u32 {

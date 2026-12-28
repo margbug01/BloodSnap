@@ -1,18 +1,18 @@
 /// Unit tests for `workspace_models.blood`.
-namespace myss_core
+namespace bloodsnap_core
 
 test "smart clipboard projection routes terminal finder editor and normal apps" {
-    let term = plan_clipboard_projection("com.mitchellh.ghostty", "/tmp/myss", 7u64, true)
+    let term = plan_clipboard_projection("com.mitchellh.ghostty", "/tmp/bloodsnap", 7u64, true)
     assert(term.app_kind is .Terminal && term.mode is .TempPngPathText)
-    assert(term.temp_path == "/tmp/myss/myss-clip-7.png")
+    assert(term.temp_path == "/tmp/bloodsnap/bloodsnap-clip-7.png")
 
-    let finder = plan_clipboard_projection("com.apple.finder", "/tmp/myss", 8u64, true)
+    let finder = plan_clipboard_projection("com.apple.finder", "/tmp/bloodsnap", 8u64, true)
     assert(finder.app_kind is .Finder && finder.mode is .ImageAndFileUrl)
 
-    let editor = plan_clipboard_projection("dev.zed.Zed", "/tmp/myss", 9u64, true)
+    let editor = plan_clipboard_projection("dev.zed.Zed", "/tmp/bloodsnap", 9u64, true)
     assert(editor.app_kind is .CodeEditor && editor.mode is .LazyImagePromise && editor.should_borrow_restore)
 
-    let normal = plan_clipboard_projection("com.apple.Safari", "/tmp/myss", 10u64, false)
+    let normal = plan_clipboard_projection("com.apple.Safari", "/tmp/bloodsnap", 10u64, false)
     assert(normal.app_kind is .Normal && normal.mode is .ImageOnly)
 }
 

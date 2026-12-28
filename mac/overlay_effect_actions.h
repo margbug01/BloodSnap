@@ -1,4 +1,4 @@
-// Included in MyssOverlayView. Both save and preview render from the same annotated crop.
+// Included in BloodSnapOverlayView. Both save and preview render from the same annotated crop.
 - (void)positionPills {
     CGFloat x=NSMaxX(_selectionRect)+10, y=NSMinY(_selectionRect)+2;
     if (x+28>NSWidth(self.bounds)-6) {
@@ -23,31 +23,31 @@
         pid_t pid=captureSession.owners[[NSValue valueWithRect:frame]].intValue;
         if (!pid) break;
         _windowPending=YES;
-        __weak MyssOverlayView *weakSelf=self;
-        myss_window_image(pid,frame,_scale,^(CGImageRef image) {
-            MyssOverlayView *view=weakSelf;
+        __weak BloodSnapOverlayView *weakSelf=self;
+        bloodsnap_window_image(pid,frame,_scale,^(CGImageRef image) {
+            BloodSnapOverlayView *view=weakSelf;
             if (!view || !view->_backdropImage) return;
             view->_windowPending=NO;
             if (captureSession.active!=view) return;
             if (!image) {
-                [view showRedactionStatus:myss_ui(@"无法截取独立窗口",@"無法擷取獨立視窗",@"Could not capture window")];
+                [view showRedactionStatus:bloodsnap_ui(@"无法截取独立窗口",@"無法擷取獨立視窗",@"Could not capture window")];
                 return;
             }
             view->_isolatedImage=(__bridge id)image;
             view->_hasSelection=YES;
             view->_selectionRect=NSIntersectionRect(view.bounds,item.rectValue);
-            [view finishWithEventKind:pin?MYSS_EVENT_OVERLAY_PIN:MYSS_EVENT_OVERLAY_COPY];
+            [view finishWithEventKind:pin?BLOODSNAP_EVENT_OVERLAY_PIN:BLOODSNAP_EVENT_OVERLAY_COPY];
             view->_isolatedImage=nil;
         });
         return;
     }
-    [self showRedactionStatus:myss_ui(@"此处没有独立窗口",@"此處沒有獨立視窗",@"No window here")];
+    [self showRedactionStatus:bloodsnap_ui(@"此处没有独立窗口",@"此處沒有獨立視窗",@"No window here")];
 }
 
 - (void)usePill:(NSInteger)slot delta:(CGFloat)delta modifiers:(NSEventModifierFlags)mods {
     if (!_hasSelection) return;
     [self finishText:YES];
-    if (slot==2 && _pinCompletion) { [self myssShowBackdrop]; return; }
+    if (slot==2 && _pinCompletion) { [self bloodsnapShowBackdrop]; return; }
     if (slot==2) {
         [_effects dismiss];
         NSPoint center=NSMakePoint(NSMidX(_selectionRect),NSMidY(_selectionRect));
@@ -64,28 +64,28 @@
         NSBeep();
         return;
     }
-    if (slot==3) { [self myssShowBackdrop]; return; }
+    if (slot==3) { [self bloodsnapShowBackdrop]; return; }
     if (!delta) {
-        if (slot==0) [self myssShowCorner]; else [self myssShowEffects];
+        if (slot==0) [self bloodsnapShowCorner]; else [self bloodsnapShowEffects];
         return;
     }
     if (slot==0) {
-        if (!_effects.panel || _effects.panel.kind!=MyssEffectCorner) [self myssShowCorner];
+        if (!_effects.panel || _effects.panel.kind!=BloodSnapEffectCorner) [self bloodsnapShowCorner];
         _effects.radiusRatio=MAX(0,MIN(1,_effects.radiusRatio+delta));
         _effects.panel.input.stringValue=@(lround(_effects.radiusRatio*100)).stringValue;
     } else {
         if (!_effects.mark) _effects.mark=_effects.preferredMark;
         if (mods & NSEventModifierFlagOption) _effects.opacity=MAX(.15,MIN(1,_effects.opacity+delta));
         else _effects.sizeLevel=MAX(1,MIN(100,_effects.sizeLevel+(lround(delta*60) ?: (delta>0?1:-1))));
-        if (!_effects.panel || _effects.panel.kind!=MyssEffectWatermark) [self myssShowEffects];
+        if (!_effects.panel || _effects.panel.kind!=BloodSnapEffectWatermark) [self bloodsnapShowEffects];
     }
     _effects.panel.needsDisplay=YES;
     [self refreshEffectsPreview];
 }
 
-- (void)myssShowEffects { [_effects toggle:MyssEffectWatermark inView:self selection:_selectionRect]; }
-- (void)myssShowCorner { [_effects toggle:MyssEffectCorner inView:self selection:_selectionRect]; }
-- (void)myssShowBackdrop { [_effects toggle:MyssEffectBackdrop inView:self selection:_selectionRect]; }
+- (void)bloodsnapShowEffects { [_effects toggle:BloodSnapEffectWatermark inView:self selection:_selectionRect]; }
+- (void)bloodsnapShowCorner { [_effects toggle:BloodSnapEffectCorner inView:self selection:_selectionRect]; }
+- (void)bloodsnapShowBackdrop { [_effects toggle:BloodSnapEffectBackdrop inView:self selection:_selectionRect]; }
 
 - (CGImageRef)newFinishedImage {
     CGImageRef crop = _isolatedImage ? CGImageRetain((__bridge CGImageRef)_isolatedImage) : [self copyCroppedAnnotatedCGImage:NULL height:NULL];
@@ -121,10 +121,10 @@
 
 - (void)showRedactionStatus:(NSString *)message {
     NSData *text = [message dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_show_toast((const uint8_t *)"MySs", 4, text.bytes, text.length, 1600);
+    bloodsnap_mac_show_toast(BLOODSNAP_TOAST_TITLE(""), text.bytes, text.length, 1600);
 }
 
-- (void)myssAutoRedact {
+- (void)bloodsnapAutoRedact {
     if (!_hasSelection || _redactionRunning) return;
     [_effects dismiss];
     [self refreshEffectsPreview];
@@ -132,32 +132,32 @@
     if (!crop) return;
     _redactionRunning = YES;
     NSRect selection = _selectionRect;
-    MyssOverlayAnnotation *selected = _annotationsView.selected;
-    MyssOverlayTool tool = selected ? selected.tool : _activeTool;
-    if (tool != MyssOverlayToolBlur) tool = MyssOverlayToolMosaic;
-    MyssOverlayAnnotation *style = [_styles[tool] copy];
+    BloodSnapOverlayAnnotation *selected = _annotationsView.selected;
+    BloodSnapOverlayTool tool = selected ? selected.tool : _activeTool;
+    if (tool != BloodSnapOverlayToolBlur) tool = BloodSnapOverlayToolMosaic;
+    BloodSnapOverlayAnnotation *style = [_styles[tool] copy];
     if (selected.tool == tool) style.strokeWidth = selected.strokeWidth;
-    [self showRedactionStatus:myss_ui(@"正在识别敏感信息…",@"正在辨識敏感資訊…",@"Checking for sensitive text…")];
-    __weak MyssOverlayView *weakView = self;
-    myss_detect_sensitive(crop, _scale, ^(NSArray<NSValue *> *boxes) {
-        MyssOverlayView *view = weakView;
+    [self showRedactionStatus:bloodsnap_ui(@"正在识别敏感信息…",@"正在辨識敏感資訊…",@"Checking for sensitive text…")];
+    __weak BloodSnapOverlayView *weakView = self;
+    bloodsnap_detect_sensitive(crop, _scale, ^(NSArray<NSValue *> *boxes) {
+        BloodSnapOverlayView *view = weakView;
         if (!view || !view->_backdropImage) return;
         view->_redactionRunning = NO;
         if (!view->_hasSelection || !NSEqualRects(selection,view->_selectionRect)) return;
         if (!boxes.count) {
-            [view showRedactionStatus:boxes ? myss_ui(@"未发现敏感文字，分享前请检查",@"未發現敏感文字，分享前請檢查",@"No sensitive text found. Check before sharing.") : myss_ui(@"识别失败",@"辨識失敗",@"Recognition failed")];
+            [view showRedactionStatus:boxes ? bloodsnap_ui(@"未发现敏感文字，分享前请检查",@"未發現敏感文字，分享前請檢查",@"No sensitive text found. Check before sharing.") : bloodsnap_ui(@"识别失败",@"辨識失敗",@"Recognition failed")];
             return;
         }
         [view checkpointAnnotations];
         for (NSValue *box in boxes) {
             NSRect n = box.rectValue;
-            MyssOverlayAnnotation *ann = [style copy];
+            BloodSnapOverlayAnnotation *ann = [style copy];
             ann.startPt = NSMakePoint(NSMinX(selection)+NSMinX(n)*NSWidth(selection), NSMinY(selection)+NSMinY(n)*NSHeight(selection));
             ann.endPt = NSMakePoint(NSMinX(selection)+NSMaxX(n)*NSWidth(selection), NSMinY(selection)+NSMaxY(n)*NSHeight(selection));
             [view->_annotations addObject:ann];
         }
         [view refreshAnnotations];
-        [view showRedactionStatus:[NSString stringWithFormat:myss_ui(@"已遮盖 %lu 处，分享前请检查",@"已遮蓋 %lu 處，分享前請檢查",@"Redacted %lu areas. Check before sharing."),(unsigned long)boxes.count]];
+        [view showRedactionStatus:[NSString stringWithFormat:bloodsnap_ui(@"已遮盖 %lu 处，分享前请检查",@"已遮蓋 %lu 處，分享前請檢查",@"Redacted %lu areas. Check before sharing."),(unsigned long)boxes.count]];
     });
     CGImageRelease(crop);
 }

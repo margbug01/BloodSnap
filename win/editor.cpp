@@ -321,7 +321,7 @@ LRESULT CALLBACK procedure(HWND window,UINT msg,WPARAM key,LPARAM data) {
 }
 
 bool failure() {
-    MessageBoxW(nullptr,L"截图处理失败，请重试。",L"MySs",MB_OK|MB_ICONERROR|MB_TOPMOST);
+    MessageBoxW(nullptr,L"截图处理失败，请重试。",L"BloodSnap",MB_OK|MB_ICONERROR|MB_TOPMOST);
     return false;
 }
 } // namespace
@@ -335,10 +335,10 @@ bool editCapture(HINSTANCE instance, HBITMAP desktop, RECT virtualBounds, bool f
     cls.hInstance = instance;
     cls.lpfnWndProc = procedure;
     cls.hCursor = LoadCursorW(nullptr,IDC_CROSS);
-    cls.lpszClassName = L"MySs.CaptureEditor";
+    cls.lpszClassName = L"BloodSnap.CaptureEditor";
     if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return failure();
     Editor editor(source.dc,{0,0,w,h});
-    HWND window = CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,cls.lpszClassName,L"MySs 截图",WS_POPUP,
+    HWND window = CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,cls.lpszClassName,L"BloodSnap 截图",WS_POPUP,
                                   virtualBounds.left,virtualBounds.top,w,h,nullptr,nullptr,instance,&editor);
     if (!window) return failure();
     if (fullScreen) {

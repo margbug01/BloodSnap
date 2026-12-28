@@ -1,7 +1,7 @@
 /// Unit tests for `core/policy.blood`: AutoSnapPolicy/StickyTrail,
 /// AutomaticCopyPolicy, ScrollInputActivity, ScrollAutoPilot state machine,
 /// OCRDefaultPresentation, HotKeySpec conflicts, and UpdateCheck SemVer.
-namespace myss_core
+namespace bloodsnap_core
 
 // ============================================================================
 // AutoSnap Tests

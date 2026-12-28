@@ -12,7 +12,7 @@ int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     report("idle");
-    int rounds=getenv("MYSS_CAPTURE_STRESS") && !getenv("MYSS_MEMORY_STROKES") ? atoi(getenv("MYSS_CAPTURE_STRESS")) : 1;
+    int rounds=getenv("BLOODSNAP_CAPTURE_STRESS") && !getenv("BLOODSNAP_MEMORY_STROKES") ? atoi(getenv("BLOODSNAP_CAPTURE_STRESS")) : 1;
     assert(rounds>=1 && rounds<=100);
     for (int round=1;round<=rounds;round++) {
     @autoreleasepool {
@@ -26,18 +26,18 @@ int main(void) { @autoreleasepool {
         CGImageRef image=CGBitmapContextCreateImage(c);
         CGContextRelease(c);
         NSRect bounds=NSMakeRect(0,0,1920,1080);
-        MyssOverlayView *v=[[MyssOverlayView alloc] initWithFrame:bounds cgImage:image scale:2 colorSpace:MYSS_CS_SRGB lang:MyssLangZhHans snapRects:@[]];
+        BloodSnapOverlayView *v=[[BloodSnapOverlayView alloc] initWithFrame:bounds cgImage:image scale:2 colorSpace:BLOODSNAP_CS_SRGB lang:BloodSnapLangZhHans snapRects:@[]];
         CGImageRelease(image);
         [v setValue:@YES forKey:@"hasSelection"];
         [v setValue:[NSValue valueWithRect:bounds] forKey:@"selectionRect"];
         [v syncSelectionChrome];
         report("selected");
         NSMutableArray *marks=[v valueForKey:@"annotations"];
-        if (getenv("MYSS_MEMORY_STROKES")) {
+        if (getenv("BLOODSNAP_MEMORY_STROKES")) {
             for (int i=0;i<100;i++) @autoreleasepool {
                 [v checkpointAnnotations];
-                MyssOverlayAnnotation *stroke=[MyssOverlayAnnotation new];
-                stroke.tool=MyssOverlayToolPen;
+                BloodSnapOverlayAnnotation *stroke=[BloodSnapOverlayAnnotation new];
+                stroke.tool=BloodSnapOverlayToolPen;
                 NSMutableArray *points=[NSMutableArray array];
                 for (int x=0;x<1000;x++) [points addObject:[NSValue valueWithPoint:NSMakePoint(x,i*10)]];
                 stroke.points=points;
@@ -50,8 +50,8 @@ int main(void) { @autoreleasepool {
             return 0;
         }
         for (int i=0;i<3;i++) {
-            MyssOverlayAnnotation *a=[MyssOverlayAnnotation new];
-            a.tool=i==0?MyssOverlayToolMosaic:i==1?MyssOverlayToolBlur:MyssOverlayToolArrow;
+            BloodSnapOverlayAnnotation *a=[BloodSnapOverlayAnnotation new];
+            a.tool=i==0?BloodSnapOverlayToolMosaic:i==1?BloodSnapOverlayToolBlur:BloodSnapOverlayToolArrow;
             a.startPt=NSMakePoint(30,50+i*300); a.endPt=NSMakePoint(1600,290+i*300);
             [marks addObject:a];
         }
@@ -60,15 +60,15 @@ int main(void) { @autoreleasepool {
         assert(out && CGImageGetWidth(out)==3840 && CGImageGetHeight(out)==2160);
         report("export");
 
-        NSData *png=myss_overlay_encode_png_data(out,2);
+        NSData *png=bloodsnap_overlay_encode_png_data(out,2);
         assert(png.length>0);
-        if (getenv("MYSS_MEMORY_IMAGE")) assert([png writeToFile:@(getenv("MYSS_MEMORY_IMAGE")) atomically:YES]);
+        if (getenv("BLOODSNAP_MEMORY_IMAGE")) assert([png writeToFile:@(getenv("BLOODSNAP_MEMORY_IMAGE")) atomically:YES]);
         CGImageRelease(out);
         [v releaseMediaResources];
     }
     [CATransaction flush];
-    myss_mac_reclaim_memory();
-    if (rounds>1) myss_mac_pump_events(5);
+    bloodsnap_mac_reclaim_memory();
+    if (rounds>1) bloodsnap_mac_pump_events(5);
     report("released");
     if (rounds>1) {
         struct rusage_info_v4 info={0};

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-work=$(mktemp -d "${TMPDIR:-/tmp}/myss-longshot-check.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-longshot-check.XXXXXX")
 trap 'rm -f "$work/check"; rmdir "$work"' EXIT
 clang -Os -fobjc-arc -std=c23 -Wall -Wextra -I mac scripts/check-longshot.m mac/mac_{overlay,vision_net,app,capture,longshot,recording}.m \
   -framework Accelerate -framework AppKit -framework ApplicationServices -framework AVFoundation \

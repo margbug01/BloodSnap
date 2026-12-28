@@ -1,7 +1,7 @@
 /// Round-trip and edge-case test suite for VisionWorkerProtocol, OCRStripPlanner,
 /// OCRTextFormatter, Sensitive PII redaction, LiveTextLayout, LLMProtocolHelpers,
 /// AppConfig (@derive(std.Json)), and Localization.
-namespace myss_core
+namespace bloodsnap_core
 
 test "VisionWorkerProtocol request frame encodes and decodes with exact MSnip wire bytes" {
     let buf = pixel_buffer_blank(4, 3, rgba(11, 22, 33, 255), 2.0)

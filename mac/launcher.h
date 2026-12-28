@@ -4,14 +4,14 @@
 
 // The layout is compiled with BloodUI. Keep the actions as native controls so
 // keyboard navigation, VoiceOver and the existing menu commands stay in sync.
-@interface MyssActionTile : NSButton
+@interface BloodSnapActionTile : NSButton
 @property(nonatomic,strong) NSColor *accent;
 @property(nonatomic,copy) NSString *shortcut;
 @property(nonatomic,copy) NSString *symbol;
 @property(nonatomic,strong) NSTrackingArea *area;
 @property(nonatomic) BOOL hovered;
 @end
-@implementation MyssActionTile
+@implementation BloodSnapActionTile
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_area) [self removeTrackingArea:_area];
@@ -41,9 +41,9 @@
 }
 @end
 
-@interface MyssLauncherCanvas : NSView
+@interface BloodSnapLauncherCanvas : NSView
 @end
-@implementation MyssLauncherCanvas
+@implementation BloodSnapLauncherCanvas
 - (void)drawRect:(NSRect)rect {
     [NSColor.windowBackgroundColor setFill]; NSRectFill(rect);
     NSGradient *wash=[[NSGradient alloc] initWithStartingColor:[NSColor.systemBlueColor colorWithAlphaComponent:.075] endingColor:[NSColor.systemBlueColor colorWithAlphaComponent:0]];
@@ -51,16 +51,16 @@
 }
 @end
 
-@interface MyssLauncher : NSObject <NSWindowDelegate>
+@interface BloodSnapLauncher : NSObject <NSWindowDelegate>
 @property(nonatomic,strong) NSPanel *panel;
 @property(nonatomic,weak) id target;
 @end
-static MyssLauncher *myssLauncher;
-@implementation MyssLauncher
+static BloodSnapLauncher *bloodsnapLauncher;
+@implementation BloodSnapLauncher
 - (void)windowWillClose:(NSNotification *)note {
     self.panel.delegate=nil;
     self.panel.contentView=nil;
-    if (myssLauncher==self) myssLauncher=nil;
+    if (bloodsnapLauncher==self) bloodsnapLauncher=nil;
 }
 - (void)run:(NSButton *)sender {
     id target=self.target;
@@ -71,49 +71,49 @@ static MyssLauncher *myssLauncher;
     });
 }
 @end
-static MyssLauncher *myss_launcher_build(id target) {
-    MyssLauncher *owner=[MyssLauncher new];
+static BloodSnapLauncher *bloodsnap_launcher_build(id target) {
+    BloodSnapLauncher *owner=[BloodSnapLauncher new];
     owner.target=target;
     NSPanel *panel=[[NSPanel alloc] initWithContentRect:(NSRect){NSZeroPoint,launcherSize} styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskFullSizeContentView|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
     owner.panel=panel;
-    panel.title=myss_ui(@"快捷操作",@"快速操作",@"Quick Actions");
+    panel.title=bloodsnap_ui(@"快捷操作",@"快速操作",@"Quick Actions");
     panel.titlebarAppearsTransparent=YES;
     panel.titleVisibility=NSWindowTitleHidden;
     panel.movableByWindowBackground=YES;
     panel.releasedWhenClosed=NO;
     panel.delegate=owner;
     panel.level=NSFloatingWindowLevel;
-    NSView *root=[[MyssLauncherCanvas alloc] initWithFrame:panel.contentView.bounds];
+    NSView *root=[[BloodSnapLauncherCanvas alloc] initWithFrame:panel.contentView.bounds];
     panel.contentView=root;
     NSTextField *title=[NSTextField labelWithString:panel.title];
     title.font=[NSFont systemFontOfSize:22 weight:NSFontWeightBold];
     title.frame=NSMakeRect(24,400,340,31);
     [root addSubview:title];
-    NSTextField *brand=[NSTextField labelWithString:@"MySs"];
+    NSTextField *brand=[NSTextField labelWithString:@"BloodSnap"];
     brand.font=[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
     brand.textColor=NSColor.secondaryLabelColor;
     brand.frame=NSMakeRect(484,404,104,22); brand.alignment=NSTextAlignmentRight;
     [root addSubview:brand];
-    NSArray *titles=[myss_ui(@"区域截图|全屏截图|滚动长截图|截图识字|截图翻译|剪贴板贴图|录屏 MP4|录屏 GIF|拼图工作室|截图历史|暂存架|设置",@"區域截圖|全螢幕截圖|捲動長截圖|截圖辨識|截圖翻譯|剪貼簿貼圖|錄製 MP4|錄製 GIF|拼圖工作室|截圖記錄|暫存架|設定",@"Capture Area|Full Screen|Scrolling Capture|Recognize Text|Translate Image|Pin Clipboard|Record MP4|Record GIF|Collage Studio|Capture History|Shelf|Settings") componentsSeparatedByString:@"|"];
+    NSArray *titles=[bloodsnap_ui(@"区域截图|全屏截图|滚动长截图|截图识字|截图翻译|剪贴板贴图|录屏 MP4|录屏 GIF|拼图工作室|截图历史|暂存架|设置",@"區域截圖|全螢幕截圖|捲動長截圖|截圖辨識|截圖翻譯|剪貼簿貼圖|錄製 MP4|錄製 GIF|拼圖工作室|截圖記錄|暫存架|設定",@"Capture Area|Full Screen|Scrolling Capture|Recognize Text|Translate Image|Pin Clipboard|Record MP4|Record GIF|Collage Studio|Capture History|Shelf|Settings") componentsSeparatedByString:@"|"];
     NSArray *actions=@[@"onCaptureArea:",@"onCaptureFull:",@"onLongShot:",@"onCaptureOcr:",@"onTranslateImage:",@"onPinClipboard:",@"onRecordMp4:",@"onRecordGif:",@"onCollage:",@"onHistory:",@"onShelf:",@"onSettings:"];
     NSArray *symbols=@[@"viewfinder",@"macwindow",@"scroll",@"text.viewfinder",@"character.bubble",@"pin.fill",@"video.fill",@"film",@"square.grid.2x2.fill",@"clock.arrow.circlepath",@"tray.full.fill",@"gearshape.fill"];
     NSArray *palette=@[NSColor.systemBlueColor,NSColor.systemTealColor,NSColor.systemIndigoColor,NSColor.systemOrangeColor];
-    NSArray<NSNumber *> *keys=myss_saved_keys();
+    NSArray<NSNumber *> *keys=bloodsnap_saved_keys();
     const int hotkey[]={1,2,3,5,10,4,6,0,0,0,8,0};
     for (NSUInteger i=0;i<sizeof(launcherTiles)/sizeof(*launcherTiles);i++) {
-        MyssActionTile *b=[[MyssActionTile alloc] initWithFrame:launcherTiles[i]];
+        BloodSnapActionTile *b=[[BloodSnapActionTile alloc] initWithFrame:launcherTiles[i]];
         b.title=titles[i]; b.accessibilityLabel=b.title;
         b.identifier=actions[i]; b.symbol=symbols[i]; b.accent=palette[i/3];
-        b.shortcut=hotkey[i] ? myss_shortcut_title(keys[hotkey[i]-1].unsignedIntValue) : @"";
+        b.shortcut=hotkey[i] ? bloodsnap_shortcut_title(keys[hotkey[i]-1].unsignedIntValue) : @"";
         b.bordered=NO; b.target=owner; b.action=@selector(run:);
         [root addSubview:b];
     }
     return owner;
 }
-static inline void myss_launcher_show(id target) {
-    if (!myssLauncher) {
-        myssLauncher=myss_launcher_build(target);
-        [myssLauncher.panel center];
+static inline void bloodsnap_launcher_show(id target) {
+    if (!bloodsnapLauncher) {
+        bloodsnapLauncher=bloodsnap_launcher_build(target);
+        [bloodsnapLauncher.panel center];
     }
-    [myssLauncher.panel makeKeyAndOrderFront:nil];
+    [bloodsnapLauncher.panel makeKeyAndOrderFront:nil];
 }

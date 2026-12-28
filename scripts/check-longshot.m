@@ -14,18 +14,18 @@ static void checkExport(BOOL horizontal, uint32_t width, uint32_t length, BOOL l
     for (uint32_t pos=height; pos<length;) {
         uint32_t add=MIN(height,length-pos);
         pos+=add;
-        assert(!myss_mac_longshot_append(frame,stride*add,frame,bytes,1,width,pos-height,horizontal));
+        assert(!bloodsnap_mac_longshot_append(frame,stride*add,frame,bytes,1,width,pos-height,horizontal));
     }
     ls_raw=legacy ? nil : ls_exchange_file();
     ls_request.quality=.9;
     NSFileHandle *output=ls_exchange_file();
     int saved=dup(STDOUT_FILENO);
     assert(output && (legacy || ls_raw) && saved>=0 && dup2(output.fileDescriptor,STDOUT_FILENO)>=0);
-    assert(!myss_mac_longshot_render(frame,bytes,frame,bytes,width,height,0,length-height,0,0,horizontal,2.0,0,NULL,0));
+    assert(!bloodsnap_mac_longshot_render(frame,bytes,frame,bytes,width,height,0,length-height,0,0,horizontal,2.0,0,NULL,0));
     assert(dup2(saved,STDOUT_FILENO)>=0);
     close(saved);
     free(frame);
-    myss_mac_longshot_store_close();
+    bloodsnap_mac_longshot_store_close();
     NSData *png=ls_map(output.fileDescriptor,UINT32_MAX);
     if (ls_raw) assert([ls_raw seekToEndOfFile]==(uint64_t)stride*length);
     NSURL *url=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
@@ -51,18 +51,18 @@ static void checkShortWrite(void) {
     uint8_t first[64*64*4], next[sizeof(first)], restored[sizeof(first)];
     memset(first,75,sizeof(first));
     memset(next,180,sizeof(next));
-    assert(!myss_mac_longshot_append(first,sizeof(first),first,sizeof(first),1,64,64,0));
+    assert(!bloodsnap_mac_longshot_append(first,sizeof(first),first,sizeof(first),1,64,64,0));
     struct rlimit original;
     assert(!getrlimit(RLIMIT_FSIZE,&original));
     struct rlimit small={sizeof(first)+1024,original.rlim_max};
     void (*previous)(int)=signal(SIGXFSZ,SIG_IGN);
     assert(previous!=SIG_ERR && !setrlimit(RLIMIT_FSIZE,&small));
-    int status=myss_mac_longshot_append(next,sizeof(next),next,sizeof(next),2,64,128,0);
+    int status=bloodsnap_mac_longshot_append(next,sizeof(next),next,sizeof(next),2,64,128,0);
     assert(!setrlimit(RLIMIT_FSIZE,&original));
     signal(SIGXFSZ,previous);
-    assert(status==MYSS_MAC_ERR_FAILED && myss_mac_longshot_worker_result()==LS_WRITE_ERROR);
-    assert(!myss_mac_longshot_pop(restored,sizeof(restored)) && !memcmp(restored,first,sizeof(first)));
-    myss_mac_longshot_store_close();
+    assert(status==BLOODSNAP_MAC_ERR_FAILED && bloodsnap_mac_longshot_worker_result()==LS_WRITE_ERROR);
+    assert(!bloodsnap_mac_longshot_pop(restored,sizeof(restored)) && !memcmp(restored,first,sizeof(first)));
+    bloodsnap_mac_longshot_store_close();
     fprintf(stderr,"verified failed append preserves prior undo frame\n");
 }
 
@@ -71,9 +71,9 @@ int main(int argc,char **argv) { @autoreleasepool {
     checkExport(YES,97,65000,NO);
     checkExport(NO,97,65000,NO);
     checkShortWrite();
-    [MyssLongshotExporter ioError:ENOSPC];
-    assert(myss_mac_longshot_worker_result()==LS_FULL);
-    [MyssLongshotExporter ioError:EACCES];
-    assert(myss_mac_longshot_worker_result()==LS_WRITE_ERROR);
+    [BloodSnapLongshotExporter ioError:ENOSPC];
+    assert(bloodsnap_mac_longshot_worker_result()==LS_FULL);
+    [BloodSnapLongshotExporter ioError:EACCES];
+    assert(bloodsnap_mac_longshot_worker_result()==LS_WRITE_ERROR);
     return 0;
 }}

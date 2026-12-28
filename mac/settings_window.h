@@ -1,5 +1,5 @@
 #import "settings_controls.h"
-void myss_watch_selection(BOOL enabled);
+void bloodsnap_watch_selection(BOOL enabled);
 static NSDictionary *settings_dictionary(NSString *json) {
     if (!json.length) return @{};
     id parsed = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
@@ -8,32 +8,32 @@ static NSDictionary *settings_dictionary(NSString *json) {
 
 static BOOL settingsJPEG, settingsHidePreview, settingsSkipCopy;
 static double settingsQuality = 0.90;
-void myss_mac_settings_apply(const uint8_t *bytes, uint64_t length) {
+void bloodsnap_mac_settings_apply(const uint8_t *bytes, uint64_t length) {
     NSDictionary *cfg = settings_dictionary(win_copy_utf8(bytes, length));
     NSDictionary *prefs = cfg[@"capture_preferences"];
-    if ([cfg[@"interface_language"] isKindOfClass:NSString.class]) [NSUserDefaults.standardUserDefaults setObject:cfg[@"interface_language"] forKey:@"MySs.language"];
-    myss_sync_menu_keys();
-    if ([prefs isKindOfClass:NSDictionary.class]) [NSUserDefaults.standardUserDefaults setInteger:[prefs[@"translation_target"] integerValue] forKey:@"MySs.target"];
-    myss_watch_selection([NSUserDefaults.standardUserDefaults boolForKey:@"MySs.bubble"]);
+    if ([cfg[@"interface_language"] isKindOfClass:NSString.class]) [NSUserDefaults.standardUserDefaults setObject:cfg[@"interface_language"] forKey:@"BloodSnap.language"];
+    bloodsnap_sync_menu_keys();
+    if ([prefs isKindOfClass:NSDictionary.class]) [NSUserDefaults.standardUserDefaults setInteger:[prefs[@"translation_target"] integerValue] forKey:@"BloodSnap.target"];
+    bloodsnap_watch_selection([NSUserDefaults.standardUserDefaults boolForKey:@"BloodSnap.bubble"]);
     settingsJPEG = [cfg[@"default_capture_format"] isEqual:@"Jpeg"];
     settingsQuality = MAX(50, MIN(100, [cfg[@"jpeg_quality"] integerValue])) / 100.0;
     settingsHidePreview = [prefs isKindOfClass:NSDictionary.class] && [prefs[@"show_thumbnail"] isEqual:@NO];
     settingsSkipCopy = [cfg[@"auto_copy_on_capture"] isEqual:@NO];
 }
-bool myss_mac_save_as_jpeg(void) { return settingsJPEG; }
-double myss_mac_jpeg_quality(void) { return settingsQuality; }
-bool myss_mac_show_thumbnail(void) { return !settingsHidePreview; }
-bool myss_mac_copy_after_save(void) { return !settingsSkipCopy; }
+bool bloodsnap_mac_save_as_jpeg(void) { return settingsJPEG; }
+double bloodsnap_mac_jpeg_quality(void) { return settingsQuality; }
+bool bloodsnap_mac_show_thumbnail(void) { return !settingsHidePreview; }
+bool bloodsnap_mac_copy_after_save(void) { return !settingsSkipCopy; }
 
-@interface MyssSettingsNavigationCell : NSButtonCell
+@interface BloodSnapSettingsNavigationCell : NSButtonCell
 @end
-@implementation MyssSettingsNavigationCell
+@implementation BloodSnapSettingsNavigationCell
 - (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {
     [super drawInteriorWithFrame:NSInsetRect(frame, 12, 0) inView:view];
 }
 @end
 
-@interface MyssSettingsWindowController : NSObject <NSWindowDelegate>
+@interface BloodSnapSettingsWindowController : NSObject <NSWindowDelegate>
 @property(nonatomic,strong) NSWindow *window;
 @property(nonatomic,strong) NSArray<NSButton *> *navigation;
 @property(nonatomic,strong) NSArray<NSView *> *pages;
@@ -42,7 +42,7 @@ bool myss_mac_copy_after_save(void) { return !settingsSkipCopy; }
 @property(nonatomic,strong) NSSlider *quality;
 @property(nonatomic,strong) NSTextField *percentage, *permissionSummary;
 @property(nonatomic,copy) NSString *lang, *folder;
-@property(nonatomic,strong) NSArray<MyssKeyButton *> *keys;
+@property(nonatomic,strong) NSArray<BloodSnapKeyButton *> *keys;
 @property(nonatomic,strong) NSPopUpButton *appearance, *position, *engine;
 @property(nonatomic,strong) NSSwitch *bubble;
 @property(nonatomic,strong) NSTextField *endpoint, *model, *feed;
@@ -51,7 +51,7 @@ bool myss_mac_copy_after_save(void) { return !settingsSkipCopy; }
 @property(nonatomic,strong) NSSecureTextField *password;
 - (void)selectPage:(NSInteger)index;
 @end
-static MyssSettingsWindowController *g_settings_ctrl;
+static BloodSnapSettingsWindowController *g_settings_ctrl;
 
 static NSTextField *settings_label(NSView *view, NSString *text, NSRect frame, CGFloat size, NSFontWeight weight, NSColor *color) {
     NSTextField *label = [NSTextField labelWithString:text];
@@ -112,7 +112,7 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
     return p;
 }
 
-@implementation MyssSettingsWindowController
+@implementation BloodSnapSettingsWindowController
 #include "preferences_transfer.h"
 - (void)selectPage:(NSInteger)index {
     for (NSUInteger i=0; i<self.pages.count; ++i) {
@@ -143,9 +143,9 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
 - (void)configureActions:(id)sender {
     (void)sender;
     NSAlert *alert=[NSAlert new];
-    alert.messageText=myss_ui(@"选择动作并调整顺序",@"選擇動作並調整順序",@"Choose and reorder actions");
+    alert.messageText=bloodsnap_ui(@"选择动作并调整顺序",@"選擇動作並調整順序",@"Choose and reorder actions");
     NSView *list=[[NSView alloc] initWithFrame:NSMakeRect(0,0,268,308)];
-    NSArray *names=[myss_ui(@"翻译 词典 朗读 原地替换 搜索 打开 复制 追加复制 单行复制 暂存 贴图",@"翻譯 詞典 朗讀 原地替換 搜尋 開啟 複製 追加複製 單行複製 暫存 貼圖",@"Translate Define Speak Replace Search Open Copy Append Single-line Shelf Pin") componentsSeparatedByString:@" "];
+    NSArray *names=[bloodsnap_ui(@"翻译 词典 朗读 原地替换 搜索 打开 复制 追加复制 单行复制 暂存 贴图",@"翻譯 詞典 朗讀 原地替換 搜尋 開啟 複製 追加複製 單行複製 暫存 貼圖",@"Translate Define Speak Replace Search Open Copy Append Single-line Shelf Pin") componentsSeparatedByString:@" "];
     NSMutableOrderedSet *order=[NSMutableOrderedSet orderedSetWithArray:self.actions];
     for (NSUInteger i=1;i<=names.count;i++) [order addObject:@(i).stringValue];
     self.actionRows=[NSMutableArray array];
@@ -158,13 +158,13 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
         box.state=[self.actions containsObject:value] ? NSControlStateValueOn:NSControlStateValueOff;
         [list addSubview:box]; [self.actionRows addObject:box];
         if (i) {
-            NSButton *up=win_make_button(@"↑",myss_ui(@"上移",@"上移",@"Move up"),@selector(moveUp:),self,NSMakeRect(211,281-i*28,46,24));
+            NSButton *up=win_make_button(@"↑",bloodsnap_ui(@"上移",@"上移",@"Move up"),@selector(moveUp:),self,NSMakeRect(211,281-i*28,46,24));
             up.tag=i; [list addSubview:up];
         }
     }
     alert.accessoryView=list;
-    [alert addButtonWithTitle:myss_ui(@"完成",@"完成",@"Done")];
-    [alert addButtonWithTitle:myss_ui(@"取消",@"取消",@"Cancel")];
+    [alert addButtonWithTitle:bloodsnap_ui(@"完成",@"完成",@"Done")];
+    [alert addButtonWithTitle:bloodsnap_ui(@"取消",@"取消",@"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if (response==NSAlertFirstButtonReturn) {
             NSMutableArray *selected=[NSMutableArray array];
@@ -176,7 +176,7 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
 }
 - (void)resetKeys:(id)sender {
     (void)sender;
-    NSArray<NSNumber *> *defaults=myss_default_keys();
+    NSArray<NSNumber *> *defaults=bloodsnap_default_keys();
     for (NSUInteger i=0;i<_keys.count;i++) _keys[i].binding=defaults[i].unsignedIntValue;
 }
 - (void)chooseFolder:(NSButton *)sender {
@@ -202,92 +202,92 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
     (void)sender;
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     NSString *url=self.endpoint.stringValue, *feed=self.feed.stringValue;
-    if ((url.length && !myss_service_url(url,YES)) || (feed.length && !myss_service_url(feed,NO)) || ((self.engine.indexOfSelectedItem==1 || self.engine.indexOfSelectedItem==2 || self.password.stringValue.length) && (!url.length || !self.model.stringValue.length))) {
+    if ((url.length && !bloodsnap_service_url(url,YES)) || (feed.length && !bloodsnap_service_url(feed,NO)) || ((self.engine.indexOfSelectedItem==1 || self.engine.indexOfSelectedItem==2 || self.password.stringValue.length) && (!url.length || !self.model.stringValue.length))) {
         [self selectPage:4];
-        [self warn:myss_ui(@"检查模型名称和 HTTPS 地址。仅本机模型允许 HTTP。",@"檢查模型名稱和 HTTPS 位址。僅本機模型允許 HTTP。",@"Check model and HTTPS URLs. Only local models allow HTTP.")]; return;
+        [self warn:bloodsnap_ui(@"检查模型名称和 HTTPS 地址。仅本机模型允许 HTTP。",@"檢查模型名稱和 HTTPS 位址。僅本機模型允許 HTTP。",@"Check model and HTTPS URLs. Only local models allow HTTP.")]; return;
     }
     NSArray *order=self.actions;
     NSSet *valid=[NSSet setWithArray:@[@"1",@"2",@"3",@"4",@"5",@"6",@"7",@"8",@"9",@"10",@"11"]];
     NSSet *chosen=[NSSet setWithArray:order];
     if (chosen.count!=order.count || ![chosen isSubsetOfSet:valid]) {
-        [self selectPage:5]; [self warn:myss_ui(@"请使用不重复的动作编号",@"請使用不重複的動作編號",@"Use unique action numbers")]; return;
+        [self selectPage:5]; [self warn:bloodsnap_ui(@"请使用不重复的动作编号",@"請使用不重複的動作編號",@"Use unique action numbers")]; return;
     }
-    NSArray *old=myss_saved_keys(), *keys=[self.keys valueForKey:@"binding"];
+    NSArray *old=bloodsnap_saved_keys(), *keys=[self.keys valueForKey:@"binding"];
     BOOL changed=![keys isEqual:old];
     if (changed) {
-        NSInteger conflict=myss_conflict(keys);
+        NSInteger conflict=bloodsnap_conflict(keys);
         if (conflict<0) {
-            conflict=myss_install_keys(keys);
-            if (conflict>=0) myss_restore_keys(old);
+            conflict=bloodsnap_install_keys(keys);
+            if (conflict>=0) bloodsnap_restore_keys(old);
         }
         if (conflict>=0) {
             [self selectPage:3];
-            [self warn:[myss_ui(@"快捷键冲突 ",@"快速鍵衝突 ",@"Shortcut conflict · ") stringByAppendingString:self.keys[conflict].title]]; return;
+            [self warn:[bloodsnap_ui(@"快捷键冲突 ",@"快速鍵衝突 ",@"Shortcut conflict · ") stringByAppendingString:self.keys[conflict].title]]; return;
         }
     }
     if (self.password.stringValue.length) {
-        NSData *account=[myss_model_account(url) dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *account=[bloodsnap_model_account(url) dataUsingEncoding:NSUTF8StringEncoding];
         NSData *key=[self.password.stringValue dataUsingEncoding:NSUTF8StringEncoding];
-        if (key.length>4096 || [self.password.stringValue rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location!=NSNotFound || myss_mac_keychain_set((const uint8_t *)"myss",4,account.bytes,account.length,key.bytes,key.length)!=MYSS_MAC_OK) {
-            if (changed) myss_restore_keys(old);
-            [self warn:myss_ui(@"钥匙串写入失败",@"鑰匙圈寫入失敗",@"Could not save to Keychain")]; return;
+        if (key.length>4096 || [self.password.stringValue rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location!=NSNotFound || bloodsnap_mac_keychain_set((const uint8_t *)"myss",4,account.bytes,account.length,key.bytes,key.length)!=BLOODSNAP_MAC_OK) {
+            if (changed) bloodsnap_restore_keys(old);
+            [self warn:bloodsnap_ui(@"钥匙串写入失败",@"鑰匙圈寫入失敗",@"Could not save to Keychain")]; return;
         }
         self.password.stringValue=@"";
     }
-    if (changed) { [d setObject:keys forKey:@"MySs.hotkeys"]; myss_sync_menu_keys(); }
-    [d setObject:feed forKey:@"MySs.releaseFeed"];
-    [d setObject:url forKey:@"MySs.endpoint"];
-    [d setObject:self.model.stringValue forKey:@"MySs.model"];
-    [d setInteger:self.engine.indexOfSelectedItem forKey:@"MySs.engine"];
-    [d setInteger:self.appearance.indexOfSelectedItem forKey:@"MySs.surface"];
-    [d setInteger:self.position.indexOfSelectedItem forKey:@"MySs.ocrPosition"];
-    [d setObject:self.folder forKey:@"MyssSaveDirectory"];
-    [d setBool:self.bubble.state==NSControlStateValueOn forKey:@"MySs.bubble"];
-    [d setObject:order forKey:@"MySs.actions"];
-    myss_watch_selection(self.bubble.state==NSControlStateValueOn);
+    if (changed) { [d setObject:keys forKey:@"BloodSnap.hotkeys"]; bloodsnap_sync_menu_keys(); }
+    [d setObject:feed forKey:@"BloodSnap.releaseFeed"];
+    [d setObject:url forKey:@"BloodSnap.endpoint"];
+    [d setObject:self.model.stringValue forKey:@"BloodSnap.model"];
+    [d setInteger:self.engine.indexOfSelectedItem forKey:@"BloodSnap.engine"];
+    [d setInteger:self.appearance.indexOfSelectedItem forKey:@"BloodSnap.surface"];
+    [d setInteger:self.position.indexOfSelectedItem forKey:@"BloodSnap.ocrPosition"];
+    [d setObject:self.folder forKey:@"BloodSnapSaveDirectory"];
+    [d setBool:self.bubble.state==NSControlStateValueOn forKey:@"BloodSnap.bubble"];
+    [d setObject:order forKey:@"BloodSnap.actions"];
+    bloodsnap_watch_selection(self.bubble.state==NSControlStateValueOn);
     int64_t flags = 512 | (self.autoCopy.state ? 1 : 0) | (self.login.state ? 2 : 0)
         | (self.preview.state ? 4 : 0) | (self.markdown.state ? 8 : 0)
         | (self.presentation.indexOfSelectedItem << 4) | (self.targetLanguage.indexOfSelectedItem << 6);
-    myss_mac_event_push(MYSS_EVENT_SETTINGS_SAVED, flags, self.format.indexOfSelectedItem,
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_SETTINGS_SAVED, flags, self.format.indexOfSelectedItem,
                         self.language.indexOfSelectedItem, llround(self.quality.doubleValue), 0, 0);
 }
 - (void)cancel:(id)sender { [self.window performClose:sender]; }
 - (void)onOpenPermissions:(id)sender {
     (void)sender;
-    myss_mac_event_push(MYSS_EVENT_MENU_PERMISSIONS, 0, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_PERMISSIONS, 0, 0, 0, 0, 0, 0);
 }
 - (void)windowDidBecomeKey:(NSNotification *)note {
     (void)note;
     [self refreshPermission];
 }
 - (void)refreshPermission {
-    BOOL granted = myss_mac_permission_status(MYSS_PERM_SCREEN_RECORDING) == MYSS_PERM_STATUS_GRANTED;
+    BOOL granted = bloodsnap_mac_permission_status(BLOODSNAP_PERM_SCREEN_RECORDING) == BLOODSNAP_PERM_STATUS_GRANTED;
     BOOL en = [self.lang isEqual:@"en"], hant = [self.lang isEqual:@"zh-Hant"];
     self.permissionSummary.stringValue = granted ? (en ? @"Screen recording allowed" : hant ? @"已允許螢幕錄製" : @"已允许屏幕录制") : (en ? @"Screen recording permission required" : hant ? @"截圖需要螢幕錄製權限" : @"截图需要屏幕录制权限");
     self.permissionSummary.accessibilityLabel = self.permissionSummary.stringValue;
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
-    for (MyssKeyButton *button in self.keys) if (button.monitor) [button endRecording];
+    for (BloodSnapKeyButton *button in self.keys) if (button.monitor) [button endRecording];
 }
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
-    for (MyssKeyButton *button in self.keys) [button endRecording];
-    if (self == g_settings_ctrl) myss_mac_event_push(MYSS_EVENT_SETTINGS_CLOSED, 0, 0, 0, 0, 0, 0);
+    for (BloodSnapKeyButton *button in self.keys) [button endRecording];
+    if (self == g_settings_ctrl) bloodsnap_mac_event_push(BLOODSNAP_EVENT_SETTINGS_CLOSED, 0, 0, 0, 0, 0, 0);
 }
 @end
 
-static MyssSettingsWindowController *win_build_settings_controller(NSString *langTag, NSString *cfgJson) {
+static BloodSnapSettingsWindowController *win_build_settings_controller(NSString *langTag, NSString *cfgJson) {
     NSDictionary *cfg = settings_dictionary(cfgJson);
     NSDictionary *prefs = [cfg[@"capture_preferences"] isKindOfClass:NSDictionary.class] ? cfg[@"capture_preferences"] : @{};
     if ([cfg[@"interface_language"] isEqual:@"En"]) langTag = @"en";
     if ([cfg[@"interface_language"] isEqual:@"ZhHant"]) langTag = @"zh-Hant";
     BOOL en = [langTag isEqual:@"en"], hant = [langTag isEqual:@"zh-Hant"];
 #define ST(c,t,e) (en ? @e : hant ? @t : @c)
-    MyssSettingsWindowController *c = [MyssSettingsWindowController new];
+    BloodSnapSettingsWindowController *c = [BloodSnapSettingsWindowController new];
     c.lang = langTag;
     NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(200,180,740,492) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
-    w.title = ST("MySs 设置","MySs 設定","MySs Settings");
+    w.title = ST("BloodSnap 设置","BloodSnap 設定","BloodSnap Settings");
     w.titleVisibility = NSWindowTitleHidden;
     w.titlebarAppearsTransparent = YES;
     w.movableByWindowBackground = YES;
@@ -300,11 +300,11 @@ static MyssSettingsWindowController *win_build_settings_controller(NSString *lan
     [w.contentView addSubview:side];
     settings_box(w.contentView, NSMakeRect(189.5,0,0.5,492),0,NSColor.separatorColor);
     NSImageView *logo = [[NSImageView alloc] initWithFrame:NSMakeRect(18,400,42,42)];
-    logo.image = [NSBundle.mainBundle.bundleIdentifier length] ? NSApp.applicationIconImage : [NSImage imageWithSystemSymbolName:@"viewfinder" accessibilityDescription:@"MySs"];
+    logo.image = [NSBundle.mainBundle.bundleIdentifier length] ? NSApp.applicationIconImage : [NSImage imageWithSystemSymbolName:@"viewfinder" accessibilityDescription:@"BloodSnap"];
     if (logo.image.template) logo.contentTintColor = NSColor.controlAccentColor;
     logo.imageScaling = NSImageScaleProportionallyUpOrDown;
     [side addSubview:logo];
-    settings_label(side,@"MySs",NSMakeRect(68,419,106,24),18,NSFontWeightBold,NSColor.labelColor);
+    settings_label(side,@"BloodSnap",NSMakeRect(68,419,106,24),18,NSFontWeightBold,NSColor.labelColor);
     settings_label(side,ST("截图工作台","截圖工作台","Capture Studio"),NSMakeRect(68,402,110,17),11,NSFontWeightMedium,NSColor.secondaryLabelColor);
     NSArray *names = @[ST("通用","一般","General"), ST("截图","截圖","Capture"), ST("识字与翻译","辨識與翻譯","OCR & Translation"), ST("快捷键","快捷鍵","Shortcuts"),ST("模型与服务","模型與服務","Services"),ST("外观与交互","外觀與互動","Appearance")];
     NSArray *symbols = @[@"gearshape",@"viewfinder",@"character.bubble",@"keyboard",@"server.rack",@"paintbrush"];
@@ -312,7 +312,7 @@ static MyssSettingsWindowController *win_build_settings_controller(NSString *lan
     for (NSInteger i=0; i<(NSInteger)names.count; i++) {
         NSImage *icon = [NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:nil];
         NSButton *b = [NSButton new];
-        b.cell = [[MyssSettingsNavigationCell alloc] initTextCell:[@"  " stringByAppendingString:names[i]]];
+        b.cell = [[BloodSnapSettingsNavigationCell alloc] initTextCell:[@"  " stringByAppendingString:names[i]]];
         b.image = [icon imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium]];
         b.target = c;
         b.action = @selector(navigate:);
@@ -335,12 +335,12 @@ static MyssSettingsWindowController *win_build_settings_controller(NSString *lan
     c.pages = pages;
     c.navigation = nav;
     NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.1.0";
-    settings_label(side, [@"MySs  " stringByAppendingString:version], NSMakeRect(22,20,150,18),11,NSFontWeightMedium,NSColor.secondaryLabelColor);
+    settings_label(side, [@"BloodSnap  " stringByAppendingString:version], NSMakeRect(22,20,150,18),11,NSFontWeightMedium,NSColor.secondaryLabelColor);
     NSView *g = settings_group(pages[0],ST("使用偏好","使用偏好","Preferences"),336,3);
     c.language = settings_popup(@[@"简体中文",@"繁體中文",@"English"],en ? 2 : hant ? 1 : 0);
     settings_row(g,0,ST("界面语言","介面語言","Language"), ST("用于设置和截图工具栏","用於設定與截圖工具列","Settings and capture toolbar"),c.language,148);
-    c.login = settings_switch(myss_mac_login_item_get());
-    settings_row(g,1,ST("登录时启动","登入時啟動","Open at login"),ST("登录 Mac 后在菜单栏运行 MySs","登入 Mac 後在選單列執行 MySs","Start MySs in the menu bar when you log in"),c.login,40);
+    c.login = settings_switch(bloodsnap_mac_login_item_get());
+    settings_row(g,1,ST("登录时启动","登入時啟動","Open at login"),ST("登录 Mac 后在菜单栏运行 BloodSnap","登入 Mac 後在選單列執行 BloodSnap","Start BloodSnap in the menu bar when you log in"),c.login,40);
     c.preview = settings_switch(![prefs[@"show_thumbnail"] isEqual:@NO]);
     settings_row(g,2,ST("显示截图缩略图","顯示截圖縮圖","Show a thumbnail"),ST("复制截图后，在屏幕右下角短暂预览","複製截圖後，在螢幕右下角短暫預覽","Briefly preview copied screenshots in the lower right"),c.preview,40);
     g = settings_group(pages[0],ST("隐私与安全","隱私權與安全性","Privacy & Security"),101,1);
@@ -374,13 +374,13 @@ static MyssSettingsWindowController *win_build_settings_controller(NSString *lan
     settings_row(g,0,ST("目标语言","目標語言","Translate into"),ST("自动模式在中文和英文间切换","自動模式在中文和英文間切換","Automatic switches between Chinese and English"),c.targetLanguage,134);
 
     NSArray *actions = @[ST("区域截图","區域截圖","Capture area"),ST("全屏截图","全螢幕截圖","Capture screen"),ST("长截图","長截圖","Scrolling capture"),ST("剪贴板贴图","剪貼簿貼圖","Pin clipboard"),ST("截图识字","截圖辨識","Recognize text"),ST("录制 MP4","錄製 MP4","Record MP4"),ST("划词翻译","劃詞翻譯","Translate selection"),ST("暂存架","暫存架","Shelf"),ST("延时截图","延時截圖","Delayed capture"),ST("截图翻译","截圖翻譯","Translate image"),ST("原地替换","原地替換","Replace selection")];
-    NSArray<NSNumber *> *keys=myss_saved_keys();
+    NSArray<NSNumber *> *keys=bloodsnap_saved_keys();
     NSMutableArray *buttons=[NSMutableArray array];
     g = settings_box(pages[3],NSMakeRect(30,12,490,328),12,NSColor.controlBackgroundColor).contentView;
     for (NSUInteger i=0; i<actions.count; i++) {
         CGFloat y = 295-29*i;
         settings_label(g,actions[i],NSMakeRect(16,y+5,300,19),13,NSFontWeightRegular,NSColor.labelColor);
-        MyssKeyButton *key=[[MyssKeyButton alloc] initWithFrame:NSMakeRect(342,y,136,27)];
+        BloodSnapKeyButton *key=[[BloodSnapKeyButton alloc] initWithFrame:NSMakeRect(342,y,136,27)];
         key.bezelStyle=NSBezelStyleRounded;
         key.binding=keys[i].unsignedIntValue;
         key.target=key; key.action=@selector(record:);
@@ -391,35 +391,35 @@ static MyssSettingsWindowController *win_build_settings_controller(NSString *lan
     c.keys=buttons;
     [pages[3] addSubview:win_make_button(ST("恢复默认","回復預設","Reset"),@"Reset shortcuts",@selector(resetKeys:),c,NSMakeRect(402,358,118,28))];
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
-    c.folder=[d stringForKey:@"MyssSaveDirectory"] ?: [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject.path;
+    c.folder=[d stringForKey:@"BloodSnapSaveDirectory"] ?: [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject.path;
     NSButton *folder=win_make_button(c.folder.lastPathComponent,@"Folder",@selector(chooseFolder:),c,NSMakeRect(0,0,140,26));
     folder.toolTip=c.folder;
     g=settings_group(pages[4],ST("翻译与公式识别","翻譯與公式辨識","Translation and formula recognition"),346,5);
     NSMutableArray *engines=[@[ST("Apple 离线","Apple 離線","Apple offline"),ST("自定义模型","自訂模型","Custom model"),ST("并排对照","並排對照","Compare both")] mutableCopy];
     BOOL hasProfiles=[cfg[@"translation_profiles"] isKindOfClass:NSArray.class] && [cfg[@"translation_profiles"] count];
     if (hasProfiles) [engines addObject:ST("配置文件服务","設定檔服務","Config profile")];
-    c.engine=settings_popup(engines,[d integerForKey:@"MySs.engine"]);
+    c.engine=settings_popup(engines,[d integerForKey:@"BloodSnap.engine"]);
     settings_row(g,0,ST("翻译服务","翻譯服務","Translator"),ST("自定义服务会收到待翻译文字","自訂服務會收到待翻譯文字","Custom services receive source text"),c.engine,178);
-    c.endpoint=[NSTextField textFieldWithString:[d stringForKey:@"MySs.endpoint"] ?: @""];
+    c.endpoint=[NSTextField textFieldWithString:[d stringForKey:@"BloodSnap.endpoint"] ?: @""];
     c.endpoint.placeholderString=@"https://…/v1/chat/completions";
     settings_row(g,1,ST("模型地址","模型位址","Model URL"),@"OpenAI API · Ollama",c.endpoint,284);
-    c.model=[NSTextField textFieldWithString:[d stringForKey:@"MySs.model"] ?: @""];
+    c.model=[NSTextField textFieldWithString:[d stringForKey:@"BloodSnap.model"] ?: @""];
     settings_row(g,2,ST("模型名称","模型名稱","Model"),ST("公式识别需视觉模型","公式辨識需視覺模型","Vision for formulas"),c.model,284);
     c.password=[[NSSecureTextField alloc] initWithFrame:NSMakeRect(0,0,220,24)];
     c.password.placeholderString=ST("留空保留现有密钥","留空保留現有金鑰","Leave blank to keep current key");
     settings_row(g,3,ST("API 密钥","API 金鑰","API key"),ST("仅存入系统钥匙串","僅存入系統鑰匙圈","Stored in Keychain"),c.password,284);
-    c.feed=[NSTextField textFieldWithString:[d stringForKey:@"MySs.releaseFeed"] ?: @""];
+    c.feed=[NSTextField textFieldWithString:[d stringForKey:@"BloodSnap.releaseFeed"] ?: @""];
     c.feed.placeholderString=@"https://…/releases/latest";
-    settings_row(g,4,ST("MySs 发布地址","MySs 發布位址","Release feed"),@"HTTPS · JSON",c.feed,284);
+    settings_row(g,4,ST("BloodSnap 发布地址","BloodSnap 發布位址","Release feed"),@"HTTPS · JSON",c.feed,284);
     g=settings_group(pages[5],ST("显示与操作","顯示與操作","Display and controls"),346,5);
-    c.appearance=settings_popup(@[ST("经典","經典","Classic"),ST("磨砂","磨砂","Frosted"),ST("液态玻璃","液態玻璃","Liquid Glass")],[d integerForKey:@"MySs.surface"]);
+    c.appearance=settings_popup(@[ST("经典","經典","Classic"),ST("磨砂","磨砂","Frosted"),ST("液态玻璃","液態玻璃","Liquid Glass")],[d integerForKey:@"BloodSnap.surface"]);
     settings_row(g,0,ST("窗口外观","視窗外觀","Appearance"),ST("重新打开窗口后应用","重新開啟視窗後套用","Applies to newly opened windows"),c.appearance,156);
-    c.position=settings_popup(@[ST("居中","置中","Center"),ST("记住位置","記住位置","Remember"),ST("跟随鼠标","跟隨滑鼠","Near cursor")],[d integerForKey:@"MySs.ocrPosition"]);
+    c.position=settings_popup(@[ST("居中","置中","Center"),ST("记住位置","記住位置","Remember"),ST("跟随鼠标","跟隨滑鼠","Near cursor")],[d integerForKey:@"BloodSnap.ocrPosition"]);
     settings_row(g,1,ST("识字窗口位置","辨識視窗位置","OCR window"),ST("识别后显示结果的位置","辨識後顯示結果的位置","Where results open"),c.position,156);
     settings_row(g,2,ST("快存目录","快存目錄","Quick save folder"),ST("截图时按 S 保存到这里","截圖時按 S 儲存到這裡","Press S while capturing"),folder,156);
-    c.bubble=settings_switch([d boolForKey:@"MySs.bubble"]);
+    c.bubble=settings_switch([d boolForKey:@"BloodSnap.bubble"]);
     settings_row(g,3,ST("划词动作条","劃詞動作列","Selection bar"),ST("需要辅助功能权限，忽略密码框","需要輔助使用權限，略過密碼欄","Needs Accessibility. Skips secure fields."),c.bubble,40);
-    c.actions=[d stringArrayForKey:@"MySs.actions"] ?: [@"1,2,3,4,5,6,7,8,9,10,11" componentsSeparatedByString:@","];
+    c.actions=[d stringArrayForKey:@"BloodSnap.actions"] ?: [@"1,2,3,4,5,6,7,8,9,10,11" componentsSeparatedByString:@","];
     NSButton *edit=win_make_button(ST("自定义…","自訂…","Customize…"),@"Actions",@selector(configureActions:),c,NSMakeRect(0,0,156,26));
     settings_row(g,4,ST("划词动作","劃詞動作","Selection actions"),ST("选择显示的动作并调整顺序","選擇顯示的動作並調整順序","Choose actions and their order"),edit,156);
     settings_box(w.contentView,NSMakeRect(190,60,550,0.5),0,NSColor.separatorColor);

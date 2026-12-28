@@ -1,6 +1,6 @@
 /// Unit tests for `scroll_advanced.blood` (ScrollLandmarks, ScrollSidePanels,
 /// ScrollFloatingOverlays, ScrollInsetPanel, ScrollLayoutGuides, ScrollContextStitcher, ReplayJudge).
-namespace myss_core
+namespace bloodsnap_core
 
 priv fn make_rich_scroll_page(width: u32, height: u32, with_left_sidebar: bool) -> PixelBuffer {
     let buf = pixel_buffer_blank(width, height, rgba(248u8, 248u8, 252u8, 255u8), 1.0)

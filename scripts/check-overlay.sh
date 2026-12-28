@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-work=$(mktemp -d "${TMPDIR:-/tmp}/myss-overlay-check.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-overlay-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 sources=(scripts/check-overlay.m)
 if [[ ${1:-} == --memory ]]; then
@@ -20,7 +20,7 @@ fi
 if [[ ${1:-} == --vision-memory ]]; then
   shift
   sources=(scripts/check-vision-memory.m mac/mac_overlay.m mac/mac_windows.m)
-  export MYSS_VISION_WORKER_BIN="${MYSS_VISION_WORKER_BIN:-$PWD/dist/MySs.app/Contents/MacOS/MySs}"
+  export BLOODSNAP_VISION_WORKER_BIN="${BLOODSNAP_VISION_WORKER_BIN:-$PWD/dist/BloodSnap.app/Contents/MacOS/BloodSnap}"
 elif [[ ${1:-} == --codes ]]; then
   shift
   sources=(scripts/check-codes.m mac/mac_overlay.m mac/mac_windows.m -framework CoreImage)
@@ -34,6 +34,6 @@ clang -Os -fobjc-arc -std=c23 -Wall -Wextra -I mac "${sources[@]}" mac/mac_{app,
   -framework ScreenCaptureKit -framework Security -framework ServiceManagement -framework UniformTypeIdentifiers \
   -framework VideoToolbox -framework Vision -framework WebKit -o "$work/check-overlay"
 if [[ ${sources[0]} == scripts/overlay-memory.m ]]; then
-  MYSS_MEMORY_STROKES=1 "$work/check-overlay"
+  BLOODSNAP_MEMORY_STROKES=1 "$work/check-overlay"
 fi
-MYSS_VISION_WORKER_BIN="${MYSS_VISION_WORKER_BIN:-$work/check-overlay}" "$work/check-overlay" "$@"
+BLOODSNAP_VISION_WORKER_BIN="${BLOODSNAP_VISION_WORKER_BIN:-$work/check-overlay}" "$work/check-overlay" "$@"

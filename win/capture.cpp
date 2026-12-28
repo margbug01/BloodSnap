@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <cwctype>
 
-namespace myss::win {
+namespace bloodsnap::win {
 namespace {
 struct GdiToken { ULONG_PTR value{}; GdiToken() { Gdiplus::GdiplusStartupInput i; Gdiplus::GdiplusStartup(&value,&i,nullptr); } ~GdiToken(){ if(value) Gdiplus::GdiplusShutdown(value); } };
 GdiToken& gdip() { static GdiToken token; return token; }
@@ -52,4 +52,4 @@ bool export_image(HBITMAP bitmap,const wchar_t* path,int quality) {
     Gdiplus::EncoderParameters params{}; ULONG q=(ULONG)std::clamp(quality,1,100); params.Count=1; params.Parameter[0]={Gdiplus::EncoderQuality,Gdiplus::EncoderParameterValueTypeLong,1,&q};
     std::wstring p(path); auto suffix=[&](const wchar_t* s){size_t n=wcslen(s);return p.size()>=n&&p.compare(p.size()-n,n,s)==0;}; bool jpg=suffix(L".jpg")||suffix(L".jpeg"); return image.Save(path,&id,jpg?&params:nullptr)==Gdiplus::Ok;
 }
-} // namespace myss::win
+} // namespace bloodsnap::win

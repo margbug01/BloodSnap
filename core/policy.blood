@@ -1,7 +1,7 @@
 /// Pure MSnip decision policies: AutoSnap, AutomaticCopy synthetic Cmd+C filter,
 /// ScrollInputActivity & ScrollAutoPilot state machine, OCRDefaultPresentation,
 /// HotKeySpec conflict analysis, and UpdateCheck SemVer parsing/comparison.
-namespace myss_core
+namespace bloodsnap_core
 
 // ============================================================================
 // 1. AutoSnapMode, AutoSnapStickyTrail & AutoSnapPolicy

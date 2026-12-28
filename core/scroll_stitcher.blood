@@ -1,7 +1,7 @@
 /// Pure Blood bidirectional scrolling screenshot stitcher, capture context-band planner,
 /// page canvas with value-semantics strip undo, sticky header/footer preservation,
 /// right-edge scrollbar repair, and 2px page-break gap tracking.
-namespace myss_core
+namespace bloodsnap_core
 
 pub const SCROLL_PAGE_BREAK_SEP_PX: u32 = 2
 pub const SCROLL_MAX_UNDO_STEPS: u64 = 16

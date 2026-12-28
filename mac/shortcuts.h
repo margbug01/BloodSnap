@@ -2,7 +2,7 @@
 #import <Carbon/Carbon.h>
 #import "ui_language.h"
 // Order follows Blood's hotkey IDs, starting at 1. Store a Carbon key and modifiers together.
-static NSString *myss_key_name(unsigned code) {
+static NSString *bloodsnap_key_name(unsigned code) {
     if (code>=50 || code==kVK_Return || code==kVK_Space || code==kVK_Tab) return nil;
     if (NSThread.isMainThread) {
         TISInputSourceRef src=TISCopyCurrentKeyboardLayoutInputSource();
@@ -21,19 +21,19 @@ static NSString *myss_key_name(unsigned code) {
     if (code >= 36 || letters[code]==' ') return nil;
     return [NSString stringWithFormat:@"%c",letters[code]];
 }
-static NSArray<NSNumber *> *myss_default_keys(void) {
+static NSArray<NSNumber *> *bloodsnap_default_keys(void) {
     return @[@(optionKey|kVK_ANSI_A),@(optionKey|shiftKey|kVK_ANSI_A),@(optionKey|kVK_ANSI_F),@(optionKey|kVK_ANSI_P),@(optionKey|kVK_ANSI_E),@(optionKey|kVK_ANSI_R),@(optionKey|kVK_ANSI_X),@(optionKey|kVK_ANSI_Q),@(optionKey|kVK_ANSI_W),@(optionKey|kVK_ANSI_D),@(optionKey|shiftKey|kVK_ANSI_X)];
 }
-static NSArray<NSNumber *> *myss_saved_keys(void) {
-    NSArray *saved=[NSUserDefaults.standardUserDefaults arrayForKey:@"MySs.hotkeys"];
-    if (saved.count!=myss_default_keys().count) return myss_default_keys();
-    for (NSNumber *n in saved) if (![n isKindOfClass:NSNumber.class] || !myss_key_name(n.unsignedIntValue&255) || !(n.unsignedIntValue&(controlKey|optionKey|cmdKey))) return myss_default_keys();
+static NSArray<NSNumber *> *bloodsnap_saved_keys(void) {
+    NSArray *saved=[NSUserDefaults.standardUserDefaults arrayForKey:@"BloodSnap.hotkeys"];
+    if (saved.count!=bloodsnap_default_keys().count) return bloodsnap_default_keys();
+    for (NSNumber *n in saved) if (![n isKindOfClass:NSNumber.class] || !bloodsnap_key_name(n.unsignedIntValue&255) || !(n.unsignedIntValue&(controlKey|optionKey|cmdKey))) return bloodsnap_default_keys();
     return saved;
 }
-static inline NSUInteger myss_modifiers(unsigned key) {
+static inline NSUInteger bloodsnap_modifiers(unsigned key) {
     return ((key&controlKey)?NSEventModifierFlagControl:0) | ((key&optionKey)?NSEventModifierFlagOption:0) | ((key&shiftKey)?NSEventModifierFlagShift:0) | ((key&cmdKey)?NSEventModifierFlagCommand:0);
 }
-static inline NSString *myss_shortcut_title(unsigned key) {
-    return [NSString stringWithFormat:@"%@%@%@%@  %@",key&controlKey?@"⌃":@"",key&optionKey?@"⌥":@"",key&shiftKey?@"⇧":@"",key&cmdKey?@"⌘":@"",myss_key_name(key&255)];
+static inline NSString *bloodsnap_shortcut_title(unsigned key) {
+    return [NSString stringWithFormat:@"%@%@%@%@  %@",key&controlKey?@"⌃":@"",key&optionKey?@"⌥":@"",key&shiftKey?@"⇧":@"",key&cmdKey?@"⌘":@"",bloodsnap_key_name(key&255)];
 }
-void myss_sync_menu_keys(void);
+void bloodsnap_sync_menu_keys(void);

@@ -1,7 +1,7 @@
 /// Pure geometry, Retina coordinate mapping, 8-handle resizing,
 /// magnetic window snapping, Display P3 -> sRGB color sampling, and
 /// lossless pixel buffer transforms.
-namespace myss_core
+namespace bloodsnap_core
 
 // ============================================================================
 // Rect Math & Retina Logical <-> Physical Conversions

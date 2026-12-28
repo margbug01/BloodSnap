@@ -1,8 +1,8 @@
-/// Pure Blood core library for MySs (MSnip Blood rewrite).
+/// Pure Blood core library for BloodSnap (MSnip Blood rewrite).
 /// Zero FFI and zero host capabilities by design so every algorithm,
 /// state machine, SIMD kernel, and wire codec is deterministic and testable.
 Package {
-    name: "myss_core"
+    name: "bloodsnap_core"
     version: "0.1.0"
     src: "."
     caps: []

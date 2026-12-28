@@ -14,7 +14,7 @@ enum { LS_MAX_ROWS = 65000, LS_MAX_WIDTH = 16384, LS_BAND = 16 };
 static int32_t ls_io_error(void) {
     int error = errno;
     [ls_exporter() ioError:error];
-    return MYSS_MAC_ERR_FAILED;
+    return BLOODSNAP_MAC_ERR_FAILED;
 }
 
 static bool ls_has_space(int fd, uint64_t bytes) {
@@ -28,14 +28,14 @@ static bool ls_has_space(int fd, uint64_t bytes) {
 static FILE *ls_up, *ls_down, *ls_history[16];
 static size_t ls_count;
 
-void myss_mac_longshot_store_close(void) {
+void bloodsnap_mac_longshot_store_close(void) {
     if (ls_up) fclose(ls_up);
     if (ls_down) fclose(ls_down);
     ls_up = ls_down = NULL;
     while (ls_count) fclose(ls_history[--ls_count]);
 }
 
-int32_t myss_mac_longshot_pressure(void) {
+int32_t bloodsnap_mac_longshot_pressure(void) {
     int level = 0;
     size_t size = sizeof(level);
     return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, NULL, 0) == 0 && level > 1;
@@ -53,13 +53,13 @@ static bool ls_write(int fd, const void *data, size_t n) {
     return true;
 }
 
-int32_t myss_mac_longshot_append(const uint8_t *strip, uint64_t bytes, const uint8_t *frame,
+int32_t bloodsnap_mac_longshot_append(const uint8_t *strip, uint64_t bytes, const uint8_t *frame,
                                  uint64_t frame_bytes, uint64_t keep, uint32_t width, int32_t top, int32_t horizontal) {
     size_t stride = (size_t)width * 4;
     size_t end = llabs(top);
     if (!strip || !frame || !stride || width > LS_MAX_WIDTH || !bytes || bytes % stride || bytes > end * stride || end > LS_MAX_ROWS ||
-        !frame_bytes || frame_bytes > MYSS_MAC_MAX_BUF_BYTES || !keep || keep > 16 || keep > ls_count + 1)
-        return MYSS_MAC_ERR_INVALID_ARG;
+        !frame_bytes || frame_bytes > BLOODSNAP_MAC_MAX_BUF_BYTES || !keep || keep > 16 || keep > ls_count + 1)
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     FILE **side = top < 0 ? &ls_up : &ls_down;
     if (!*side) *side = tmpfile();
     if (!*side) return ls_io_error();
@@ -71,7 +71,7 @@ int32_t myss_mac_longshot_append(const uint8_t *strip, uint64_t bytes, const uin
     size_t band = horizontal ? LS_BAND : width;
     size_t batch = MIN(rows, 1024 * 1024 / (band * 4));
     uint8_t *tile = malloc(band * 4 * batch);
-    if (!tile) return MYSS_MAC_ERR_FAILED;
+    if (!tile) return BLOODSNAP_MAC_ERR_FAILED;
     bool ok = true;
     for (size_t x = 0; ok && x < width; x += band) {
         size_t pitch = MIN(band, width - x) * 4;
@@ -101,21 +101,21 @@ int32_t myss_mac_longshot_append(const uint8_t *strip, uint64_t bytes, const uin
         memmove(ls_history, ls_history + 1, ls_count * sizeof(FILE *));
     }
     ls_history[ls_count++] = undo;
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-int32_t myss_mac_longshot_pop(uint8_t *frame, uint64_t bytes) {
-    if (!frame || !bytes || bytes > MYSS_MAC_MAX_BUF_BYTES || !ls_count) return MYSS_MAC_ERR_INVALID_ARG;
+int32_t bloodsnap_mac_longshot_pop(uint8_t *frame, uint64_t bytes) {
+    if (!frame || !bytes || bytes > BLOODSNAP_MAC_MAX_BUF_BYTES || !ls_count) return BLOODSNAP_MAC_ERR_INVALID_ARG;
     FILE *f = ls_history[ls_count - 1];
     struct stat st;
-    if (fstat(fileno(f), &st) || st.st_size != (off_t)bytes) return MYSS_MAC_ERR_FAILED;
+    if (fstat(fileno(f), &st) || st.st_size != (off_t)bytes) return BLOODSNAP_MAC_ERR_FAILED;
     void *mapped = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fileno(f), 0);
-    if (mapped == MAP_FAILED) return MYSS_MAC_ERR_FAILED;
+    if (mapped == MAP_FAILED) return BLOODSNAP_MAC_ERR_FAILED;
     memcpy(frame, mapped, bytes);
     munmap(mapped, bytes);
     fclose(f);
     --ls_count;
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
 typedef struct {
@@ -269,34 +269,34 @@ static bool ls_png(const LSSelection *s, double scale) {
     return ok;
 }
 
-int32_t myss_mac_longshot_render(const uint8_t *low, uint64_t low_bytes, const uint8_t *high,
+int32_t bloodsnap_mac_longshot_render(const uint8_t *low, uint64_t low_bytes, const uint8_t *high,
                                  uint64_t high_bytes, uint32_t width, uint32_t height, int32_t top,
                                  int32_t bottom, uint32_t before, uint32_t after, int32_t horizontal,
                                  double scale, int32_t action, const uint8_t *status, uint64_t status_len) {
     if (!low || !high || !width || !height || top > 0 || bottom < 0 || (uint64_t)before + after >= height ||
-        width > MYSS_MAC_MAX_BUF_BYTES / 4 / height || low_bytes != (size_t)width * height * 4 || high_bytes != low_bytes ||
-        !isfinite(scale) || scale <= 0 || scale > 100) return MYSS_MAC_ERR_INVALID_ARG;
+        width > BLOODSNAP_MAC_MAX_BUF_BYTES / 4 / height || low_bytes != (size_t)width * height * 4 || high_bytes != low_bytes ||
+        !isfinite(scale) || scale <= 0 || scale > 100) return BLOODSNAP_MAC_ERR_INVALID_ARG;
     uint64_t length = (int64_t)height + bottom - top - before - after;
-    if (width > LS_MAX_WIDTH || length + before + after > LS_MAX_ROWS) return MYSS_MAC_ERR_INVALID_ARG;
+    if (width > LS_MAX_WIDTH || length + before + after > LS_MAX_ROWS) return BLOODSNAP_MAC_ERR_INVALID_ARG;
     LSSelection s = {low, high, width, height, -(int64_t)top, bottom, before, length, horizontal != 0};
     if (action >= 0) {
         // Wait until capture stops before presenting the picker, so it cannot enter a frame.
-        if (ls_save_pending && ![ls_exporter() chooseFile]) return MYSS_MAC_ERR_FAILED;
-        return ls_png(&s, scale) ? MYSS_MAC_OK : ls_io_error();
+        if (ls_save_pending && ![ls_exporter() chooseFile]) return BLOODSNAP_MAC_ERR_FAILED;
+        return ls_png(&s, scale) ? BLOODSNAP_MAC_OK : ls_io_error();
     }
     uint32_t step = MAX((width + 511) / 512, (s.length + 599) / 600);
     uint32_t w = (width + step - 1) / step, h = (s.length + step - 1) / step;
     size_t bytes = (size_t)w * h * 4;
     uint8_t *pixels = malloc(bytes);
-    int32_t rc = MYSS_MAC_ERR_FAILED;
+    int32_t rc = BLOODSNAP_MAC_ERR_FAILED;
     if (pixels && ls_sample(&s, step, pixels))
-        rc = myss_mac_longshot_preview_update(pixels, bytes, horizontal ? h : w, horizontal ? w : h, status, status_len);
+        rc = bloodsnap_mac_longshot_preview_update(pixels, bytes, horizontal ? h : w, horizontal ? w : h, status, status_len);
     if (!g_ls_sampler) {
         // A failed append leaves only copy, save and stop available. Reclaim the
         // undo files before asking the user to make space for the export.
         while (ls_count) fclose(ls_history[--ls_count]);
         g_ls_preview.axis.enabled = NO;
-        g_ls_preview.hint.stringValue = myss_ui(@"已保留上次成功拼接的画面", @"已保留上次成功拼接的畫面", @"The last complete image is still available");
+        g_ls_preview.hint.stringValue = bloodsnap_ui(@"已保留上次成功拼接的画面", @"已保留上次成功拼接的畫面", @"The last complete image is still available");
     }
     g_ls_preview.undoButton.enabled = ls_count > 0;
     free(pixels);

@@ -1,11 +1,12 @@
-/* Screen recording subsystem for MySs (ARC only):
+/* Screen recording subsystem for BloodSnap (ARC only):
  * - SCStream + AVAssetWriter zero-copy H.264/AAC (60_000 timescale) + AVCaptureSession mic
  * - Seekable video source, streaming GIF export and deterministic SparseGIF encoder
  * - AVMutableComposition / AVMutableVideoComposition / AVAssetExportSession trim/crop/speed/MP4->GIF
  * - Click-through recording border HUD, countdown, control bar, RecordingTrimWindow (AVPlayerLayer)
- * - Crash-recovery directory helper (`~/Library/Application Support/MySs/Recovered Recordings`)
+ * - Crash-recovery directory helper (`~/Library/Application Support/BloodSnap/Recovered Recordings`)
  */
 #include "bridge.h"
+#import "legacy_storage.h"
 #import "ui_language.h"
 #include "bridge_recording.h"
 
@@ -35,7 +36,7 @@
 #endif
 
 static NSString *rec_copy_utf8(const uint8_t *ptr, uint64_t len) {
-    if (ptr == NULL || len == 0u || len > MYSS_MAC_MAX_TEXT_BYTES) {
+    if (ptr == NULL || len == 0u || len > BLOODSNAP_MAC_MAX_TEXT_BYTES) {
         return nil;
     }
     if (memchr(ptr, 0, (size_t)len) != NULL) {
@@ -49,19 +50,19 @@ static NSString *rec_copy_utf8(const uint8_t *ptr, uint64_t len) {
 static NSString *rec_recovered_directory_path(void) {
     NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
     NSString *base = paths.firstObject ?: NSTemporaryDirectory();
-    NSString *dir = [[base stringByAppendingPathComponent:@"MySs"] stringByAppendingPathComponent:@"Recovered Recordings"];
+    NSString *dir = bloodsnap_support_directory([NSURL fileURLWithPath:base isDirectory:YES], @"Recovered Recordings").path;
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     return dir;
 }
 
-int32_t myss_mac_rec_recovered_dir(uint64_t *out_token, uint64_t *out_len) {
+int32_t bloodsnap_mac_rec_recovered_dir(uint64_t *out_token, uint64_t *out_len) {
     @autoreleasepool {
         if (out_token == NULL || out_len == NULL) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         NSString *dir = rec_recovered_directory_path();
         NSData *utf8 = [dir dataUsingEncoding:NSUTF8StringEncoding];
-        return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
     }
 }
 
@@ -70,9 +71,9 @@ int32_t myss_mac_rec_recovered_dir(uint64_t *out_token, uint64_t *out_len) {
 typedef struct {
     uint32_t slots[512];
     int count;
-} myss_palette_table_t;
+} bloodsnap_palette_table_t;
 
-static bool myss_palette_insert(myss_palette_table_t *t, uint32_t color) {
+static bool bloodsnap_palette_insert(bloodsnap_palette_table_t *t, uint32_t color) {
     uint32_t idx = ((color * 2654435761u) >> 23u) & 511u;
     for (;;) {
         uint32_t ex = t->slots[idx];
@@ -87,11 +88,11 @@ static bool myss_palette_insert(myss_palette_table_t *t, uint32_t color) {
     }
 }
 
-static bool myss_sparse_gif_accepts(
+static bool bloodsnap_sparse_gif_accepts(
     const uint8_t *rgba,
     uint32_t width,
     int rx, int ry, int rw, int rh,
-    myss_palette_table_t *pal
+    bloodsnap_palette_table_t *pal
 ) {
     uint32_t last = 0u;
     bool hasLast = false;
@@ -102,7 +103,7 @@ static bool myss_sparse_gif_accepts(
             uint32_t c;
             memcpy(&c, rgba + off, 4u);
             if (hasLast && c == last) continue;
-            if (!myss_palette_insert(pal, c)) return false;
+            if (!bloodsnap_palette_insert(pal, c)) return false;
             last = c;
             hasLast = true;
         }
@@ -110,7 +111,7 @@ static bool myss_sparse_gif_accepts(
     return true;
 }
 
-static CGRect myss_sparse_gif_diff(
+static CGRect bloodsnap_sparse_gif_diff(
     const uint8_t *curr,
     const uint8_t *prev,
     uint32_t w,
@@ -146,18 +147,18 @@ static CGRect myss_sparse_gif_diff(
     return CGRectMake(left, top, right - left + 1, bottom - top + 1);
 }
 
-static size_t myss_gif_table_bytes(uint8_t flags) {
+static size_t bloodsnap_gif_table_bytes(uint8_t flags) {
     return (flags & 0x80u) == 0u ? 0u : (size_t)(3u << ((flags & 7u) + 1u));
 }
 
 /* Binary-patches ImageIO GIF89a output in place: sets Image Descriptor (x,y)
  * and Graphic Control Extension disposal=1 (keep canvas) for SparseGIF frames. */
-static bool myss_gif_patch_positions(NSMutableData *data, const CGRect *regions, size_t regionCount) {
+static bool bloodsnap_gif_patch_positions(NSMutableData *data, const CGRect *regions, size_t regionCount) {
     size_t count = data.length;
     if (count < 13u) return false;
     uint8_t *b = (uint8_t *)data.mutableBytes;
     if (b[0] != 0x47u || b[1] != 0x49u || b[2] != 0x46u) return false; /* "GIF" */
-    size_t offset = 13u + myss_gif_table_bytes(b[10]);
+    size_t offset = 13u + bloodsnap_gif_table_bytes(b[10]);
     size_t frameIdx = 0u;
     ssize_t ctrlOffset = -1;
 
@@ -196,7 +197,7 @@ static bool myss_gif_patch_positions(NSMutableData *data, const CGRect *regions,
             b[ctrlOffset] = (uint8_t)((b[ctrlOffset] & ~0x1Cu) | 0x04u); /* disposal = 1 */
             frameIdx += 1u;
             ctrlOffset = -1;
-            offset += 11u + myss_gif_table_bytes(b[offset + 9u]);
+            offset += 11u + bloodsnap_gif_table_bytes(b[offset + 9u]);
         } else {
             return false;
         }
@@ -209,7 +210,7 @@ static bool myss_gif_patch_positions(NSMutableData *data, const CGRect *regions,
     return false;
 }
 
-static CGImageRef myss_make_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
+static CGImageRef bloodsnap_make_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
     size_t total = (size_t)w * (size_t)h * 4u;
     NSData *d = [NSData dataWithBytes:rgba length:total];
     CGDataProviderRef prov = CGDataProviderCreateWithCFData((__bridge CFDataRef)d);
@@ -226,7 +227,7 @@ static CGImageRef myss_make_cgimage_from_rgba(const uint8_t *rgba, uint32_t w, u
 }
 
 /* Encodes RGBA frames using SparseGIF when <=255 opaque colors, otherwise full-frame ImageIO GIF. */
-static NSData *myss_encode_gif_from_frames(
+static NSData *bloodsnap_encode_gif_from_frames(
     const uint8_t *frames_rgba,
     uint32_t width,
     uint32_t height,
@@ -260,7 +261,7 @@ static NSData *myss_encode_gif_from_frames(
     );
     if (sparseDest != NULL) {
         CGImageDestinationSetProperties(sparseDest, (__bridge CFDictionaryRef)gifFileProps);
-        myss_palette_table_t pal;
+        bloodsnap_palette_table_t pal;
         memset(&pal, 0, sizeof(pal));
         CGRect *regions = (CGRect *)calloc((size_t)frame_count, sizeof(CGRect));
         bool sparseOk = (regions != NULL);
@@ -270,12 +271,12 @@ static NSData *myss_encode_gif_from_frames(
                 const uint8_t *cur = frames_rgba + (size_t)i * frameBytes;
                 CGRect r = (i == 0u)
                     ? CGRectMake(0, 0, width, height)
-                    : myss_sparse_gif_diff(cur, frames_rgba + (size_t)(i - 1u) * frameBytes, width, height);
-                if (!myss_sparse_gif_accepts(cur, width, (int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height, &pal)) {
+                    : bloodsnap_sparse_gif_diff(cur, frames_rgba + (size_t)(i - 1u) * frameBytes, width, height);
+                if (!bloodsnap_sparse_gif_accepts(cur, width, (int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height, &pal)) {
                     sparseOk = false;
                     break;
                 }
-                CGImageRef full = myss_make_cgimage_from_rgba(cur, width, height);
+                CGImageRef full = bloodsnap_make_cgimage_from_rgba(cur, width, height);
                 CGImageRef patch = (full != NULL) ? CGImageCreateWithImageInRect(full, r) : NULL;
                 if (full != NULL) CGImageRelease(full);
                 if (patch == NULL) {
@@ -288,7 +289,7 @@ static NSData *myss_encode_gif_from_frames(
             }
         }
         if (sparseOk && CGImageDestinationFinalize(sparseDest)) {
-            if (myss_gif_patch_positions(sparseOut, regions, (size_t)frame_count)) {
+            if (bloodsnap_gif_patch_positions(sparseOut, regions, (size_t)frame_count)) {
                 free(regions);
                 CFRelease(sparseDest);
                 return sparseOut;
@@ -311,7 +312,7 @@ static NSData *myss_encode_gif_from_frames(
     for (uint32_t i = 0; i < frame_count; i++) {
         @autoreleasepool {
             const uint8_t *cur = frames_rgba + (size_t)i * frameBytes;
-            CGImageRef img = myss_make_cgimage_from_rgba(cur, width, height);
+            CGImageRef img = bloodsnap_make_cgimage_from_rgba(cur, width, height);
             if (img != NULL) {
                 CGImageDestinationAddImage(fullDest, img, (__bridge CFDictionaryRef)frameProps);
                 CGImageRelease(img);
@@ -323,7 +324,7 @@ static NSData *myss_encode_gif_from_frames(
     return ok ? fullOut : nil;
 }
 
-int32_t myss_mac_rec_encode_sparse_gif(
+int32_t bloodsnap_mac_rec_encode_sparse_gif(
     const uint8_t *frames_rgba,
     uint64_t frames_len,
     uint32_t width,
@@ -335,24 +336,24 @@ int32_t myss_mac_rec_encode_sparse_gif(
 ) {
     @autoreleasepool {
         if (frames_rgba == NULL || out_token == NULL || out_len == NULL || width == 0u || height == 0u || frame_count == 0u) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         uint64_t expected = (uint64_t)width * (uint64_t)height * 4u * (uint64_t)frame_count;
-        if (expected > MYSS_MAC_MAX_BUF_BYTES || frames_len < expected) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+        if (expected > BLOODSNAP_MAC_MAX_BUF_BYTES || frames_len < expected) {
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         double delaySec = (delay_cs < 2u) ? 0.02 : ((double)delay_cs / 100.0);
-        NSData *gif = myss_encode_gif_from_frames(frames_rgba, width, height, frame_count, delaySec);
+        NSData *gif = bloodsnap_encode_gif_from_frames(frames_rgba, width, height, frame_count, delaySec);
         if (gif == nil || gif.length == 0) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        return myss_mac_buf_store_bytes(gif.bytes, (uint64_t)gif.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(gif.bytes, (uint64_t)gif.length, out_token, out_len);
     }
 }
 
 /* ---- Headless H.264 MP4 Encoder (`AVAssetWriter`, `60_000` timescale) ---- */
 
-static CVPixelBufferRef myss_alloc_bgra_pixelbuffer(CVPixelBufferPoolRef pool, const uint8_t *rgba, uint32_t w, uint32_t h) {
+static CVPixelBufferRef bloodsnap_alloc_bgra_pixelbuffer(CVPixelBufferPoolRef pool, const uint8_t *rgba, uint32_t w, uint32_t h) {
     CVPixelBufferRef pb = NULL;
     CVReturn cr = (pool != NULL)
         ? CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb)
@@ -381,7 +382,7 @@ static CVPixelBufferRef myss_alloc_bgra_pixelbuffer(CVPixelBufferPoolRef pool, c
     return pb;
 }
 
-int32_t myss_mac_rec_encode_mp4_frames(
+int32_t bloodsnap_mac_rec_encode_mp4_frames(
     const uint8_t *frames_rgba,
     uint64_t frames_len,
     uint32_t width,
@@ -394,13 +395,13 @@ int32_t myss_mac_rec_encode_mp4_frames(
     @autoreleasepool {
         NSString *path = rec_copy_utf8(out_path, out_path_len);
         if (frames_rgba == NULL || path == nil || width < 16u || height < 16u || frame_count == 0u) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         uint32_t evenW = width & ~1u;
         uint32_t evenH = height & ~1u;
         uint64_t expected = (uint64_t)width * (uint64_t)height * 4u * (uint64_t)frame_count;
-        if (expected > MYSS_MAC_MAX_BUF_BYTES || frames_len < expected || evenW < 16u || evenH < 16u) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+        if (expected > BLOODSNAP_MAC_MAX_BUF_BYTES || frames_len < expected || evenW < 16u || evenH < 16u) {
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
 
         NSURL *url = [NSURL fileURLWithPath:path];
@@ -409,7 +410,7 @@ int32_t myss_mac_rec_encode_mp4_frames(
         NSError *err = nil;
         AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&err];
         if (writer == nil || err != nil) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         uint32_t clampedFps = (fps < 1u) ? 30u : ((fps > 120u) ? 120u : fps);
@@ -435,11 +436,11 @@ int32_t myss_mac_rec_encode_mp4_frames(
             assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input
                                        sourcePixelBufferAttributes:bufAttrs];
         if (![writer canAddInput:input]) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         [writer addInput:input];
         if (![writer startWriting]) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         [writer startSessionAtSourceTime:kCMTimeZero];
 
@@ -453,20 +454,20 @@ int32_t myss_mac_rec_encode_mp4_frames(
             }
             if (!input.isReadyForMoreMediaData) {
                 [writer cancelWriting];
-                return MYSS_MAC_ERR_TIMEOUT;
+                return BLOODSNAP_MAC_ERR_TIMEOUT;
             }
             const uint8_t *cur = frames_rgba + (size_t)i * frameBytes;
-            CVPixelBufferRef pb = myss_alloc_bgra_pixelbuffer(adaptor.pixelBufferPool, cur, evenW, evenH);
+            CVPixelBufferRef pb = bloodsnap_alloc_bgra_pixelbuffer(adaptor.pixelBufferPool, cur, evenW, evenH);
             if (pb == NULL) {
                 [writer cancelWriting];
-                return MYSS_MAC_ERR_FAILED;
+                return BLOODSNAP_MAC_ERR_FAILED;
             }
             CMTime pts = CMTimeMake((int64_t)i * stepTicks, 60000);
             BOOL ok = [adaptor appendPixelBuffer:pb withPresentationTime:pts];
             CVPixelBufferRelease(pb);
             if (!ok) {
                 [writer cancelWriting];
-                return MYSS_MAC_ERR_FAILED;
+                return BLOODSNAP_MAC_ERR_FAILED;
             }
         }
 
@@ -477,9 +478,9 @@ int32_t myss_mac_rec_encode_mp4_frames(
         }];
         if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
             [writer cancelWriting];
-            return MYSS_MAC_ERR_TIMEOUT;
+            return BLOODSNAP_MAC_ERR_TIMEOUT;
         }
-        return (writer.status == AVAssetWriterStatusCompleted) ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+        return (writer.status == AVAssetWriterStatusCompleted) ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
     }
 }
 
@@ -499,7 +500,7 @@ static BOOL rec_write_gif_frame(FILE *file, CGImageRef frame, uint16_t delay, BO
     uint8_t *bytes = data.mutableBytes;
     size_t n = data.length - 1;
     if (memcmp(bytes,"GIF",3) || bytes[n] != 0x3b) return NO;
-    size_t palette = myss_gif_table_bytes(bytes[10]);
+    size_t palette = bloodsnap_gif_table_bytes(bytes[10]);
     size_t offset = 13 + palette;
     while (offset < n && bytes[offset] == 0x21) {
         offset += 2;
@@ -555,16 +556,16 @@ static int32_t rec_export(NSURL *srcURL, NSURL *dstURL,
             }];
         }];
         if (dispatch_semaphore_wait(loadSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
-            return MYSS_MAC_ERR_TIMEOUT;
+            return BLOODSNAP_MAC_ERR_TIMEOUT;
         }
         double durSec = CMTimeGetSeconds(totalDur);
         if (!isfinite(durSec) || durSec <= 0.0 || videoTracks.count == 0) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         double s0 = trim_start_sec;
         double s1 = trim_end_sec == 0 ? durSec : MIN(trim_end_sec, durSec);
-        if (!isfinite(s0) || !isfinite(trim_end_sec) || s0 < 0 || s0 >= s1) return MYSS_MAC_ERR_INVALID_ARG;
+        if (!isfinite(s0) || !isfinite(trim_end_sec) || s0 < 0 || s0 >= s1) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         double sp = (speed_mult >= 0.25 && speed_mult <= 4.0) ? speed_mult : 1.0;
 
         /* Stream frames directly to the file instead of retaining the decoded movie. */
@@ -575,9 +576,9 @@ static int32_t rec_export(NSURL *srcURL, NSURL *dstURL,
             gen.requestedTimeToleranceAfter = kCMTimeZero;
             double span = s1 - s0;
             uint32_t count = MAX(1, MIN(240, llround(span * 12 / sp)));
-            if (span * 100 / (sp * count) > UINT16_MAX) return MYSS_MAC_ERR_INVALID_ARG;
+            if (span * 100 / (sp * count) > UINT16_MAX) return BLOODSNAP_MAC_ERR_INVALID_ARG;
             FILE *gif = fopen(dstURL.fileSystemRepresentation, "wbx");
-            if (!gif) return MYSS_MAC_ERR_FAILED;
+            if (!gif) return BLOODSNAP_MAC_ERR_FAILED;
             BOOL ok = YES;
             for (uint32_t i = 0; i < count; i++) @autoreleasepool {
                 CMTime t = CMTimeMakeWithSeconds(s0 + span * i / count, 60000);
@@ -608,7 +609,7 @@ static int32_t rec_export(NSURL *srcURL, NSURL *dstURL,
             }
             if (ok) ok = fputc(0x3b, gif) != EOF;
             if (fclose(gif)) ok = NO;
-            return ok ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+            return ok ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
         }
 
         /* MP4 trim/speed/crop composition */
@@ -617,14 +618,14 @@ static int32_t rec_export(NSURL *srcURL, NSURL *dstURL,
         AVMutableCompositionTrack *vComp = [comp addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
         NSError *insErr = nil;
         if (![vComp insertTimeRange:range ofTrack:videoTracks.firstObject atTime:kCMTimeZero error:&insErr]) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         NSMutableArray *mixInputs = [NSMutableArray array];
         for (AVAssetTrack *at in audioTracks) {
             CMTimeRange portion = CMTimeRangeGetIntersection(range, at.timeRange);
             if (!CMTIMERANGE_IS_VALID(portion) || CMTIMERANGE_IS_EMPTY(portion)) continue;
             AVMutableCompositionTrack *aComp = [comp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
-            if (![aComp insertTimeRange:portion ofTrack:at atTime:CMTimeSubtract(portion.start, range.start) error:NULL]) return MYSS_MAC_ERR_FAILED;
+            if (![aComp insertTimeRange:portion ofTrack:at atTime:CMTimeSubtract(portion.start, range.start) error:NULL]) return BLOODSNAP_MAC_ERR_FAILED;
             AVMutableAudioMixInputParameters *input = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:aComp];
             [input setVolume:1 atTime:kCMTimeZero];
             [mixInputs addObject:input];
@@ -637,7 +638,7 @@ static int32_t rec_export(NSURL *srcURL, NSURL *dstURL,
         bool needsReencode = (fabs(sp - 1.0) > 0.01) || (crop_w > 0 && crop_h > 0) || (audioTracks.count > 1);
         NSString *preset = needsReencode ? AVAssetExportPresetHighestQuality : AVAssetExportPresetPassthrough;
         AVAssetExportSession *session = [[AVAssetExportSession alloc] initWithAsset:comp presetName:preset];
-        if (session == nil) return MYSS_MAC_ERR_FAILED;
+        if (session == nil) return BLOODSNAP_MAC_ERR_FAILED;
         if (mixInputs.count > 1) {
             AVMutableAudioMix *mix = AVMutableAudioMix.audioMix;
             mix.inputParameters = mixInputs;
@@ -668,34 +669,34 @@ static int32_t rec_export(NSURL *srcURL, NSURL *dstURL,
         while (dispatch_semaphore_wait(expSem, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC))) {
             if (session.progress <= progress) {
                 [session cancelExport];
-                return MYSS_MAC_ERR_TIMEOUT;
+                return BLOODSNAP_MAC_ERR_TIMEOUT;
             }
             progress = session.progress;
         }
-        return (session.status == AVAssetExportSessionStatusCompleted) ? MYSS_MAC_OK : MYSS_MAC_ERR_FAILED;
+        return (session.status == AVAssetExportSessionStatusCompleted) ? BLOODSNAP_MAC_OK : BLOODSNAP_MAC_ERR_FAILED;
     }
 }
 
 static BOOL rec_editor_visible(void);
 
-int32_t myss_mac_rec_export_clip(const uint8_t *src, uint64_t srcLen, const uint8_t *dst, uint64_t dstLen,
+int32_t bloodsnap_mac_rec_export_clip(const uint8_t *src, uint64_t srcLen, const uint8_t *dst, uint64_t dstLen,
                                  double start, double end, double speed, int32_t x, int32_t y, int32_t w, int32_t h, int32_t gif) {
     @autoreleasepool {
         NSString *source = rec_copy_utf8(src, srcLen), *target = rec_copy_utf8(dst, dstLen);
         NSString *ext = gif ? @"gif" : @"mp4";
         if (!source || ![target.pathExtension.lowercaseString isEqual:ext] ||
-            [source.stringByResolvingSymlinksInPath isEqual:target.stringByResolvingSymlinksInPath]) return MYSS_MAC_ERR_INVALID_ARG;
+            [source.stringByResolvingSymlinksInPath isEqual:target.stringByResolvingSymlinksInPath]) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         NSURL *out = [NSURL fileURLWithPath:target];
-        NSString *name = [NSString stringWithFormat:@".myss-%@.%@", NSUUID.UUID.UUIDString, ext];
+        NSString *name = [NSString stringWithFormat:@".bloodsnap-%@.%@", NSUUID.UUID.UUIDString, ext];
         NSURL *temp = [out.URLByDeletingLastPathComponent URLByAppendingPathComponent:name];
         int32_t (^encode)(void) = ^{
             return rec_export([NSURL fileURLWithPath:source], temp, start, end, speed, x, y, w, h, gif);
         };
-        __block int32_t result = MYSS_MAC_ERR_FAILED;
+        __block int32_t result = BLOODSNAP_MAC_ERR_FAILED;
         if (NSThread.isMainThread && rec_editor_visible()) {
             NSPanel *progress = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,320,60)
                 styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
-            progress.title = myss_ui(@"正在导出", @"正在輸出", @"Exporting");
+            progress.title = bloodsnap_ui(@"正在导出", @"正在輸出", @"Exporting");
             NSProgressIndicator *indicator = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20,20,280,20)];
             indicator.indeterminate = YES;
             [progress.contentView addSubview:indicator];
@@ -711,8 +712,8 @@ int32_t myss_mac_rec_export_clip(const uint8_t *src, uint64_t srcLen, const uint
             [NSApp runModalForWindow:progress];
             [progress orderOut:nil];
         } else result = encode();
-        if (result == MYSS_MAC_OK && rename(temp.fileSystemRepresentation, out.fileSystemRepresentation)) result = MYSS_MAC_ERR_FAILED;
-        if (result != MYSS_MAC_OK) [NSFileManager.defaultManager removeItemAtURL:temp error:NULL];
+        if (result == BLOODSNAP_MAC_OK && rename(temp.fileSystemRepresentation, out.fileSystemRepresentation)) result = BLOODSNAP_MAC_ERR_FAILED;
+        if (result != BLOODSNAP_MAC_OK) [NSFileManager.defaultManager removeItemAtURL:temp error:NULL];
         return result;
     }
 }
@@ -721,7 +722,7 @@ int32_t myss_mac_rec_export_clip(const uint8_t *src, uint64_t srcLen, const uint
 
 static void rec_notice(NSString *message) {
     NSData *body = [message dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_show_toast((const uint8_t *)"MySs", 4, body.bytes, body.length, 6000);
+    bloodsnap_mac_show_toast(BLOODSNAP_TOAST_TITLE(""), body.bytes, body.length, 6000);
 }
 
 static BOOL rec_low_space(NSString *path) {
@@ -731,15 +732,15 @@ static BOOL rec_low_space(NSString *path) {
 
 static BOOL rec_is_active(NSString *path);
 
-void myss_mac_rec_recover(void) {
+void bloodsnap_mac_rec_recover(void) {
     NSOpenPanel *panel = NSOpenPanel.openPanel;
     panel.directoryURL = [NSURL fileURLWithPath:rec_recovered_directory_path()];
     panel.allowedContentTypes = @[UTTypeMPEG4Movie];
-    panel.prompt = myss_ui(@"打开剪辑", @"打開剪輯", @"Open in editor");
+    panel.prompt = bloodsnap_ui(@"打开剪辑", @"打開剪輯", @"Open in editor");
     if ([panel runModal] != NSModalResponseOK) return;
     NSData *path = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
-    if (rec_is_active(panel.URL.path) || myss_mac_rec_trim_show(path.bytes, path.length) != MYSS_MAC_OK)
-        rec_notice(myss_ui(@"录屏尚未完成或没有可恢复的片段", @"錄影尚未完成或沒有可恢復的片段", @"Recording is active or no complete fragments could be recovered"));
+    if (rec_is_active(panel.URL.path) || bloodsnap_mac_rec_trim_show(path.bytes, path.length) != BLOODSNAP_MAC_OK)
+        rec_notice(bloodsnap_ui(@"录屏尚未完成或没有可恢复的片段", @"錄影尚未完成或沒有可恢復的片段", @"Recording is active or no complete fragments could be recovered"));
 }
 
 
@@ -747,7 +748,7 @@ static NSArray<SCWindow *> *rec_excluded_windows(NSArray<SCWindow *> *windows);
 static void rec_hud_started(BOOL mic);
 static void rec_hud_paused(BOOL paused);
 
-@interface MyssLiveRecorder : NSObject <SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate> {
+@interface BloodSnapLiveRecorder : NSObject <SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate> {
 @public
     pthread_mutex_t _mu;
     bool _isGif;
@@ -774,14 +775,14 @@ static void rec_hud_paused(BOOL paused);
 - (void)requestStop:(NSString *)reason;
 @end
 
-@implementation MyssLiveRecorder
+@implementation BloodSnapLiveRecorder
 
 - (instancetype)init {
     self = [super init];
     if (self != nil) {
         pthread_mutex_init(&_mu, NULL);
         _lastVideoTicks = -1;
-        _queue = dispatch_queue_create("local.myss.recording.queue", DISPATCH_QUEUE_SERIAL);
+        _queue = dispatch_queue_create("local.bloodsnap.recording.queue", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -811,7 +812,7 @@ static void rec_hud_paused(BOOL paused);
     pthread_mutex_unlock(&_mu);
     if (request) {
         rec_notice(reason);
-        myss_mac_event_push(MYSS_EVENT_REC_STOP, 0, 0, 0, 0, 0, 0);
+        bloodsnap_mac_event_push(BLOODSNAP_EVENT_REC_STOP, 0, 0, 0, 0, 0, 0);
     }
 }
 
@@ -897,27 +898,27 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     (void)stream;
     (void)error;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self requestStop:myss_ui(@"屏幕采集中断，正在保存已录片段", @"螢幕擷取中斷，正在儲存已錄片段", @"Capture interrupted. Saving recorded footage.")];
+        [self requestStop:bloodsnap_ui(@"屏幕采集中断，正在保存已录片段", @"螢幕擷取中斷，正在儲存已錄片段", @"Capture interrupted. Saving recorded footage.")];
     });
 }
 
 @end
 
-static MyssLiveRecorder *g_recorder = nil;
+static BloodSnapLiveRecorder *g_recorder = nil;
 static BOOL rec_is_active(NSString *path) { return [path isEqual:g_recorder.outputPath]; }
 
-int32_t myss_mac_rec_mic_enabled(void) {
-    return [NSUserDefaults.standardUserDefaults boolForKey:@"MySs.mic"];
+int32_t bloodsnap_mac_rec_mic_enabled(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"BloodSnap.mic"];
 }
 
-void myss_mac_rec_cancel_live(void) {
-    MyssLiveRecorder *rec = g_recorder;
+void bloodsnap_mac_rec_cancel_live(void) {
+    BloodSnapLiveRecorder *rec = g_recorder;
     g_recorder = nil;
     [rec stopInputs];
     if (rec.writer.status == AVAssetWriterStatusWriting) [rec.writer cancelWriting];
 }
 
-static BOOL rec_open_writer(MyssLiveRecorder *rec, uint32_t width, uint32_t height, BOOL system, BOOL mic) {
+static BOOL rec_open_writer(BloodSnapLiveRecorder *rec, uint32_t width, uint32_t height, BOOL system, BOOL mic) {
     NSURL *url = [NSURL fileURLWithPath:rec.outputPath];
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:NULL];
     if (!writer) return NO;
@@ -957,7 +958,7 @@ static BOOL rec_open_writer(MyssLiveRecorder *rec, uint32_t width, uint32_t heig
     return YES;
 }
 
-int32_t myss_mac_rec_start_live(
+int32_t bloodsnap_mac_rec_start_live(
     uint32_t display_id,
     double x,
     double y,
@@ -972,17 +973,17 @@ int32_t myss_mac_rec_start_live(
 ) {
     @autoreleasepool {
         NSString *path = rec_copy_utf8(out_path, out_path_len);
-        if (g_recorder || !path || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w < 32.0 || h < 32.0) return MYSS_MAC_ERR_INVALID_ARG;
+        if (g_recorder || !path || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w < 32.0 || h < 32.0) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         if (is_gif) capture_mic = capture_sys_audio = 0;
-        capture_sys_audio = capture_sys_audio && [NSUserDefaults.standardUserDefaults boolForKey:@"MySs.systemAudio"];
+        capture_sys_audio = capture_sys_audio && [NSUserDefaults.standardUserDefaults boolForKey:@"BloodSnap.systemAudio"];
         if (rec_low_space(path)) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                rec_notice(myss_ui(@"磁盘空间不足，请至少腾出 128 MB", @"磁碟空間不足，請至少騰出 128 MB", @"Low disk space. Free at least 128 MB before recording."));
+                rec_notice(bloodsnap_ui(@"磁盘空间不足，请至少腾出 128 MB", @"磁碟空間不足，請至少騰出 128 MB", @"Low disk space. Free at least 128 MB before recording."));
             });
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        if (capture_mic && [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return MYSS_MAC_ERR_NO_PERMISSION;
-        if (!CGPreflightScreenCaptureAccess()) return MYSS_MAC_ERR_NO_PERMISSION;
+        if (capture_mic && [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return BLOODSNAP_MAC_ERR_NO_PERMISSION;
+        if (!CGPreflightScreenCaptureAccess()) return BLOODSNAP_MAC_ERR_NO_PERMISSION;
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block SCShareableContent *shareable = nil;
@@ -994,7 +995,7 @@ int32_t myss_mac_rec_start_live(
             dispatch_semaphore_signal(sem);
         }];
         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0 || shareable.displays.count == 0) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         SCDisplay *disp = shareable.displays.firstObject;
         if (display_id != 0u) {
@@ -1003,7 +1004,7 @@ int32_t myss_mac_rec_start_live(
             }
         }
 
-        if (display_id && disp.displayID != display_id) return MYSS_MAC_ERR_FAILED;
+        if (display_id && disp.displayID != display_id) return BLOODSNAP_MAC_ERR_FAILED;
         CGRect screen = CGDisplayBounds(disp.displayID);
         double scale = CGDisplayPixelsWide(disp.displayID) / MAX(1.0, screen.size.width);
         for (NSScreen *s in NSScreen.screens) {
@@ -1012,20 +1013,20 @@ int32_t myss_mac_rec_start_live(
         if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
             path = [[path.stringByDeletingPathExtension stringByAppendingFormat:@"-%@",NSUUID.UUID.UUIDString] stringByAppendingPathExtension:path.pathExtension];
         }
-        if (w * scale > 16384 || h * scale > 16384) return MYSS_MAC_ERR_INVALID_ARG;
+        if (w * scale > 16384 || h * scale > 16384) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         NSArray *exclude = rec_excluded_windows(shareable.windows);
-        if (!exclude) return MYSS_MAC_ERR_FAILED;
+        if (!exclude) return BLOODSNAP_MAC_ERR_FAILED;
         uint32_t pxW = ((uint32_t)llround(w * scale)) & ~1u;
         uint32_t pxH = ((uint32_t)llround(h * scale)) & ~1u;
         if (pxW < 32u) pxW = 32u;
         if (pxH < 32u) pxH = 32u;
 
-        MyssLiveRecorder *rec = [[MyssLiveRecorder alloc] init];
+        BloodSnapLiveRecorder *rec = [[BloodSnapLiveRecorder alloc] init];
         rec->_isGif = (is_gif != 0);
         rec->_fps = (fps < 5u) ? (is_gif ? 15u : 30u) : ((fps > 120u) ? 120u : fps);
         rec.outputPath = path;
 
-        if (!rec_open_writer(rec, pxW, pxH, capture_sys_audio, capture_mic)) return MYSS_MAC_ERR_FAILED;
+        if (!rec_open_writer(rec, pxW, pxH, capture_sys_audio, capture_mic)) return BLOODSNAP_MAC_ERR_FAILED;
 
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:disp excludingWindows:exclude];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
@@ -1046,8 +1047,8 @@ int32_t myss_mac_rec_start_live(
         g_recorder = rec;
         if (![stream addStreamOutput:rec type:SCStreamOutputTypeScreen sampleHandlerQueue:rec.queue error:&outErr] ||
             (cfg.capturesAudio && ![stream addStreamOutput:rec type:SCStreamOutputTypeAudio sampleHandlerQueue:rec.queue error:&outErr])) {
-            myss_mac_rec_cancel_live();
-            return MYSS_MAC_ERR_FAILED;
+            bloodsnap_mac_rec_cancel_live();
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         if (!rec->_isGif && capture_mic != 0) {
@@ -1065,8 +1066,8 @@ int32_t myss_mac_rec_start_live(
                 }
             }
             if (!rec.micSession.running) {
-                myss_mac_rec_cancel_live();
-                return MYSS_MAC_ERR_FAILED;
+                bloodsnap_mac_rec_cancel_live();
+                return BLOODSNAP_MAC_ERR_FAILED;
             }
         }
 
@@ -1077,17 +1078,17 @@ int32_t myss_mac_rec_start_live(
             dispatch_semaphore_signal(startSem);
         }];
         if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0 || sErr != nil) {
-            myss_mac_rec_cancel_live();
-            return MYSS_MAC_ERR_FAILED;
+            bloodsnap_mac_rec_cancel_live();
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         rec_hud_started(capture_mic != 0);
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
 static int32_t rec_toggle_at(double now) {
-    MyssLiveRecorder *rec = g_recorder;
-    if (rec == nil) return MYSS_MAC_ERR_NOT_FOUND;
+    BloodSnapLiveRecorder *rec = g_recorder;
+    if (rec == nil) return BLOODSNAP_MAC_ERR_NOT_FOUND;
     pthread_mutex_lock(&rec->_mu);
     if (!rec->_paused) rec->_pauseTime = now;
     else {
@@ -1101,11 +1102,11 @@ static int32_t rec_toggle_at(double now) {
     return paused;
 }
 
-int32_t myss_mac_rec_pause_toggle(void) {
+int32_t bloodsnap_mac_rec_pause_toggle(void) {
     return rec_toggle_at(CACurrentMediaTime());
 }
 
-int32_t myss_mac_rec_stop_live(
+int32_t bloodsnap_mac_rec_stop_live(
     uint32_t *out_frames,
     double *out_duration_sec,
     uint64_t *out_token,
@@ -1113,16 +1114,16 @@ int32_t myss_mac_rec_stop_live(
 ) {
     @autoreleasepool {
         if (out_frames == NULL || out_duration_sec == NULL || out_token == NULL || out_len == NULL) {
-            return MYSS_MAC_ERR_INVALID_ARG;
+            return BLOODSNAP_MAC_ERR_INVALID_ARG;
         }
         *out_frames = 0u;
         *out_duration_sec = 0.0;
         *out_token = 0u;
         *out_len = 0u;
 
-        MyssLiveRecorder *rec = g_recorder;
+        BloodSnapLiveRecorder *rec = g_recorder;
         g_recorder = nil;
-        if (rec == nil) return MYSS_MAC_ERR_NOT_FOUND;
+        if (rec == nil) return BLOODSNAP_MAC_ERR_NOT_FOUND;
 
         double stop = CACurrentMediaTime();
         [rec stopInputs];
@@ -1131,13 +1132,13 @@ int32_t myss_mac_rec_stop_live(
         NSString *finalPath = rec.outputPath;
         if (rec.writer.status != AVAssetWriterStatusWriting) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                rec_notice(myss_ui(@"录制写入失败，请从“恢复录屏”检查已写入片段", @"錄影寫入失敗，請從「恢復錄影」檢查已寫入片段", @"Writing failed. Check Recover Recordings for saved fragments."));
+                rec_notice(bloodsnap_ui(@"录制写入失败，请从“恢复录屏”检查已写入片段", @"錄影寫入失敗，請從「恢復錄影」檢查已寫入片段", @"Writing failed. Check Recover Recordings for saved fragments."));
             });
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         if (!frames) {
             [rec.writer cancelWriting];
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
         {
             [rec.writer endSessionAtSourceTime:CMTimeMakeWithSeconds(dur, 60000)];
@@ -1148,23 +1149,23 @@ int32_t myss_mac_rec_stop_live(
             [rec.writer finishWritingWithCompletionHandler:^{
                 dispatch_semaphore_signal(finSem);
             }];
-            if (dispatch_semaphore_wait(finSem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return MYSS_MAC_ERR_TIMEOUT;
-            if (rec.writer.status != AVAssetWriterStatusCompleted) return MYSS_MAC_ERR_FAILED;
+            if (dispatch_semaphore_wait(finSem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return BLOODSNAP_MAC_ERR_TIMEOUT;
+            if (rec.writer.status != AVAssetWriterStatusCompleted) return BLOODSNAP_MAC_ERR_FAILED;
         }
 
         *out_frames = frames;
         *out_duration_sec = dur;
         NSData *utf8 = [finalPath dataUsingEncoding:NSUTF8StringEncoding];
-        return myss_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
+        return bloodsnap_mac_buf_store_bytes(utf8.bytes, (uint64_t)utf8.length, out_token, out_len);
     }
 }
 
 /* ---- Click-Through Recording Frame HUD & Trim Preview Window (AVPlayerLayer) ---- */
 
-@interface MyssRecBorderView : NSView
+@interface BloodSnapRecBorderView : NSView
 @end
 
-@implementation MyssRecBorderView
+@implementation BloodSnapRecBorderView
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     [[NSColor clearColor] setFill];
@@ -1178,9 +1179,9 @@ int32_t myss_mac_rec_stop_live(
 
 #import "recording_ink.h"
 
-@interface MyssRecHudController : NSObject
+@interface BloodSnapRecHudController : NSObject
 @property (nonatomic, strong) NSWindow *inkWin;
-@property (nonatomic, strong) MyssRecordingInk *ink;
+@property (nonatomic, strong) BloodSnapRecordingInk *ink;
 @property (nonatomic, strong) NSPopUpButton *micPicker;
 @property (nonatomic, strong) NSButton *pause;
 @property (nonatomic, strong) NSTimer *clock;
@@ -1189,7 +1190,7 @@ int32_t myss_mac_rec_stop_live(
 @property (nonatomic, strong) NSTextField *timerLabel;
 @end
 
-@implementation MyssRecHudController
+@implementation BloodSnapRecHudController
 - (void)selectMic:(NSPopUpButton *)picker {
     AVCaptureSession *session = g_recorder.micSession;
     AVCaptureDeviceInput *previous = (id)session.inputs.firstObject;
@@ -1203,15 +1204,15 @@ int32_t myss_mac_rec_stop_live(
     [session commitConfiguration];
     if (!ok) {
         [picker selectItemAtIndex:[picker indexOfItemWithRepresentedObject:previous.device.uniqueID]];
-        rec_notice(myss_ui(@"无法切换麦克风", @"無法切換麥克風", @"Cannot switch microphones"));
+        rec_notice(bloodsnap_ui(@"无法切换麦克风", @"無法切換麥克風", @"Cannot switch microphones"));
     }
 }
-- (void)onPause:(id)sender { (void)sender; myss_mac_event_push(MYSS_EVENT_REC_PAUSE_TOGGLE, 0, 0, 0, 0, 0, 0); }
-- (void)onStop:(id)sender  { (void)sender; myss_mac_event_push(MYSS_EVENT_REC_STOP, 0, 0, 0, 0, 0, 0); }
-- (void)onCancel:(id)sender { (void)sender; myss_mac_event_push(MYSS_EVENT_REC_CANCEL, 0, 0, 0, 0, 0, 0); }
+- (void)onPause:(id)sender { (void)sender; bloodsnap_mac_event_push(BLOODSNAP_EVENT_REC_PAUSE_TOGGLE, 0, 0, 0, 0, 0, 0); }
+- (void)onStop:(id)sender  { (void)sender; bloodsnap_mac_event_push(BLOODSNAP_EVENT_REC_STOP, 0, 0, 0, 0, 0, 0); }
+- (void)onCancel:(id)sender { (void)sender; bloodsnap_mac_event_push(BLOODSNAP_EVENT_REC_CANCEL, 0, 0, 0, 0, 0, 0); }
 @end
 
-static MyssRecHudController *g_rec_hud = nil;
+static BloodSnapRecHudController *g_rec_hud = nil;
 
 static NSArray<SCWindow *> *rec_excluded_windows(NSArray<SCWindow *> *windows) {
     if (!g_rec_hud) return @[];
@@ -1225,10 +1226,10 @@ static NSArray<SCWindow *> *rec_excluded_windows(NSArray<SCWindow *> *windows) {
 
 static void rec_hud_started(BOOL mic) {
     if (!g_rec_hud) return;
-    if (g_recorder.sysAudioInput) g_rec_hud.barPanel.title = myss_ui(@"录屏 · 系统声音", @"錄影 · 系統聲音", @"Recording · System audio");
+    if (g_recorder.sysAudioInput) g_rec_hud.barPanel.title = bloodsnap_ui(@"录屏 · 系统声音", @"錄影 · 系統聲音", @"Recording · System audio");
     if (mic) {
         NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(298,6,176,26) pullsDown:NO];
-        picker.accessibilityLabel = myss_ui(@"麦克风", @"麥克風", @"Microphone");
+        picker.accessibilityLabel = bloodsnap_ui(@"麦克风", @"麥克風", @"Microphone");
         picker.target = g_rec_hud;
         picker.action = @selector(selectMic:);
         AVCaptureDeviceInput *current = (id)g_recorder.micSession.inputs.firstObject;
@@ -1246,7 +1247,7 @@ static void rec_hud_started(BOOL mic) {
     }
     __block double nextCheck = 0;
     g_rec_hud.clock = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
-        MyssLiveRecorder *rec = g_recorder;
+        BloodSnapLiveRecorder *rec = g_recorder;
         if (!rec) { [timer invalidate]; return; }
         pthread_mutex_lock(&rec->_mu);
         int seconds = rec->_startTime ? (int)((rec->_paused ? rec->_pauseTime : CACurrentMediaTime()) - rec->_startTime) : 0;
@@ -1254,28 +1255,28 @@ static void rec_hud_started(BOOL mic) {
         g_rec_hud.timerLabel.stringValue = [NSString stringWithFormat:@"%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60];
         if (CACurrentMediaTime() < nextCheck) return;
         nextCheck = CACurrentMediaTime() + 2;
-        if (rec_low_space(rec.outputPath)) [rec requestStop:myss_ui(@"磁盘空间不足，已停止录屏并尝试保存", @"磁碟空間不足，已停止錄影並嘗試儲存", @"Low disk space. Stopping and saving recording.")];
-        else if (rec.writer.status == AVAssetWriterStatusFailed) [rec requestStop:myss_ui(@"无法继续写入录屏", @"無法繼續寫入錄影", @"Recording could not be written")];
+        if (rec_low_space(rec.outputPath)) [rec requestStop:bloodsnap_ui(@"磁盘空间不足，已停止录屏并尝试保存", @"磁碟空間不足，已停止錄影並嘗試儲存", @"Low disk space. Stopping and saving recording.")];
+        else if (rec.writer.status == AVAssetWriterStatusFailed) [rec requestStop:bloodsnap_ui(@"无法继续写入录屏", @"無法繼續寫入錄影", @"Recording could not be written")];
         else if (rec.micSession && (!rec.micSession.running || ![(AVCaptureDeviceInput *)rec.micSession.inputs.firstObject device].connected))
-            [rec requestStop:myss_ui(@"麦克风已断开，正在保存录屏", @"麥克風已斷開，正在儲存錄影", @"Microphone disconnected. Saving recording.")];
+            [rec requestStop:bloodsnap_ui(@"麦克风已断开，正在保存录屏", @"麥克風已斷開，正在儲存錄影", @"Microphone disconnected. Saving recording.")];
     }];
 }
 
 static void rec_hud_paused(BOOL paused) {
-    g_rec_hud.pause.title = paused ? myss_ui(@"继续", @"繼續", @"Resume") : myss_ui(@"暂停", @"暫停", @"Pause");
+    g_rec_hud.pause.title = paused ? bloodsnap_ui(@"继续", @"繼續", @"Resume") : bloodsnap_ui(@"暂停", @"暫停", @"Pause");
     g_rec_hud.pause.image = [NSImage imageWithSystemSymbolName:paused ? @"play.fill" : @"pause.fill" accessibilityDescription:nil];
     g_rec_hud.timerLabel.textColor = paused ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
 }
 
-int32_t myss_mac_rec_hud_show(double x, double y, double w, double h, uint32_t countdown_sec) {
+int32_t bloodsnap_mac_rec_hud_show(double x, double y, double w, double h, uint32_t countdown_sec) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
-        myss_mac_rec_hud_close();
+        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
+        bloodsnap_mac_rec_hud_close();
 
         CGFloat screenH = CGRectGetHeight(CGDisplayBounds(CGMainDisplayID()));
         CGFloat cocoaY = screenH - (CGFloat)(y + h);
 
-        MyssRecHudController *ctrl = [[MyssRecHudController alloc] init];
+        BloodSnapRecHudController *ctrl = [[BloodSnapRecHudController alloc] init];
         NSWindow *border = [[NSWindow alloc] initWithContentRect:NSMakeRect((CGFloat)x - 3.0, cocoaY - 3.0, (CGFloat)w + 6.0, (CGFloat)h + 6.0)
                                                        styleMask:NSWindowStyleMaskBorderless
                                                          backing:NSBackingStoreBuffered
@@ -1285,7 +1286,7 @@ int32_t myss_mac_rec_hud_show(double x, double y, double w, double h, uint32_t c
         border.backgroundColor = [NSColor clearColor];
         border.ignoresMouseEvents = YES;
         border.level = NSFloatingWindowLevel;
-        border.contentView = [[MyssRecBorderView alloc] initWithFrame:NSMakeRect(0, 0, (CGFloat)w + 6.0, (CGFloat)h + 6.0)];
+        border.contentView = [[BloodSnapRecBorderView alloc] initWithFrame:NSMakeRect(0, 0, (CGFloat)w + 6.0, (CGFloat)h + 6.0)];
 
         NSWindow *inkWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(x, cocoaY, w, h)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
@@ -1296,13 +1297,13 @@ int32_t myss_mac_rec_hud_show(double x, double y, double w, double h, uint32_t c
         inkWin.releasedWhenClosed = NO;
         inkWin.level = NSFloatingWindowLevel;
         ctrl.inkWin = inkWin;
-        ctrl.ink = [[MyssRecordingInk alloc] initWithFrame:NSMakeRect(0,0,w,h)];
+        ctrl.ink = [[BloodSnapRecordingInk alloc] initWithFrame:NSMakeRect(0,0,w,h)];
         inkWin.contentView = ctrl.ink;
         NSPanel *bar = [[NSPanel alloc] initWithContentRect:NSMakeRect(x, cocoaY - 106, 484, 74)
                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskNonactivatingPanel)
                                                     backing:NSBackingStoreBuffered
                                                       defer:NO];
-        bar.title = myss_ui(@"正在录屏", @"正在錄影", @"Recording");
+        bar.title = bloodsnap_ui(@"正在录屏", @"正在錄影", @"Recording");
         bar.level = NSFloatingWindowLevel + 1;
         bar.hidesOnDeactivate = NO;
         bar.releasedWhenClosed = NO;
@@ -1327,21 +1328,21 @@ int32_t myss_mac_rec_hud_show(double x, double y, double w, double h, uint32_t c
 
         NSButton *pauseBtn = [[NSButton alloc] initWithFrame:NSMakeRect(82, 6, 90, 26)];
         ctrl.pause = pauseBtn;
-        pauseBtn.title = myss_ui(@"暂停", @"暫停", @"Pause");
+        pauseBtn.title = bloodsnap_ui(@"暂停", @"暫停", @"Pause");
         pauseBtn.bezelStyle = NSBezelStyleRounded;
         pauseBtn.target = ctrl;
         pauseBtn.action = @selector(onPause:);
         [cv addSubview:pauseBtn];
 
         NSButton *stopBtn = [[NSButton alloc] initWithFrame:NSMakeRect(174, 6, 76, 26)];
-        stopBtn.title = myss_ui(@"完成", @"完成", @"Finish");
+        stopBtn.title = bloodsnap_ui(@"完成", @"完成", @"Finish");
         stopBtn.bezelStyle = NSBezelStyleRounded;
         stopBtn.target = ctrl;
         stopBtn.action = @selector(onStop:);
         [cv addSubview:stopBtn];
 
         NSButton *cancelBtn = [[NSButton alloc] initWithFrame:NSMakeRect(252, 6, 42, 26)];
-        cancelBtn.title = myss_ui(@"取消", @"取消", @"Cancel");
+        cancelBtn.title = bloodsnap_ui(@"取消", @"取消", @"Cancel");
         cancelBtn.bezelStyle = NSBezelStyleRounded;
         cancelBtn.target = ctrl;
         cancelBtn.action = @selector(onCancel:);
@@ -1355,30 +1356,30 @@ int32_t myss_mac_rec_hud_show(double x, double y, double w, double h, uint32_t c
         [cv addSubview:cancelBtn];
 
         NSPopUpButton *tools = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(8,40,138,28) pullsDown:NO];
-        [tools addItemsWithTitles:@[myss_ui(@"操作屏幕",@"操作螢幕",@"Interact"), myss_ui(@"画笔",@"畫筆",@"Pen"),
-            myss_ui(@"荧光笔",@"螢光筆",@"Highlighter"), myss_ui(@"箭头",@"箭頭",@"Arrow"),
-            myss_ui(@"矩形",@"矩形",@"Rectangle"), myss_ui(@"椭圆",@"橢圓",@"Ellipse"),
-            myss_ui(@"序号",@"序號",@"Step"), myss_ui(@"文字",@"文字",@"Text"), myss_ui(@"聚光灯",@"聚光燈",@"Spotlight")]];
+        [tools addItemsWithTitles:@[bloodsnap_ui(@"操作屏幕",@"操作螢幕",@"Interact"), bloodsnap_ui(@"画笔",@"畫筆",@"Pen"),
+            bloodsnap_ui(@"荧光笔",@"螢光筆",@"Highlighter"), bloodsnap_ui(@"箭头",@"箭頭",@"Arrow"),
+            bloodsnap_ui(@"矩形",@"矩形",@"Rectangle"), bloodsnap_ui(@"椭圆",@"橢圓",@"Ellipse"),
+            bloodsnap_ui(@"序号",@"序號",@"Step"), bloodsnap_ui(@"文字",@"文字",@"Text"), bloodsnap_ui(@"聚光灯",@"聚光燈",@"Spotlight")]];
         NSArray *symbols = @[@"cursorarrow", @"pencil", @"highlighter", @"arrow.up.right", @"rectangle", @"oval", @"1.circle", @"textformat", @"flashlight.on.fill"];
         for (NSInteger i = 0; i < tools.numberOfItems; i++)
             [tools itemAtIndex:i].image = [NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:nil];
         tools.target = ctrl.ink;
         tools.action = @selector(choose:);
         [cv addSubview:tools];
-        ctrl.ink.fade = [NSButton checkboxWithTitle:myss_ui(@"渐隐 2.6 秒", @"漸隱 2.6 秒", @"Fade 2.6 s") target:nil action:nil];
+        ctrl.ink.fade = [NSButton checkboxWithTitle:bloodsnap_ui(@"渐隐 2.6 秒", @"漸隱 2.6 秒", @"Fade 2.6 s") target:nil action:nil];
         ctrl.ink.fade.frame = NSMakeRect(152,42,118,24);
         [cv addSubview:ctrl.ink.fade];
-        NSButton *undo = [NSButton buttonWithTitle:myss_ui(@"撤销", @"復原", @"Undo") target:ctrl.ink action:@selector(undo:)];
+        NSButton *undo = [NSButton buttonWithTitle:bloodsnap_ui(@"撤销", @"復原", @"Undo") target:ctrl.ink action:@selector(undo:)];
         undo.frame = NSMakeRect(272,40,94,26);
         [cv addSubview:undo];
-        NSButton *clear = [NSButton buttonWithTitle:myss_ui(@"清空", @"清空", @"Clear") target:ctrl.ink action:@selector(clear:)];
+        NSButton *clear = [NSButton buttonWithTitle:bloodsnap_ui(@"清空", @"清空", @"Clear") target:ctrl.ink action:@selector(clear:)];
         clear.frame = NSMakeRect(370,40,104,26);
         undo.image = [NSImage imageWithSystemSymbolName:@"arrow.uturn.backward" accessibilityDescription:nil];
         clear.image = [NSImage imageWithSystemSymbolName:@"eraser" accessibilityDescription:nil];
         undo.imagePosition = clear.imagePosition = NSImageLeading;
         [cv addSubview:clear];
         ctrl.ink.text = [NSTextField textFieldWithString:@""];
-        ctrl.ink.text.placeholderString = myss_ui(@"输入文字再点击画面", @"輸入文字再點擊畫面", @"Type, then click video");
+        ctrl.ink.text.placeholderString = bloodsnap_ui(@"输入文字再点击画面", @"輸入文字再點擊畫面", @"Type, then click video");
         ctrl.ink.text.frame = NSMakeRect(298,8,176,24);
         ctrl.ink.text.hidden = YES;
         [cv addSubview:ctrl.ink.text];
@@ -1389,13 +1390,13 @@ int32_t myss_mac_rec_hud_show(double x, double y, double w, double h, uint32_t c
         [border orderFrontRegardless];
         [inkWin orderFrontRegardless];
         [bar orderFrontRegardless];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_rec_hud_close(void) {
+void bloodsnap_mac_rec_hud_close(void) {
     @autoreleasepool {
-        MyssRecHudController *ctrl = g_rec_hud;
+        BloodSnapRecHudController *ctrl = g_rec_hud;
         g_rec_hud = nil;
         if (ctrl != nil) {
             [ctrl.clock invalidate];
@@ -1409,7 +1410,7 @@ void myss_mac_rec_hud_close(void) {
     }
 }
 
-@interface MyssTrimWindowController : NSObject <NSWindowDelegate>
+@interface BloodSnapTrimWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, strong) NSSlider *startSlider;
@@ -1423,10 +1424,10 @@ void myss_mac_rec_hud_close(void) {
 @property (nonatomic, strong) NSPopUpButton *speed;
 @end
 
-static MyssTrimWindowController *g_trim_ctrl = nil;
+static BloodSnapTrimWindowController *g_trim_ctrl = nil;
 static BOOL rec_editor_visible(void) { return g_trim_ctrl.window.visible; }
 
-@implementation MyssTrimWindowController
+@implementation BloodSnapTrimWindowController
 - (void)stopPreview {
     [_player pause];
     if (_playbackObserver) [_player removeTimeObserver:_playbackObserver];
@@ -1487,41 +1488,41 @@ static BOOL rec_editor_visible(void) { return g_trim_ctrl.window.visible; }
     int64_t sMs = (int64_t)llround(self.startSlider.doubleValue * 1000.0);
     int64_t eMs = (int64_t)llround(self.endSlider.doubleValue * 1000.0);
     NSData *p = [self.mediaPath dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_event_push_bytes(MYSS_EVENT_REC_TRIM_EXPORT, sMs, eMs, 0, _speed.selectedItem.tag, (const uint8_t *)p.bytes, (uint64_t)p.length);
+    bloodsnap_mac_event_push_bytes(BLOODSNAP_EVENT_REC_TRIM_EXPORT, sMs, eMs, 0, _speed.selectedItem.tag, (const uint8_t *)p.bytes, (uint64_t)p.length);
 }
 - (void)onExportGIF:(id)sender {
     (void)sender;
     int64_t sMs = (int64_t)llround(self.startSlider.doubleValue * 1000.0);
     int64_t eMs = (int64_t)llround(self.endSlider.doubleValue * 1000.0);
     NSData *p = [self.mediaPath dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_event_push_bytes(MYSS_EVENT_REC_TRIM_EXPORT, sMs, eMs, 1, _speed.selectedItem.tag, (const uint8_t *)p.bytes, (uint64_t)p.length);
+    bloodsnap_mac_event_push_bytes(BLOODSNAP_EVENT_REC_TRIM_EXPORT, sMs, eMs, 1, _speed.selectedItem.tag, (const uint8_t *)p.bytes, (uint64_t)p.length);
 }
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     _window.delegate = nil;
     [self stopPreview];
     if (g_trim_ctrl == self) g_trim_ctrl = nil;
-    myss_mac_event_push(MYSS_EVENT_REC_TRIM_CLOSED, 0, 0, 0, 0, 0, 0);
+    bloodsnap_mac_event_push(BLOODSNAP_EVENT_REC_TRIM_CLOSED, 0, 0, 0, 0, 0, 0);
 }
 @end
 
-int32_t myss_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_len) {
+int32_t bloodsnap_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_len) {
     @autoreleasepool {
-        if (NSApp == nil) return MYSS_MAC_ERR_NO_APP;
+        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
         NSString *path = rec_copy_utf8(media_path, media_path_len);
-        if (path == nil) return MYSS_MAC_ERR_INVALID_ARG;
+        if (path == nil) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:@{AVURLAssetPreferPreciseDurationAndTimingKey:@YES}];
         double duration = CMTimeGetSeconds(asset.duration);
-        if (!isfinite(duration) || duration < 0.001) return MYSS_MAC_ERR_FAILED;
-        myss_mac_rec_trim_close();
+        if (!isfinite(duration) || duration < 0.001) return BLOODSNAP_MAC_ERR_FAILED;
+        bloodsnap_mac_rec_trim_close();
 
-        MyssTrimWindowController *ctrl = [[MyssTrimWindowController alloc] init];
+        BloodSnapTrimWindowController *ctrl = [[BloodSnapTrimWindowController alloc] init];
         ctrl.mediaPath = path;
         NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(240, 200, 640, 496)
                                                     styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
-        win.title = myss_ui(@"剪辑和导出", @"剪輯與輸出", @"Trim and export");
+        win.title = bloodsnap_ui(@"剪辑和导出", @"剪輯與輸出", @"Trim and export");
         win.contentMinSize = NSMakeSize(640,496);
         win.releasedWhenClosed = NO;
         win.delegate = ctrl;
@@ -1543,13 +1544,13 @@ int32_t myss_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_le
 
         NSSlider *sSlider = [NSSlider sliderWithValue:0.0 minValue:0.0 maxValue:duration target:ctrl action:@selector(updateRange:)];
         sSlider.frame = NSMakeRect(16, 72, 290, 22);
-        sSlider.accessibilityLabel = myss_ui(@"起点（秒）", @"起點（秒）", @"Start in seconds");
+        sSlider.accessibilityLabel = bloodsnap_ui(@"起点（秒）", @"起點（秒）", @"Start in seconds");
         sSlider.toolTip = sSlider.accessibilityLabel;
         [cv addSubview:sSlider];
 
         NSSlider *eSlider = [NSSlider sliderWithValue:duration minValue:0.0 maxValue:duration target:ctrl action:@selector(updateRange:)];
         eSlider.frame = NSMakeRect(334, 72, 290, 22);
-        eSlider.accessibilityLabel = myss_ui(@"终点（秒）", @"終點（秒）", @"End in seconds");
+        eSlider.accessibilityLabel = bloodsnap_ui(@"终点（秒）", @"終點（秒）", @"End in seconds");
         eSlider.toolTip = eSlider.accessibilityLabel;
         [cv addSubview:eSlider];
 
@@ -1557,7 +1558,7 @@ int32_t myss_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_le
         ctrl.timeline.frame = NSMakeRect(16,130,608,22);
         ctrl.timeline.autoresizingMask = NSViewWidthSizable;
         ctrl.timeline.trackFillColor = NSColor.systemBlueColor;
-        ctrl.timeline.accessibilityLabel = myss_ui(@"预览时间", @"預覽時間", @"Preview time");
+        ctrl.timeline.accessibilityLabel = bloodsnap_ui(@"预览时间", @"預覽時間", @"Preview time");
         [cv addSubview:ctrl.timeline];
         for (NSSlider *slider in @[sSlider,eSlider]) {
             NSTextField *label = [NSTextField labelWithString:slider.accessibilityLabel];
@@ -1590,7 +1591,7 @@ int32_t myss_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_le
         NSButton *playBtn = [[NSButton alloc] initWithFrame:NSMakeRect(16, 20, 50, 30)];
         ctrl.playButton = playBtn;
         playBtn.imagePosition = NSImageOnly;
-        playBtn.title = myss_ui(@"播放 / 暂停", @"播放 / 暫停", @"Play / Pause");
+        playBtn.title = bloodsnap_ui(@"播放 / 暂停", @"播放 / 暫停", @"Play / Pause");
         playBtn.toolTip = playBtn.title;
         playBtn.keyEquivalent = @" ";
         playBtn.font = [NSFont systemFontOfSize:12];
@@ -1600,7 +1601,7 @@ int32_t myss_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_le
         [cv addSubview:playBtn];
 
         NSButton *mp4Btn = [[NSButton alloc] initWithFrame:NSMakeRect(408, 20, 104, 30)];
-        mp4Btn.title = myss_ui(@"导出 MP4", @"輸出 MP4", @"Export MP4");
+        mp4Btn.title = bloodsnap_ui(@"导出 MP4", @"輸出 MP4", @"Export MP4");
         mp4Btn.bezelStyle = NSBezelStyleRounded;
         mp4Btn.autoresizingMask = NSViewMinXMargin;
         mp4Btn.target = ctrl;
@@ -1608,7 +1609,7 @@ int32_t myss_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_le
         [cv addSubview:mp4Btn];
 
         NSButton *gifBtn = [[NSButton alloc] initWithFrame:NSMakeRect(520, 20, 104, 30)];
-        gifBtn.title = myss_ui(@"导出 GIF", @"輸出 GIF", @"Export GIF");
+        gifBtn.title = bloodsnap_ui(@"导出 GIF", @"輸出 GIF", @"Export GIF");
         gifBtn.bezelStyle = NSBezelStyleRounded;
         gifBtn.autoresizingMask = NSViewMinXMargin;
         gifBtn.target = ctrl;
@@ -1623,34 +1624,34 @@ int32_t myss_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_le
         [ctrl.speed selectItemWithTag:100];
         ctrl.speed.target = ctrl;
         ctrl.speed.action = @selector(changeSpeed:);
-        ctrl.speed.accessibilityLabel = myss_ui(@"播放和导出速度", @"播放與輸出速度", @"Playback and export speed");
+        ctrl.speed.accessibilityLabel = bloodsnap_ui(@"播放和导出速度", @"播放與輸出速度", @"Playback and export speed");
         [cv addSubview:ctrl.speed];
         ctrl.rangeLabel = [NSTextField labelWithString:@""];
         ctrl.rangeLabel.frame = NSMakeRect(158,24,243,20);
         ctrl.rangeLabel.autoresizingMask = NSViewWidthSizable;
         ctrl.rangeLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
         [cv addSubview:ctrl.rangeLabel];
-        if ([path.lastPathComponent hasPrefix:@"MySs-GIF-"]) gifBtn.keyEquivalent = @"\r";
+        if ([path.lastPathComponent hasPrefix:@"BloodSnap-GIF-"] || [path.lastPathComponent hasPrefix:@"MySs-GIF-"]) gifBtn.keyEquivalent = @"\r";
         else mp4Btn.keyEquivalent = @"\r";
         ctrl.window = win;
         ctrl.player = player;
         ctrl.startSlider = sSlider;
         ctrl.endSlider = eSlider;
         [ctrl updateRange:sSlider];
-        __weak MyssTrimWindowController *weak = ctrl;
+        __weak BloodSnapTrimWindowController *weak = ctrl;
         ctrl.playbackObserver = [player addPeriodicTimeObserverForInterval:CMTimeMake(1,15) queue:dispatch_get_main_queue() usingBlock:^(CMTime time) {
             if (CMTIME_IS_NUMERIC(time)) [weak updateTime:CMTimeGetSeconds(time)];
         }];
         g_trim_ctrl = ctrl;
         [win center];
         [win makeKeyAndOrderFront:nil];
-        return MYSS_MAC_OK;
+        return BLOODSNAP_MAC_OK;
     }
 }
 
-void myss_mac_rec_trim_close(void) {
+void bloodsnap_mac_rec_trim_close(void) {
     @autoreleasepool {
-        MyssTrimWindowController *ctrl = g_trim_ctrl;
+        BloodSnapTrimWindowController *ctrl = g_trim_ctrl;
         g_trim_ctrl = nil;
         if (ctrl != nil) {
             [ctrl stopPreview];

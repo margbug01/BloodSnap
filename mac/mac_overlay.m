@@ -1,11 +1,11 @@
 /* macOS Fullscreen GPU Layer-Backed Screenshot Overlay & Single-CGImage Pin Window
- * for MySs (ARC only).
+ * for BloodSnap (ARC only).
  *
  * Overlay (120/144 FPS zero-lag GPU architecture):
  * - Opaque borderless fullscreen NSPanel at CGShieldingWindowLevel with colorSpace
  *   matched to the backdrop CGImageRef (zero per-commit ColorSync conversion) and
  *   latency-critical NSProcessInfo activity token.
- * - Zero full-screen -drawRect: — MyssOverlayView is a pure CALayer container:
+ * - Zero full-screen -drawRect: — BloodSnapOverlayView is a pure CALayer container:
  *     * _backdropLayer: opaque CALayer bound directly to CGImageRef once on open
  *       (no full-screen RGBA copy retained in RAM)
  *     * 4 solid GPU dim veil CALayers framing selection or hovered auto-snap in O(1)
@@ -20,11 +20,11 @@
  *       hover tooltip pill (zh-Hans / zh-Hant / en).
  * - Crops only _selectionRect via CGImageCreateWithImageInRect on confirm, preserves
  *   real Display P3 / sRGB color_space tag, and immediately releases all media + calls
- *   myss_mac_reclaim_memory().
+ *   bloodsnap_mac_reclaim_memory().
  *
  * Pin (single-CGImageRef, 50% lower RAM):
  * - Always-on-top non-activating NSPanel retaining ONLY a single CGImageRef on
- *   MyssPinView (no duplicate rgbaData). Right-click Copy/Save/OCR extracts RGBA on
+ *   BloodSnapPinView (no duplicate rgbaData). Right-click Copy/Save/OCR extracts RGBA on
  *   demand and frees the temporary buffer immediately.
  */
 #include "bridge.h"
@@ -60,9 +60,9 @@
 #import "capture_window.h"
 #import "capture_lines.h"
 #import "ui_language.h"
-extern void myss_mac_reclaim_memory(void);
+extern void bloodsnap_mac_reclaim_memory(void);
 
-int32_t myss_mac_overlay_begin_cgimage(
+int32_t bloodsnap_mac_overlay_begin_cgimage(
     void *cgimage_ptr,
     double scale,
     int32_t color_space,
@@ -72,7 +72,7 @@ int32_t myss_mac_overlay_begin_cgimage(
     uint64_t lang_len
 );
 
-int32_t myss_mac_overlay_debug_render_toolbar(
+int32_t bloodsnap_mac_overlay_debug_render_toolbar(
     const uint8_t *out_png_path,
     uint64_t path_len,
     const uint8_t *lang_tag,
@@ -81,77 +81,77 @@ int32_t myss_mac_overlay_debug_render_toolbar(
 
 /* ---- Language & ColorSpace Helpers ---- */
 
-typedef NS_ENUM(NSInteger, MyssOverlayLang) {
-    MyssLangZhHans = 0,
-    MyssLangZhHant = 1,
-    MyssLangEn     = 2,
+typedef NS_ENUM(NSInteger, BloodSnapOverlayLang) {
+    BloodSnapLangZhHans = 0,
+    BloodSnapLangZhHant = 1,
+    BloodSnapLangEn     = 2,
 };
 
-static NSString *myss_overlay_copy_utf8(const uint8_t *bytes, uint64_t len) {
-    if (bytes == NULL || len == 0u || len > MYSS_MAC_MAX_TEXT_BYTES) return @"";
+static NSString *bloodsnap_overlay_copy_utf8(const uint8_t *bytes, uint64_t len) {
+    if (bytes == NULL || len == 0u || len > BLOODSNAP_MAC_MAX_TEXT_BYTES) return @"";
     NSString *s = [[NSString alloc] initWithBytes:bytes length:(NSUInteger)len encoding:NSUTF8StringEncoding];
     return s ?: @"";
 }
 
-static MyssOverlayLang myss_overlay_parse_lang(const uint8_t *lang_tag, uint64_t lang_len) {
-    NSString *tag = [myss_overlay_copy_utf8(lang_tag, lang_len) lowercaseString];
-    if (tag.length == 0) return MyssLangZhHans;
+static BloodSnapOverlayLang bloodsnap_overlay_parse_lang(const uint8_t *lang_tag, uint64_t lang_len) {
+    NSString *tag = [bloodsnap_overlay_copy_utf8(lang_tag, lang_len) lowercaseString];
+    if (tag.length == 0) return BloodSnapLangZhHans;
     if ([tag containsString:@"hant"] ||
         [tag containsString:@"-tw"] || [tag containsString:@"_tw"] ||
         [tag containsString:@"-hk"] || [tag containsString:@"_hk"] ||
         [tag containsString:@"-mo"] || [tag containsString:@"_mo"]) {
-        return MyssLangZhHant;
+        return BloodSnapLangZhHant;
     }
     if ([tag hasPrefix:@"en"]) {
-        return MyssLangEn;
+        return BloodSnapLangEn;
     }
-    return MyssLangZhHans;
+    return BloodSnapLangZhHans;
 }
 
-static int32_t myss_overlay_detect_colorspace_tag(CGColorSpaceRef cs) {
-    if (cs == NULL) return MYSS_CS_SRGB;
+static int32_t bloodsnap_overlay_detect_colorspace_tag(CGColorSpaceRef cs) {
+    if (cs == NULL) return BLOODSNAP_CS_SRGB;
     CFStringRef name = CGColorSpaceGetName(cs);
     if (name != NULL) {
-        if (CFEqual(name, kCGColorSpaceDisplayP3)) return MYSS_CS_DISPLAY_P3;
-        if (CFEqual(name, kCGColorSpaceSRGB)) return MYSS_CS_SRGB;
+        if (CFEqual(name, kCGColorSpaceDisplayP3)) return BLOODSNAP_CS_DISPLAY_P3;
+        if (CFEqual(name, kCGColorSpaceSRGB)) return BLOODSNAP_CS_SRGB;
         NSString *ns = (__bridge NSString *)name;
         if ([ns rangeOfString:@"Display P3" options:NSCaseInsensitiveSearch].location != NSNotFound ||
             [ns rangeOfString:@"DisplayP3" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            return MYSS_CS_DISPLAY_P3;
+            return BLOODSNAP_CS_DISPLAY_P3;
         }
         if ([ns rangeOfString:@"sRGB" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            return MYSS_CS_SRGB;
+            return BLOODSNAP_CS_SRGB;
         }
     }
     CGColorSpaceRef p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
     if (p3 != NULL) {
         BOOL eq = CFEqual(cs, p3);
         CFRelease(p3);
-        if (eq) return MYSS_CS_DISPLAY_P3;
+        if (eq) return BLOODSNAP_CS_DISPLAY_P3;
     }
-    return MYSS_CS_SRGB;
+    return BLOODSNAP_CS_SRGB;
 }
 
-static CGColorRef myss_srgb_cgcolor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+static CGColorRef bloodsnap_srgb_cgcolor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     /* Use DeviceRGB for UI chrome so CoreGraphics avoids caching 272 KB ColorSync LUTs per display ICC. */
     return [NSColor colorWithDeviceRed:r green:g blue:b alpha:a].CGColor;
 }
 
-static CGColorRef myss_hex_cgcolor(uint32_t rgbHex, CGFloat a) {
+static CGColorRef bloodsnap_hex_cgcolor(uint32_t rgbHex, CGFloat a) {
     CGFloat r = (CGFloat)((rgbHex >> 16) & 0xFFu) / 255.0;
     CGFloat g = (CGFloat)((rgbHex >> 8) & 0xFFu) / 255.0;
     CGFloat b = (CGFloat)(rgbHex & 0xFFu) / 255.0;
-    return myss_srgb_cgcolor(r, g, b, a);
+    return bloodsnap_srgb_cgcolor(r, g, b, a);
 }
 
-static NSColor *myss_hex_nscolor(uint32_t rgbHex, CGFloat a) {
+static NSColor *bloodsnap_hex_nscolor(uint32_t rgbHex, CGFloat a) {
     CGFloat r = (CGFloat)((rgbHex >> 16) & 0xFFu) / 255.0;
     CGFloat g = (CGFloat)((rgbHex >> 8) & 0xFFu) / 255.0;
     CGFloat b = (CGFloat)(rgbHex & 0xFFu) / 255.0;
     return [NSColor colorWithDeviceRed:r green:g blue:b alpha:a];
 }
 
-static void myss_draw_crisp_text(
+static void bloodsnap_draw_crisp_text(
     CGContextRef ctx,
     NSAttributedString *attr,
     CGFloat x,
@@ -176,20 +176,20 @@ static void myss_draw_crisp_text(
 
 /* ---- Local mmap-Backed RGBA <-> CGImage Helpers (zero xzone Malloc Large retention) ---- */
 
-#define MYSS_OV_MMAP_THRESHOLD ((size_t)262144u)
+#define BLOODSNAP_OV_MMAP_THRESHOLD ((size_t)262144u)
 
 typedef struct {
     uint8_t *ptr;
     size_t len;
     bool is_mmap;
-} myss_ov_buf_t;
+} bloodsnap_ov_buf_t;
 
-static bool myss_ov_buf_alloc(size_t n, myss_ov_buf_t *out) {
+static bool bloodsnap_ov_buf_alloc(size_t n, bloodsnap_ov_buf_t *out) {
     out->ptr = NULL;
     out->len = 0;
     out->is_mmap = false;
     if (n == 0) return false;
-    if (n >= MYSS_OV_MMAP_THRESHOLD) {
+    if (n >= BLOODSNAP_OV_MMAP_THRESHOLD) {
         void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (p != MAP_FAILED) {
             out->ptr = (uint8_t *)p;
@@ -206,7 +206,7 @@ static bool myss_ov_buf_alloc(size_t n, myss_ov_buf_t *out) {
     return true;
 }
 
-static void myss_ov_buf_free(myss_ov_buf_t *b) {
+static void bloodsnap_ov_buf_free(bloodsnap_ov_buf_t *b) {
     if (b == NULL || b->ptr == NULL) return;
     if (b->is_mmap) {
         (void)munmap(b->ptr, b->len);
@@ -218,20 +218,20 @@ static void myss_ov_buf_free(myss_ov_buf_t *b) {
     b->is_mmap = false;
 }
 
-static void myss_ov_munmap_release(void *info, const void *data, size_t size) {
+static void bloodsnap_ov_munmap_release(void *info, const void *data, size_t size) {
     (void)info;
     if (data != NULL && size > 0) {
         (void)munmap((void *)(uintptr_t)data, size);
     }
 }
 
-static void myss_ov_free_release(void *info, const void *data, size_t size) {
+static void bloodsnap_ov_free_release(void *info, const void *data, size_t size) {
     (void)info;
     (void)size;
     free((void *)(uintptr_t)data);
 }
 
-static CGImageRef myss_overlay_cgimage_from_rgba_cs(
+static CGImageRef bloodsnap_overlay_cgimage_from_rgba_cs(
     const uint8_t *rgba,
     uint32_t w,
     uint32_t h,
@@ -241,17 +241,17 @@ static CGImageRef myss_overlay_cgimage_from_rgba_cs(
     if (rgba == NULL || w == 0u || h == 0u) return NULL;
     size_t bpr = (size_t)w * 4u;
     size_t total = bpr * (size_t)h;
-    myss_ov_buf_t copy = {0};
-    if (!myss_ov_buf_alloc(total, &copy)) return NULL;
+    bloodsnap_ov_buf_t copy = {0};
+    if (!bloodsnap_ov_buf_alloc(total, &copy)) return NULL;
     memcpy(copy.ptr, rgba, total);
     CGDataProviderRef prov = CGDataProviderCreateWithData(
         NULL,
         copy.ptr,
         total,
-        copy.is_mmap ? myss_ov_munmap_release : myss_ov_free_release
+        copy.is_mmap ? bloodsnap_ov_munmap_release : bloodsnap_ov_free_release
     );
     if (prov == NULL) {
-        myss_ov_buf_free(&copy);
+        bloodsnap_ov_buf_free(&copy);
         return NULL;
     }
     CGColorSpaceRef cs = NULL;
@@ -270,18 +270,18 @@ static CGImageRef myss_overlay_cgimage_from_rgba_cs(
     return img;
 }
 
-static CGImageRef myss_overlay_cgimage_from_rgba(
+static CGImageRef bloodsnap_overlay_cgimage_from_rgba(
     const uint8_t *rgba,
     uint32_t w,
     uint32_t h,
     bool opaque_backdrop
 ) {
-    return myss_overlay_cgimage_from_rgba_cs(rgba, w, h, opaque_backdrop, NULL);
+    return bloodsnap_overlay_cgimage_from_rgba_cs(rgba, w, h, opaque_backdrop, NULL);
 }
 
-static bool myss_overlay_cgimage_to_straight_rgba(
+static bool bloodsnap_overlay_cgimage_to_straight_rgba(
     CGImageRef img,
-    myss_ov_buf_t *out_buf
+    bloodsnap_ov_buf_t *out_buf
 ) {
     if (img == NULL || out_buf == NULL) return false;
     out_buf->ptr = NULL;
@@ -292,11 +292,11 @@ static bool myss_overlay_cgimage_to_straight_rgba(
     size_t h = CGImageGetHeight(img);
     if (w == 0 || h == 0 || w > 32768u || h > 32768u) return false;
     uint64_t total64 = (uint64_t)w * (uint64_t)h * 4u;
-    if (total64 > MYSS_MAC_MAX_BUF_BYTES || total64 > (uint64_t)SIZE_MAX) return false;
+    if (total64 > BLOODSNAP_MAC_MAX_BUF_BYTES || total64 > (uint64_t)SIZE_MAX) return false;
     size_t total = (size_t)total64;
 
-    myss_ov_buf_t buf = {0};
-    if (!myss_ov_buf_alloc(total, &buf)) return false;
+    bloodsnap_ov_buf_t buf = {0};
+    if (!bloodsnap_ov_buf_alloc(total, &buf)) return false;
 
     CGColorSpaceRef srcCS = CGImageGetColorSpace(img);
     CGColorSpaceRef drawCS = NULL;
@@ -307,7 +307,7 @@ static bool myss_overlay_cgimage_to_straight_rgba(
         if (drawCS == NULL) drawCS = CGColorSpaceCreateDeviceRGB();
     }
     if (drawCS == NULL) {
-        myss_ov_buf_free(&buf);
+        bloodsnap_ov_buf_free(&buf);
         return false;
     }
 
@@ -315,7 +315,7 @@ static bool myss_overlay_cgimage_to_straight_rgba(
     CGContextRef ctx = CGBitmapContextCreate(buf.ptr, w, h, 8, w * 4u, drawCS, bi);
     CGColorSpaceRelease(drawCS);
     if (ctx == NULL) {
-        myss_ov_buf_free(&buf);
+        bloodsnap_ov_buf_free(&buf);
         return false;
     }
     CGContextSetBlendMode(ctx, kCGBlendModeCopy);
@@ -347,7 +347,7 @@ static bool myss_overlay_cgimage_to_straight_rgba(
 }
 
 /* Cached vector SF Symbol NSImage lookup (zero repeated CoreSVG / CGBitmapContext churn). */
-static NSImage *myss_cached_sf_symbol(
+static NSImage *bloodsnap_cached_sf_symbol(
     NSString *symbolName,
     CGFloat pointSize,
     NSFontWeight weight,
@@ -383,7 +383,7 @@ static NSImage *myss_cached_sf_symbol(
     return configured;
 }
 
-static NSAttributedString *myss_make_attr_str(NSString *text, NSFont *font, NSColor *color) {
+static NSAttributedString *bloodsnap_make_attr_str(NSString *text, NSFont *font, NSColor *color) {
     return [[NSAttributedString alloc] initWithString:(text ?: @"")
                                            attributes:@{
                                                NSFontAttributeName: font,
@@ -391,7 +391,7 @@ static NSAttributedString *myss_make_attr_str(NSString *text, NSFont *font, NSCo
                                            }];
 }
 
-static NSDictionary<NSString *, id<CAAction>> *myss_no_actions_dict(void) {
+static NSDictionary<NSString *, id<CAAction>> *bloodsnap_no_actions_dict(void) {
     static NSDictionary<NSString *, id<CAAction>> *sDict = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -417,54 +417,54 @@ static NSDictionary<NSString *, id<CAAction>> *myss_no_actions_dict(void) {
 
 /* ---- Overlay Types & Action IDs ---- */
 
-typedef NS_ENUM(NSInteger, MyssOverlayTool) {
-    MyssOverlayToolSelect  = 0,
-    MyssOverlayToolRect    = 1,
-    MyssOverlayToolEllipse = 2,
-    MyssOverlayToolArrow   = 3,
-    MyssOverlayToolLine    = 4,
-    MyssOverlayToolPen     = 5,
-    MyssOverlayToolMosaic  = 6,
-    MyssOverlayToolBlur    = 7,
-    MyssOverlayToolCounter = 8,
-    MyssOverlayToolText, MyssOverlayToolHighlight, MyssOverlayToolSpotlight, MyssOverlayToolEraser,
+typedef NS_ENUM(NSInteger, BloodSnapOverlayTool) {
+    BloodSnapOverlayToolSelect  = 0,
+    BloodSnapOverlayToolRect    = 1,
+    BloodSnapOverlayToolEllipse = 2,
+    BloodSnapOverlayToolArrow   = 3,
+    BloodSnapOverlayToolLine    = 4,
+    BloodSnapOverlayToolPen     = 5,
+    BloodSnapOverlayToolMosaic  = 6,
+    BloodSnapOverlayToolBlur    = 7,
+    BloodSnapOverlayToolCounter = 8,
+    BloodSnapOverlayToolText, BloodSnapOverlayToolHighlight, BloodSnapOverlayToolSpotlight, BloodSnapOverlayToolEraser,
 };
 
-typedef NS_ENUM(NSInteger, MyssOverlayHandle) {
-    MyssHandleNone        = 0,
-    MyssHandleBody        = 1,
-    MyssHandleTopLeft     = 2,
-    MyssHandleTop         = 3,
-    MyssHandleTopRight    = 4,
-    MyssHandleRight       = 5,
-    MyssHandleBottomRight = 6,
-    MyssHandleBottom      = 7,
-    MyssHandleBottomLeft  = 8,
-    MyssHandleLeft        = 9,
+typedef NS_ENUM(NSInteger, BloodSnapOverlayHandle) {
+    BloodSnapHandleNone        = 0,
+    BloodSnapHandleBody        = 1,
+    BloodSnapHandleTopLeft     = 2,
+    BloodSnapHandleTop         = 3,
+    BloodSnapHandleTopRight    = 4,
+    BloodSnapHandleRight       = 5,
+    BloodSnapHandleBottomRight = 6,
+    BloodSnapHandleBottom      = 7,
+    BloodSnapHandleBottomLeft  = 8,
+    BloodSnapHandleLeft        = 9,
 };
 
 enum {
-    MYSS_BAR_NONE         = 0,
-    MYSS_BAR_TOOL_RECT    = 1,
-    MYSS_BAR_TOOL_ELLIPSE = 2,
-    MYSS_BAR_TOOL_ARROW   = 3,
-    MYSS_BAR_TOOL_LINE    = 4,
-    MYSS_BAR_TOOL_PEN     = 5,
-    MYSS_BAR_TOOL_MOSAIC  = 6,
-    MYSS_BAR_TOOL_BLUR    = 7,
-    MYSS_BAR_TOOL_COUNTER = 8,
-    MYSS_BAR_REDO = 90,
-    MYSS_BAR_REDACT, MYSS_BAR_WATERMARK, MYSS_BAR_CORNER, MYSS_BAR_BACKDROP,
-    MYSS_BAR_UNDO         = 100,
-    MYSS_BAR_PIN          = 101,
-    MYSS_BAR_OCR          = 102,
-    MYSS_BAR_SAVE         = 103,
-    MYSS_BAR_COPY         = 104,
-    MYSS_BAR_CANCEL       = 105,
-    MYSS_BAR_LONGSHOT, MYSS_BAR_RECORD, MYSS_BAR_FORMULA, MYSS_BAR_TRANSLATE, MYSS_BAR_SAVE_AS,
+    BLOODSNAP_BAR_NONE         = 0,
+    BLOODSNAP_BAR_TOOL_RECT    = 1,
+    BLOODSNAP_BAR_TOOL_ELLIPSE = 2,
+    BLOODSNAP_BAR_TOOL_ARROW   = 3,
+    BLOODSNAP_BAR_TOOL_LINE    = 4,
+    BLOODSNAP_BAR_TOOL_PEN     = 5,
+    BLOODSNAP_BAR_TOOL_MOSAIC  = 6,
+    BLOODSNAP_BAR_TOOL_BLUR    = 7,
+    BLOODSNAP_BAR_TOOL_COUNTER = 8,
+    BLOODSNAP_BAR_REDO = 90,
+    BLOODSNAP_BAR_REDACT, BLOODSNAP_BAR_WATERMARK, BLOODSNAP_BAR_CORNER, BLOODSNAP_BAR_BACKDROP,
+    BLOODSNAP_BAR_UNDO         = 100,
+    BLOODSNAP_BAR_PIN          = 101,
+    BLOODSNAP_BAR_OCR          = 102,
+    BLOODSNAP_BAR_SAVE         = 103,
+    BLOODSNAP_BAR_COPY         = 104,
+    BLOODSNAP_BAR_CANCEL       = 105,
+    BLOODSNAP_BAR_LONGSHOT, BLOODSNAP_BAR_RECORD, BLOODSNAP_BAR_FORMULA, BLOODSNAP_BAR_TRANSLATE, BLOODSNAP_BAR_SAVE_AS,
 };
 
-static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
+static NSRect bloodsnap_norm_rect(NSPoint a, NSPoint b) {
     CGFloat x = (a.x < b.x) ? a.x : b.x;
     CGFloat y = (a.y < b.y) ? a.y : b.y;
     return NSMakeRect(x, y, fabs(b.x - a.x), fabs(b.y - a.y));
@@ -472,21 +472,21 @@ static NSRect myss_norm_rect(NSPoint a, NSPoint b) {
 
 /* ---- Overlay Annotation Entry ---- */
 
-typedef NS_ENUM(NSInteger, MyssStrokeStyle) { MyssSolid, MyssDashed, MyssFilled };
-typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen, MyssDouble };
+typedef NS_ENUM(NSInteger, BloodSnapStrokeStyle) { BloodSnapSolid, BloodSnapDashed, BloodSnapFilled };
+typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTapered, BloodSnapOpen, BloodSnapDouble };
 
-@interface MyssOverlayAnnotation : NSObject <NSCopying>
+@interface BloodSnapOverlayAnnotation : NSObject <NSCopying>
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic) BOOL capsule;
 @property (nonatomic) CGFloat textWidth;
-@property (nonatomic) MyssStrokeStyle style;
-@property (nonatomic) MyssArrowStyle arrow;
+@property (nonatomic) BloodSnapStrokeStyle style;
+@property (nonatomic) BloodSnapArrowStyle arrow;
 @property (nonatomic) NSPoint bend;
 @property (nonatomic, readonly) CGFloat fontSize, brushWidth, badgeRadius;
 @property (nonatomic, readonly) NSRect geometry;
 @property (nonatomic, readonly) NSArray<NSValue *> *handles;
 - (BOOL)contains:(NSPoint)p tolerance:(CGFloat)t;
-@property (nonatomic, assign) MyssOverlayTool tool;
+@property (nonatomic, assign) BloodSnapOverlayTool tool;
 @property (nonatomic, assign) NSPoint startPt;
 @property (nonatomic, assign) NSPoint endPt;
 @property (nonatomic, strong) NSMutableArray<NSValue *> *points;
@@ -499,7 +499,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 - (NSRect)boundingRect;
 @end
 
-@implementation MyssOverlayAnnotation
+@implementation BloodSnapOverlayAnnotation
 - (instancetype)init {
     self = [super init];
     if (self != nil) {
@@ -515,7 +515,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 }
 
 - (instancetype)copyWithZone:(NSZone *)zone {
-    MyssOverlayAnnotation *a = [[MyssOverlayAnnotation allocWithZone:zone] init];
+    BloodSnapOverlayAnnotation *a = [[BloodSnapOverlayAnnotation allocWithZone:zone] init];
     a.tool = _tool; a.startPt = _startPt; a.endPt = _endPt; a.bend = _bend;
     a.points = [_points mutableCopy]; a.counterIndex = _counterIndex;
     a.r = _r; a.g = _g; a.b = _b; a.a = _a;
@@ -526,7 +526,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 
 - (CGFloat)fontSize { return fmin(64, fmax(12, round(10 + _strokeWidth * 3))); }
 - (CGFloat)badgeRadius { return 9 + _strokeWidth * 1.4; }
-- (CGFloat)brushWidth { return _tool == MyssOverlayToolHighlight ? _strokeWidth * 4.2 + 1.4 : _strokeWidth; }
+- (CGFloat)brushWidth { return _tool == BloodSnapOverlayToolHighlight ? _strokeWidth * 4.2 + 1.4 : _strokeWidth; }
 - (NSPoint)midpoint {
     return NSMakePoint((_startPt.x + _endPt.x)/2 + _bend.x, (_startPt.y + _endPt.y)/2 + _bend.y);
 }
@@ -534,7 +534,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
     return NSMakePoint(self.midpoint.x + _bend.x, self.midpoint.y + _bend.y);
 }
 - (NSRect)geometry {
-    if (_tool == MyssOverlayToolText) {
+    if (_tool == BloodSnapOverlayToolText) {
         NSSize s = [_text boundingRectWithSize:NSMakeSize(_textWidth ?: CGFLOAT_MAX,CGFLOAT_MAX)
                                       options:NSStringDrawingUsesLineFragmentOrigin
                                    attributes:@{NSFontAttributeName:[NSFont boldSystemFontOfSize:self.fontSize]}].size;
@@ -552,15 +552,15 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         }
         return NSMakeRect(minX, minY, fmax(1,maxX-minX), fmax(1,maxY-minY));
     }
-    return myss_norm_rect(_startPt, _endPt);
+    return bloodsnap_norm_rect(_startPt, _endPt);
 }
 
 - (NSRect)boundingRect {
     CGFloat pad = self.brushWidth + 6;
     NSRect box = self.geometry;
-    if (_tool == MyssOverlayToolText) box = NSUnionRect(box, NSMakeRect(_startPt.x,_startPt.y,1,1));
-    if (_tool == MyssOverlayToolCounter) pad = self.badgeRadius + 6;
-    if (_tool == MyssOverlayToolLine || _tool == MyssOverlayToolArrow) {
+    if (_tool == BloodSnapOverlayToolText) box = NSUnionRect(box, NSMakeRect(_startPt.x,_startPt.y,1,1));
+    if (_tool == BloodSnapOverlayToolCounter) pad = self.badgeRadius + 6;
+    if (_tool == BloodSnapOverlayToolLine || _tool == BloodSnapOverlayToolArrow) {
         box = NSUnionRect(NSInsetRect(box,-1,-1), NSMakeRect(self.control.x,self.control.y,1,1));
         pad = fmax(18,_strokeWidth * 6);
     }
@@ -568,9 +568,9 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 }
 
 - (NSArray<NSValue *> *)handles {
-    if (_tool == MyssOverlayToolLine || _tool == MyssOverlayToolArrow)
+    if (_tool == BloodSnapOverlayToolLine || _tool == BloodSnapOverlayToolArrow)
         return @[[NSValue valueWithPoint:_startPt],[NSValue valueWithPoint:_endPt],[NSValue valueWithPoint:self.midpoint]];
-    if (_tool == MyssOverlayToolCounter) {
+    if (_tool == BloodSnapOverlayToolCounter) {
         NSPoint tail = NSEqualPoints(_startPt,_endPt) ? NSMakePoint(_startPt.x+self.badgeRadius,_startPt.y) : _endPt;
         return @[[NSValue valueWithPoint:tail]];
     }
@@ -592,33 +592,33 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
     t += self.brushWidth / 2;
     NSRect r = self.geometry;
     if (!NSPointInRect(p,NSInsetRect(self.boundingRect,-t,-t))) return NO;
-    if (_tool == MyssOverlayToolCounter && hypot(p.x-_startPt.x,p.y-_startPt.y)<=self.badgeRadius+t) return YES;
-    if (_points.count || _tool == MyssOverlayToolLine || _tool == MyssOverlayToolArrow || _tool == MyssOverlayToolCounter) {
+    if (_tool == BloodSnapOverlayToolCounter && hypot(p.x-_startPt.x,p.y-_startPt.y)<=self.badgeRadius+t) return YES;
+    if (_points.count || _tool == BloodSnapOverlayToolLine || _tool == BloodSnapOverlayToolArrow || _tool == BloodSnapOverlayToolCounter) {
         CGPathRef path = [self newStrokePath];
         CGPathRef stroke = CGPathCreateCopyByStrokingPath(path,NULL,2*t,kCGLineCapRound,kCGLineJoinRound,0);
         BOOL hit = CGPathContainsPoint(stroke,NULL,p,false);
         CGPathRelease(stroke); CGPathRelease(path);
         return hit;
     }
-    if (_tool == MyssOverlayToolEllipse) {
+    if (_tool == BloodSnapOverlayToolEllipse) {
         CGFloat d = hypot((p.x-NSMidX(r))*2/fmax(1,r.size.width),(p.y-NSMidY(r))*2/fmax(1,r.size.height));
-        return (_style == MyssFilled && d<=1) || fabs(d-1)*fmin(r.size.width,r.size.height)/2<=t;
+        return (_style == BloodSnapFilled && d<=1) || fabs(d-1)*fmin(r.size.width,r.size.height)/2<=t;
     }
     if (!NSPointInRect(p,NSInsetRect(r,-t,-t))) return NO;
-    return !((_tool == MyssOverlayToolRect && _style!=MyssFilled) || _tool == MyssOverlayToolSpotlight) || !NSPointInRect(p,NSInsetRect(r,t,t));
+    return !((_tool == BloodSnapOverlayToolRect && _style!=BloodSnapFilled) || _tool == BloodSnapOverlayToolSpotlight) || !NSPointInRect(p,NSInsetRect(r,t,t));
 }
 @end
 
 /* ---- Dedicated Lazy Annotations Subview (never invalidated on mouseMoved:) ---- */
 
-@interface MyssOverlayAnnotationsView : NSView
-@property (nonatomic, weak) NSArray<MyssOverlayAnnotation *> *annotationsRef;
-@property (nonatomic, weak) MyssOverlayAnnotation *draftAnnotationRef;
-@property (nonatomic, weak) MyssOverlayAnnotation *selected;
+@interface BloodSnapOverlayAnnotationsView : NSView
+@property (nonatomic, weak) NSArray<BloodSnapOverlayAnnotation *> *annotationsRef;
+@property (nonatomic, weak) BloodSnapOverlayAnnotation *draftAnnotationRef;
+@property (nonatomic, weak) BloodSnapOverlayAnnotation *selected;
 @property (nonatomic) NSRect crop;
 @end
 
-@implementation MyssOverlayAnnotationsView
+@implementation BloodSnapOverlayAnnotationsView
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -626,7 +626,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         self.wantsLayer = YES;
         self.layer.opaque = NO;
         self.layer.backgroundColor = nil;
-        self.layer.actions = myss_no_actions_dict();
+        self.layer.actions = bloodsnap_no_actions_dict();
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
     }
     return self;
@@ -635,21 +635,21 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(__unused NSPoint)point { return nil; }
 
-- (void)drawAnnotation:(MyssOverlayAnnotation *)ann inContext:(CGContextRef)ctx {
+- (void)drawAnnotation:(BloodSnapOverlayAnnotation *)ann inContext:(CGContextRef)ctx {
     CGContextSaveGState(ctx);
     CGContextSetRGBStrokeColor(ctx, ann.r, ann.g, ann.b, ann.a);
     CGContextSetRGBFillColor(ctx, ann.r, ann.g, ann.b, ann.a);
     CGContextSetLineWidth(ctx, ann.brushWidth);
-    if (ann.style == MyssDashed) {
+    if (ann.style == BloodSnapDashed) {
         CGFloat pattern[] = {ann.strokeWidth*3,ann.strokeWidth*2};
         CGContextSetLineDash(ctx,0,pattern,2);
     }
     CGContextSetLineCap(ctx, kCGLineCapRound);
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
 
-    NSRect r = myss_norm_rect(ann.startPt, ann.endPt);
+    NSRect r = bloodsnap_norm_rect(ann.startPt, ann.endPt);
     switch (ann.tool) {
-        case MyssOverlayToolText: {
+        case BloodSnapOverlayToolText: {
             NSRect box = ann.geometry;
             NSColor *ink = [NSColor colorWithSRGBRed:ann.r green:ann.g blue:ann.b alpha:1];
             if (hypot(ann.startPt.x-ann.endPt.x,ann.startPt.y-ann.endPt.y)>10) {
@@ -666,39 +666,39 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
             [ann.text drawWithRect:NSInsetRect(box,8,4) options:NSStringDrawingUsesLineFragmentOrigin attributes:@{NSFontAttributeName:[NSFont boldSystemFontOfSize:ann.fontSize],NSForegroundColorAttributeName:ink}];
             break;
         }
-        case MyssOverlayToolSpotlight: {
+        case BloodSnapOverlayToolSpotlight: {
             [NSColor.whiteColor setStroke];
             NSBezierPath *edge = [NSBezierPath bezierPathWithRoundedRect:r xRadius:6 yRadius:6];
             edge.lineWidth = ann.strokeWidth * .5;
             [edge stroke];
             break;
         }
-        case MyssOverlayToolRect:
-            if (ann.style == MyssFilled) {
+        case BloodSnapOverlayToolRect:
+            if (ann.style == BloodSnapFilled) {
                 CGContextSetRGBFillColor(ctx,ann.r,ann.g,ann.b,.2);
                 CGContextFillRect(ctx,r);
             }
             CGContextStrokeRect(ctx, r);
             break;
-        case MyssOverlayToolEllipse:
-            if (ann.style == MyssFilled) {
+        case BloodSnapOverlayToolEllipse:
+            if (ann.style == BloodSnapFilled) {
                 CGContextSetRGBFillColor(ctx,ann.r,ann.g,ann.b,.2);
                 CGContextFillEllipseInRect(ctx,r);
             }
             CGContextStrokeEllipseInRect(ctx, r);
             break;
-        case MyssOverlayToolLine:
-        case MyssOverlayToolArrow:
-        case MyssOverlayToolHighlight:
-        case MyssOverlayToolPen: {
-            if (ann.tool == MyssOverlayToolHighlight) CGContextSetAlpha(ctx,.4);
+        case BloodSnapOverlayToolLine:
+        case BloodSnapOverlayToolArrow:
+        case BloodSnapOverlayToolHighlight:
+        case BloodSnapOverlayToolPen: {
+            if (ann.tool == BloodSnapOverlayToolHighlight) CGContextSetAlpha(ctx,.4);
             CGPathRef path = [ann newStrokePath];
             CGContextAddPath(ctx,path);
             CGContextStrokePath(ctx);
             CGPathRelease(path);
-            if (ann.tool != MyssOverlayToolArrow) break;
+            if (ann.tool != BloodSnapOverlayToolArrow) break;
             CGContextSetLineDash(ctx,0,NULL,0);
-            for (int i=0; i<(ann.arrow==MyssDouble ? 2 : 1); ++i) {
+            for (int i=0; i<(ann.arrow==BloodSnapDouble ? 2 : 1); ++i) {
                 NSPoint tip = i ? ann.startPt : ann.endPt;
                 CGFloat dx=tip.x-ann.control.x, dy=tip.y-ann.control.y;
                 CGFloat len=fmin(hypot(dx,dy)*1.5,fmax(12,ann.strokeWidth*4.5));
@@ -708,21 +708,21 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
                 CGContextMoveToPoint(ctx,-len,-len*.45);
                 CGContextAddLineToPoint(ctx,0,0);
                 CGContextAddLineToPoint(ctx,-len,len*.45);
-                if (ann.arrow==MyssTapered) CGContextAddLineToPoint(ctx,-len*.65,0);
-                if (ann.arrow==MyssOpen) CGContextStrokePath(ctx); else CGContextFillPath(ctx);
+                if (ann.arrow==BloodSnapTapered) CGContextAddLineToPoint(ctx,-len*.65,0);
+                if (ann.arrow==BloodSnapOpen) CGContextStrokePath(ctx); else CGContextFillPath(ctx);
                 CGContextRestoreGState(ctx);
             }
             break;
         }
-        case MyssOverlayToolMosaic:
-        case MyssOverlayToolBlur:
+        case BloodSnapOverlayToolMosaic:
+        case BloodSnapOverlayToolBlur:
             /* Redaction layers are composited separately below the vector annotations. */
             break;
-        case MyssOverlayToolCounter: {
+        case BloodSnapOverlayToolCounter: {
             CGFloat rad = ann.badgeRadius;
             if (hypot(ann.endPt.x-ann.startPt.x,ann.endPt.y-ann.startPt.y)>rad) {
-                MyssOverlayAnnotation *tail = [ann copy];
-                tail.tool = MyssOverlayToolArrow;
+                BloodSnapOverlayAnnotation *tail = [ann copy];
+                tail.tool = BloodSnapOverlayToolArrow;
                 [self drawAnnotation:tail inContext:ctx];
             }
             NSRect c = NSMakeRect(ann.startPt.x - rad, ann.startPt.y - rad, rad * 2.0, rad * 2.0);
@@ -740,16 +740,16 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
                  withAttributes:attrs];
             break;
         }
-        case MyssOverlayToolEraser:
-        case MyssOverlayToolSelect:
+        case BloodSnapOverlayToolEraser:
+        case BloodSnapOverlayToolSelect:
             break;
     }
     CGContextRestoreGState(ctx);
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
-    NSArray<MyssOverlayAnnotation *> *anns = self.annotationsRef;
-    MyssOverlayAnnotation *draft = self.draftAnnotationRef;
+    NSArray<BloodSnapOverlayAnnotation *> *anns = self.annotationsRef;
+    BloodSnapOverlayAnnotation *draft = self.draftAnnotationRef;
     if (anns.count == 0 && draft == nil) return;
 
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
@@ -760,7 +760,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
     CGContextSaveGState(ctx);
     CGContextTranslateCTM(ctx, -org.x, -org.y);
     [self drawObjects:anns draft:draft context:ctx dirty:dirtyInOverlay];
-    MyssOverlayAnnotation *selected = self.selected;
+    BloodSnapOverlayAnnotation *selected = self.selected;
     if (selected) {
         [NSColor.systemBlueColor setStroke];
         if (selected.handles.count==4) CGContextStrokeRect(ctx,selected.geometry);
@@ -775,13 +775,13 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
     CGContextRestoreGState(ctx);
 }
 
-- (void)drawObjects:(NSArray<MyssOverlayAnnotation *> *)anns draft:(MyssOverlayAnnotation *)draft context:(CGContextRef)ctx dirty:(NSRect)dirtyInOverlay {
+- (void)drawObjects:(NSArray<BloodSnapOverlayAnnotation *> *)anns draft:(BloodSnapOverlayAnnotation *)draft context:(CGContextRef)ctx dirty:(NSRect)dirtyInOverlay {
     CGContextSaveGState(ctx);
     CGContextClipToRect(ctx,self.crop);
     CGContextSaveGState(ctx);
     BOOL dim = NO;
-    for (MyssOverlayAnnotation *ann in (draft ? [anns arrayByAddingObject:draft] : anns)) {
-        if (ann.tool != MyssOverlayToolSpotlight) continue;
+    for (BloodSnapOverlayAnnotation *ann in (draft ? [anns arrayByAddingObject:draft] : anns)) {
+        if (ann.tool != BloodSnapOverlayToolSpotlight) continue;
         NSRect r = ann.geometry;
         if (r.size.width<3 || r.size.height<3) continue;
         CGFloat radius=fmin(6,fmin(r.size.width,r.size.height)*.2);
@@ -797,7 +797,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         CGContextFillRect(ctx,self.crop);
     }
     CGContextRestoreGState(ctx);
-    for (MyssOverlayAnnotation *ann in anns) {
+    for (BloodSnapOverlayAnnotation *ann in anns) {
         if (NSIntersectsRect([ann boundingRect], dirtyInOverlay)) {
             [self drawAnnotation:ann inContext:ctx];
         }
@@ -812,7 +812,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 
 /* ---- Dimensions HUD Pill (crisp integer-pixel native draw, zero CATextLayer blur) ---- */
 
-@interface MyssOverlayDimHudView : NSView {
+@interface BloodSnapOverlayDimHudView : NSView {
     NSFont *_font;
     NSAttributedString *_attrText;
     NSSize _textSize;
@@ -824,7 +824,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 - (void)updateWidthPx:(long)pw heightPx:(long)ph forSelection:(NSRect)selRect inBounds:(NSRect)bounds;
 @end
 
-@implementation MyssOverlayDimHudView
+@implementation BloodSnapOverlayDimHudView
 
 - (instancetype)initWithScale:(CGFloat)scale {
     self = [super initWithFrame:NSMakeRect(0, 0, 72, 22)];
@@ -836,7 +836,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
-        self.layer.actions = myss_no_actions_dict();
+        self.layer.actions = bloodsnap_no_actions_dict();
         self.layer.opaque = NO;
         self.layer.backgroundColor = nil;
         self.layer.contentsScale = _scale;
@@ -852,18 +852,18 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
     if (ctx == NULL) return;
     NSRect b = self.bounds;
     NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:6.0 yRadius:6.0];
-    [myss_hex_nscolor(0x14171Cu, 0.90) setFill];
+    [bloodsnap_hex_nscolor(0x14171Cu, 0.90) setFill];
     [bg fill];
     CGFloat inset = 0.5 / _scale;
     NSBezierPath *bd = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, inset, inset) xRadius:5.5 yRadius:5.5];
     bd.lineWidth = 1.0 / _scale;
-    [myss_hex_nscolor(0xFFFFFFu, 0.16) setStroke];
+    [bloodsnap_hex_nscolor(0xFFFFFFu, 0.16) setStroke];
     [bd stroke];
 
     if (_attrText != nil) {
         CGFloat tx = (b.size.width - _textSize.width) * 0.5;
         CGFloat ty = (b.size.height - _textSize.height) * 0.5;
-        myss_draw_crisp_text(ctx, _attrText, tx, ty, _scale);
+        bloodsnap_draw_crisp_text(ctx, _attrText, tx, ty, _scale);
     }
 }
 
@@ -875,7 +875,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         _lastW = pw;
         _lastH = ph;
         NSString *txt = [NSString stringWithFormat:@"%ld × %ld", pw, ph];
-        _attrText = myss_make_attr_str(txt, _font, [NSColor whiteColor]);
+        _attrText = bloodsnap_make_attr_str(txt, _font, [NSColor whiteColor]);
         _textSize = [_attrText size];
         hudW = ceil(_textSize.width) + 14.0;
         hudH = ceil(_textSize.height) + 6.0;
@@ -898,7 +898,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 /* ---- Crisp Integer-Pixel Magnifier Readout Subview ---- */
 
 #import "capture_color.h"
-@interface MyssOverlayMagReadoutView : NSView {
+@interface BloodSnapOverlayMagReadoutView : NSView {
     NSFont *_hexFont;
     NSFont *_rgbFont;
     NSAttributedString *_line1;
@@ -909,11 +909,11 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 @property (strong) NSColor *swatch;
 @property BOOL relative;
 @property BOOL pick;
-@property MyssOverlayLang lang;
+@property BloodSnapOverlayLang lang;
 - (void)setCoordinates:(NSString *)coordinates color:(NSString *)color;
 @end
 
-@implementation MyssOverlayMagReadoutView
+@implementation BloodSnapOverlayMagReadoutView
 
 - (instancetype)initWithFrame:(NSRect)frame scale:(CGFloat)scale {
     self = [super initWithFrame:frame];
@@ -923,7 +923,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         _rgbFont = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightBold];
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
-        self.layer.actions = myss_no_actions_dict();
+        self.layer.actions = bloodsnap_no_actions_dict();
         self.layer.opaque = NO;
         self.layer.backgroundColor = nil;
         self.layer.contentsScale = _scale;
@@ -935,34 +935,34 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 - (NSView *)hitTest:(__unused NSPoint)point { return nil; }
 
 - (void)setCoordinates:(NSString *)coordinates color:(NSString *)color {
-    _line1 = myss_make_attr_str(coordinates, _relative ? _rgbFont : _hexFont, _relative ? NSColor.systemBlueColor : NSColor.secondaryLabelColor);
-    _line2 = myss_make_attr_str(color, _rgbFont, NSColor.labelColor);
+    _line1 = bloodsnap_make_attr_str(coordinates, _relative ? _rgbFont : _hexFont, _relative ? NSColor.systemBlueColor : NSColor.secondaryLabelColor);
+    _line2 = bloodsnap_make_attr_str(color, _rgbFont, NSColor.labelColor);
     [self setNeedsDisplay:YES];
 }
 
 - (void)drawRect:(__unused NSRect)dirtyRect {
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
     if (ctx == NULL) return;
-    myss_draw_crisp_text(ctx, _line1, round((150-_line1.size.width)/2), 3, _scale);
+    bloodsnap_draw_crisp_text(ctx, _line1, round((150-_line1.size.width)/2), 3, _scale);
     CGFloat x = round((135-_line2.size.width)/2);
     [_swatch setFill];
     NSRectFill(NSMakeRect(x,19.5,10,10));
-    myss_draw_crisp_text(ctx, _line2, x+15, 18, _scale);
+    bloodsnap_draw_crisp_text(ctx, _line2, x+15, 18, _scale);
     [NSColor.separatorColor setFill];
     NSRectFillUsingOperation(NSMakeRect(10,35,130,1),NSCompositingOperationSourceOver);
-    NSArray *keys = @[_pick ? (_lang == MyssLangEn ? @"Click" : _lang==MyssLangZhHant ? @"左鍵" : @"左键") : @"C", @"Tab", @"I", @"X", @"G", @"O"];
-    NSArray *labels = _lang == MyssLangEn ? @[@"Color",@"Format",@"Pick",@"Coord",_relative ? @"Abs" : @"Rel",@"Show"] : _lang==MyssLangZhHant ? @[_pick ? @"吸色" : @"色值",@"格式",@"吸色",@"座標",_relative ? @"絕對" : @"相對",@"顯隱"] : @[_pick ? @"吸色" : @"色值",@"格式",@"吸色",@"坐标",_relative ? @"绝对" : @"相对",@"显隐"];
+    NSArray *keys = @[_pick ? (_lang == BloodSnapLangEn ? @"Click" : _lang==BloodSnapLangZhHant ? @"左鍵" : @"左键") : @"C", @"Tab", @"I", @"X", @"G", @"O"];
+    NSArray *labels = _lang == BloodSnapLangEn ? @[@"Color",@"Format",@"Pick",@"Coord",_relative ? @"Abs" : @"Rel",@"Show"] : _lang==BloodSnapLangZhHant ? @[_pick ? @"吸色" : @"色值",@"格式",@"吸色",@"座標",_relative ? @"絕對" : @"相對",@"顯隱"] : @[_pick ? @"吸色" : @"色值",@"格式",@"吸色",@"坐标",_relative ? @"绝对" : @"相对",@"显隐"];
     for (int i = 0; i < 6; i++) {
-        NSAttributedString *key = myss_make_attr_str(keys[i],[NSFont systemFontOfSize:9.5 weight:NSFontWeightBold],NSColor.labelColor);
-        NSAttributedString *label = myss_make_attr_str(labels[i],[NSFont systemFontOfSize:10 weight:NSFontWeightSemibold],NSColor.secondaryLabelColor);
+        NSAttributedString *key = bloodsnap_make_attr_str(keys[i],[NSFont systemFontOfSize:9.5 weight:NSFontWeightBold],NSColor.labelColor);
+        NSAttributedString *label = bloodsnap_make_attr_str(labels[i],[NSFont systemFontOfSize:10 weight:NSFontWeightSemibold],NSColor.secondaryLabelColor);
         NSRect cap = NSMakeRect(i%2 ? 80 : 14,39+15*(i/2),MAX(16,ceil(key.size.width+6)),13.5);
         NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(cap,0.5,0.5) xRadius:3 yRadius:3];
         [NSColor.controlBackgroundColor setFill];
         [NSColor.separatorColor setStroke];
         path.lineWidth = 0.8;
         [path fill]; [path stroke];
-        myss_draw_crisp_text(ctx,key,round(NSMidX(cap)-key.size.width/2),round(NSMidY(cap)-key.size.height/2),_scale);
-        myss_draw_crisp_text(ctx,label,round(NSMaxX(cap)+3.5),round(NSMidY(cap)-label.size.height/2),_scale);
+        bloodsnap_draw_crisp_text(ctx,key,round(NSMidX(cap)-key.size.width/2),round(NSMidY(cap)-key.size.height/2),_scale);
+        bloodsnap_draw_crisp_text(ctx,label,round(NSMaxX(cap)+3.5),round(NSMidY(cap)-label.size.height/2),_scale);
     }
 }
 
@@ -970,24 +970,24 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 
 /* ---- GPU 15x7 Pixel Magnifier Loupe (150x156pt) ---- */
 
-@interface MyssOverlayMagnifierView : NSView {
+@interface BloodSnapOverlayMagnifierView : NSView {
     CALayer *_zoomContainerLayer;
     CALayer *_zoomImageLayer;
     CAShapeLayer *_gridLayer;
     CALayer *_crosshairLayer;
-    MyssOverlayMagReadoutView *_readoutView;
+    BloodSnapOverlayMagReadoutView *_readoutView;
     CGFloat _scale;
 
     CGContextRef _sampleCtx;
     uint8_t _samplePixel[4];
-    MyssColorFormat _format;
+    BloodSnapColorFormat _format;
     int _lastPx;
     int _lastPy;
 }
 - (instancetype)initWithScale:(CGFloat)scale colorSpace:(CGColorSpaceRef)cs;
 @property (copy) NSString *colorText;
 @property (copy) NSString *coordinateText;
-@property (readonly) MyssOverlayMagReadoutView *readoutView;
+@property (readonly) BloodSnapOverlayMagReadoutView *readoutView;
 @property NSPoint reference;
 - (void)cycleFormat;
 - (void)updateWithBackdrop:(CGImageRef)backdrop
@@ -998,7 +998,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 - (void)releaseResources;
 @end
 
-@implementation MyssOverlayMagnifierView
+@implementation BloodSnapOverlayMagnifierView
 
 - (instancetype)initWithScale:(CGFloat)scale colorSpace:(CGColorSpaceRef)cs {
     self = [super initWithFrame:NSMakeRect(0, 0, 150.0, 156.0)];
@@ -1006,18 +1006,18 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         _scale = (scale >= 1.0) ? scale : 1.0;
         _lastPx = -1;
         _lastPy = -1;
-        _format = [NSUserDefaults.standardUserDefaults integerForKey:@"MyssColorFormat"] & 3;
+        _format = [NSUserDefaults.standardUserDefaults integerForKey:@"BloodSnapColorFormat"] & 3;
 
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
-        self.layer.actions = myss_no_actions_dict();
+        self.layer.actions = bloodsnap_no_actions_dict();
         self.layer.cornerRadius = 8.0;
         BOOL dark = [[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua,NSAppearanceNameAqua]] isEqual:NSAppearanceNameDarkAqua];
-        self.layer.backgroundColor = dark ? myss_hex_cgcolor(0x1B1F26,245.0/255) : myss_hex_cgcolor(0xFDFDFF,247.0/255);
-        self.layer.borderColor = myss_hex_cgcolor(dark ? 0xFFFFFF : 0x141F38,41.0/255);
+        self.layer.backgroundColor = dark ? bloodsnap_hex_cgcolor(0x1B1F26,245.0/255) : bloodsnap_hex_cgcolor(0xFDFDFF,247.0/255);
+        self.layer.borderColor = bloodsnap_hex_cgcolor(dark ? 0xFFFFFF : 0x141F38,41.0/255);
         self.layer.borderWidth = 1.0;
         self.layer.contentsScale = _scale;
-        self.layer.shadowColor = myss_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
+        self.layer.shadowColor = bloodsnap_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
         self.layer.shadowOpacity = 0.22f;
         self.layer.shadowRadius = 8.0;
         self.layer.shadowOffset = CGSizeMake(0.0, 3.0);
@@ -1026,9 +1026,9 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         CGPathRelease(sp);
 
         _zoomContainerLayer = [CALayer layer];
-        _zoomContainerLayer.actions = myss_no_actions_dict();
+        _zoomContainerLayer.actions = bloodsnap_no_actions_dict();
         _zoomContainerLayer.frame = CGRectMake(0, 0, 150, 70);
-        _zoomContainerLayer.backgroundColor = myss_srgb_cgcolor(0.05, 0.06, 0.08, 1.0);
+        _zoomContainerLayer.backgroundColor = bloodsnap_srgb_cgcolor(0.05, 0.06, 0.08, 1.0);
         _zoomContainerLayer.cornerRadius = 8;
         _zoomContainerLayer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
         _zoomContainerLayer.masksToBounds = YES;
@@ -1036,7 +1036,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         [self.layer addSublayer:_zoomContainerLayer];
 
         _zoomImageLayer = [CALayer layer];
-        _zoomImageLayer.actions = myss_no_actions_dict();
+        _zoomImageLayer.actions = bloodsnap_no_actions_dict();
         _zoomImageLayer.frame = _zoomContainerLayer.bounds;
         _zoomImageLayer.magnificationFilter = kCAFilterNearest;
         _zoomImageLayer.minificationFilter = kCAFilterNearest;
@@ -1045,9 +1045,9 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         [_zoomContainerLayer addSublayer:_zoomImageLayer];
 
         _gridLayer = [CAShapeLayer layer];
-        _gridLayer.actions = myss_no_actions_dict();
+        _gridLayer.actions = bloodsnap_no_actions_dict();
         _gridLayer.frame = _zoomContainerLayer.bounds;
-        _gridLayer.strokeColor = myss_srgb_cgcolor(0.5, 0.5, 0.5, 0.28);
+        _gridLayer.strokeColor = bloodsnap_srgb_cgcolor(0.5, 0.5, 0.5, 0.28);
         _gridLayer.fillColor = NULL;
         _gridLayer.lineWidth = 0.5;
         _gridLayer.contentsScale = _scale;
@@ -1064,7 +1064,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         for (int i = 0; i < 4; i++) {
             CALayer *band = [CALayer layer];
             band.frame = bands[i];
-            band.backgroundColor = myss_hex_cgcolor(0x388FFA,0.32);
+            band.backgroundColor = bloodsnap_hex_cgcolor(0x388FFA,0.32);
             [_zoomContainerLayer addSublayer:band];
         }
         _gridLayer.path = gp;
@@ -1072,20 +1072,20 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
         [_zoomContainerLayer addSublayer:_gridLayer];
 
         _crosshairLayer = [CALayer layer];
-        _crosshairLayer.actions = myss_no_actions_dict();
+        _crosshairLayer.actions = bloodsnap_no_actions_dict();
         _crosshairLayer.frame = CGRectMake(70,30,10,10);
         _crosshairLayer.backgroundColor = NULL;
         _crosshairLayer.borderColor = NSColor.whiteColor.CGColor;
         _crosshairLayer.borderWidth = 1;
         CALayer *outline = [CALayer layer];
         outline.frame = CGRectInset(_crosshairLayer.frame,-1.5,-1.5);
-        outline.borderColor = myss_hex_cgcolor(0,0.92);
+        outline.borderColor = bloodsnap_hex_cgcolor(0,0.92);
         outline.borderWidth = 1.5;
         [_zoomContainerLayer addSublayer:outline];
         _crosshairLayer.contentsScale = _scale;
         [_zoomContainerLayer addSublayer:_crosshairLayer];
 
-        _readoutView = [[MyssOverlayMagReadoutView alloc] initWithFrame:NSMakeRect(0, 70, 150, 86) scale:_scale];
+        _readoutView = [[BloodSnapOverlayMagReadoutView alloc] initWithFrame:NSMakeRect(0, 70, 150, 86) scale:_scale];
         [self addSubview:_readoutView];
 
         /* Match backdrop CGColorSpace exactly so 1x1 sample creates ZERO ColorSync LUT */
@@ -1109,7 +1109,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 
 - (void)cycleFormat {
     _format = (_format + 1) % 4;
-    [NSUserDefaults.standardUserDefaults setInteger:_format forKey:@"MyssColorFormat"];
+    [NSUserDefaults.standardUserDefaults setInteger:_format forKey:@"BloodSnapColorFormat"];
 }
 
 - (void)dealloc {
@@ -1187,12 +1187,12 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
                 cb = _samplePixel[2];
             }
         }
-        self.colorText = myss_format_sample(_format, cr,cg,cb);
+        self.colorText = bloodsnap_format_sample(_format, cr,cg,cb);
         _readoutView.swatch = [NSColor colorWithSRGBRed:cr/255.0 green:cg/255.0 blue:cb/255.0 alpha:1];
         BOOL relative = _readoutView.relative;
         if (relative) { cx -= lround(_reference.x*sx); cy -= lround(_reference.y*sy); }
         self.coordinateText = [NSString stringWithFormat:@"%d, %d",cx,cy];
-        NSString *prefix = _readoutView.lang == MyssLangEn ? (relative ? @"Rel" : @"Abs") : _readoutView.lang==MyssLangZhHant ? (relative ? @"相對" : @"絕對") : (relative ? @"相对" : @"绝对");
+        NSString *prefix = _readoutView.lang == BloodSnapLangEn ? (relative ? @"Rel" : @"Abs") : _readoutView.lang==BloodSnapLangZhHant ? (relative ? @"相對" : @"絕對") : (relative ? @"相对" : @"绝对");
         [_readoutView setCoordinates:[NSString stringWithFormat:@"%@ (%@)",prefix,self.coordinateText] color:self.colorText];
     }
 }
@@ -1201,7 +1201,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 
 /* ---- Crisp Floating Dark Translucent Hover Tooltip Pill (zero CATextLayer blur) ---- */
 
-@interface MyssOverlayTooltipView : NSView {
+@interface BloodSnapOverlayTooltipView : NSView {
     NSFont *_font;
     CGFloat _scale;
     NSString *_currentText;
@@ -1216,7 +1216,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 - (void)hideTooltip;
 @end
 
-@implementation MyssOverlayTooltipView
+@implementation BloodSnapOverlayTooltipView
 
 - (instancetype)initWithScale:(CGFloat)scale {
     self = [super initWithFrame:NSMakeRect(0, 0, 120.0, 26.0)];
@@ -1227,12 +1227,12 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
-        self.layer.actions = myss_no_actions_dict();
+        self.layer.actions = bloodsnap_no_actions_dict();
         self.layer.opaque = NO;
         self.layer.backgroundColor = nil;
         self.layer.masksToBounds = NO;
         self.layer.contentsScale = _scale;
-        self.layer.shadowColor = myss_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
+        self.layer.shadowColor = bloodsnap_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
         self.layer.shadowOpacity = 0.38f;
         self.layer.shadowRadius = 7.0;
         self.layer.shadowOffset = CGSizeMake(0.0, 2.5);
@@ -1250,19 +1250,19 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
     if (ctx == NULL) return;
     NSRect b = self.bounds;
     NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:7.5 yRadius:7.5];
-    [myss_hex_nscolor(0x1A1F29u, (CGFloat)0xF2 / 255.0) setFill];
+    [bloodsnap_hex_nscolor(0x1A1F29u, (CGFloat)0xF2 / 255.0) setFill];
     [bg fill];
 
     CGFloat inset = 0.5 / _scale;
     NSBezierPath *bd = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, inset, inset) xRadius:7.0 yRadius:7.0];
     bd.lineWidth = 1.0 / _scale;
-    [myss_hex_nscolor(0xFFFFFFu, (CGFloat)0x29 / 255.0) setStroke];
+    [bloodsnap_hex_nscolor(0xFFFFFFu, (CGFloat)0x29 / 255.0) setStroke];
     [bd stroke];
 
     if (_attrText != nil) {
         CGFloat tx = (b.size.width - _textSize.width) * 0.5;
         CGFloat ty = (b.size.height - _textSize.height) * 0.5;
-        myss_draw_crisp_text(ctx, _attrText, tx, ty, _scale);
+        bloodsnap_draw_crisp_text(ctx, _attrText, tx, ty, _scale);
     }
 }
 
@@ -1281,7 +1281,7 @@ typedef NS_ENUM(NSInteger, MyssArrowStyle) { MyssClassic, MyssTapered, MyssOpen,
 
     if (![_currentText isEqualToString:text]) {
         _currentText = [text copy];
-        _attrText = myss_make_attr_str(text, _font, myss_hex_nscolor(0xF5F7FCu, 1.0));
+        _attrText = bloodsnap_make_attr_str(text, _font, bloodsnap_hex_nscolor(0xF5F7FCu, 1.0));
         _textSize = [_attrText size];
         CGFloat tipW = ceil(_textSize.width) + padX * 2.0 + 2.0;
 
@@ -1326,80 +1326,80 @@ typedef struct {
     const char *tip_zh_hans;
     const char *tip_zh_hant;
     const char *tip_en;
-} myss_toolbar_spec_t;
+} bloodsnap_toolbar_spec_t;
 
-static const myss_toolbar_spec_t kMyssToolbarSpecs[] = {
-    { MYSS_BAR_UNDO,         NO, "arrow.uturn.backward",   "撤销 (⌘Z)",                      "還原 (⌘Z)",                       "Undo (⌘Z)" },
-    { MYSS_BAR_REDO, YES, "arrow.uturn.forward", "重做 (⌘⇧Z)", "重做 (⌘⇧Z)", "Redo (⌘⇧Z)" },
-    { MYSS_BAR_TOOL_RECT, NO, "rectangle", "矩形 (R) / 椭圆 (⇧R) / 聚光灯", "矩形 (R) / 橢圓 (⇧R) / 聚光燈", "Rectangle (R) / Ellipse (⇧R) / Spotlight" },
-    { MYSS_BAR_TOOL_PEN, NO, "pencil", "画笔 (D) / 荧光笔 (⇧D) / 直线 (4)", "畫筆 (D) / 螢光筆 (⇧D) / 直線 (4)", "Pen (D) / Highlighter (⇧D) / Line (4)" },
-    { MYSS_BAR_TOOL_ARROW,   NO,  "arrow.up.right",         "箭头指示 (3 / A)",               "箭頭指示 (3 / A)",                "Arrow (3 / A)" },
-    { MyssOverlayToolText, NO, "character", "文字 (W) · Shift+回车换行 · 拖出引导线 · 胶囊底 (K)", "文字 (W) · Shift+回車換行 · 拖出引導線 · 膠囊底 (K)", "Text (W) · Shift+Return for newline · Drag for callout · Capsule (K)" },
-    { MYSS_BAR_TOOL_COUNTER, NO, "1.circle", "步骤序号 (7 / N) · 拖出箭头", "步驟序號 (7 / N) · 拖出箭頭", "Steps (7 / N) · Drag for arrow" },
-    { MYSS_BAR_TOOL_MOSAIC, NO, "checkerboard.rectangle", "马赛克 (M) / 毛玻璃 (⇧M)", "馬賽克 (M) / 毛玻璃 (⇧M)", "Mosaic (M) / Blur (⇧M)" },
-    { MyssOverlayToolEraser, YES, "eraser", "橡皮擦 (E)", "橡皮擦 (E)", "Eraser (E)" },
-    { MYSS_BAR_LONGSHOT, NO, "myss.longshot", "滚动长截图", "捲動長截圖", "Scrolling capture" },
-    { MYSS_BAR_RECORD, NO, "video", "选区录屏（⌥ 点击录制 GIF）", "選區錄影（⌥ 點擊錄製 GIF）", "Record selection (⌥ click for GIF)" },
-    { MYSS_BAR_OCR, NO, "text.viewfinder", "提取文字 (T)", "擷取文字 (T)", "Extract text (T)" },
-    { MYSS_BAR_FORMULA, NO, "function", "识别公式文本 (⇧T)", "辨識公式文字 (⇧T)", "Read formula text (⇧T)" },
-    { MYSS_BAR_TRANSLATE, YES, "character.bubble", "原位翻译 (Y) · 双栏 (⌥Y)", "原位翻譯 (Y) · 雙欄 (⌥Y)", "Translate in place (Y) · Compare (⌥Y)" },
-    { MYSS_BAR_PIN,          NO,  "pin",                    "贴到桌面 (P)",                   "貼到桌面 (P)",                    "Pin to desktop (P)" },
-    { MYSS_BAR_SAVE, NO, "square.and.arrow.down", "保存到默认目录 (S)", "儲存至預設目錄 (S)", "Save to default folder (S)" },
-    { MYSS_BAR_SAVE_AS, NO, "chevron.down", "选择目录或另存为… (⌘S)", "選擇目錄或另存為… (⌘S)", "Choose folder or save as… (⌘S)" },
-    { MYSS_BAR_CANCEL,       NO,  "xmark",                  "直接退出截图 (Esc / Q)",         "直接退出截圖 (Esc / Q)",          "Exit capture (Esc / Q)" },
-    { MYSS_BAR_COPY,         NO,  "checkmark",              "复制到剪贴板 (↩ / ⌘C / 双击选区)", "複製到剪貼簿 (↩ / ⌘C / 按兩下選區)", "Copy to clipboard (↩ / ⌘C / double-click)" },
+static const bloodsnap_toolbar_spec_t kBloodSnapToolbarSpecs[] = {
+    { BLOODSNAP_BAR_UNDO,         NO, "arrow.uturn.backward",   "撤销 (⌘Z)",                      "還原 (⌘Z)",                       "Undo (⌘Z)" },
+    { BLOODSNAP_BAR_REDO, YES, "arrow.uturn.forward", "重做 (⌘⇧Z)", "重做 (⌘⇧Z)", "Redo (⌘⇧Z)" },
+    { BLOODSNAP_BAR_TOOL_RECT, NO, "rectangle", "矩形 (R) / 椭圆 (⇧R) / 聚光灯", "矩形 (R) / 橢圓 (⇧R) / 聚光燈", "Rectangle (R) / Ellipse (⇧R) / Spotlight" },
+    { BLOODSNAP_BAR_TOOL_PEN, NO, "pencil", "画笔 (D) / 荧光笔 (⇧D) / 直线 (4)", "畫筆 (D) / 螢光筆 (⇧D) / 直線 (4)", "Pen (D) / Highlighter (⇧D) / Line (4)" },
+    { BLOODSNAP_BAR_TOOL_ARROW,   NO,  "arrow.up.right",         "箭头指示 (3 / A)",               "箭頭指示 (3 / A)",                "Arrow (3 / A)" },
+    { BloodSnapOverlayToolText, NO, "character", "文字 (W) · Shift+回车换行 · 拖出引导线 · 胶囊底 (K)", "文字 (W) · Shift+回車換行 · 拖出引導線 · 膠囊底 (K)", "Text (W) · Shift+Return for newline · Drag for callout · Capsule (K)" },
+    { BLOODSNAP_BAR_TOOL_COUNTER, NO, "1.circle", "步骤序号 (7 / N) · 拖出箭头", "步驟序號 (7 / N) · 拖出箭頭", "Steps (7 / N) · Drag for arrow" },
+    { BLOODSNAP_BAR_TOOL_MOSAIC, NO, "checkerboard.rectangle", "马赛克 (M) / 毛玻璃 (⇧M)", "馬賽克 (M) / 毛玻璃 (⇧M)", "Mosaic (M) / Blur (⇧M)" },
+    { BloodSnapOverlayToolEraser, YES, "eraser", "橡皮擦 (E)", "橡皮擦 (E)", "Eraser (E)" },
+    { BLOODSNAP_BAR_LONGSHOT, NO, "bloodsnap.longshot", "滚动长截图", "捲動長截圖", "Scrolling capture" },
+    { BLOODSNAP_BAR_RECORD, NO, "video", "选区录屏（⌥ 点击录制 GIF）", "選區錄影（⌥ 點擊錄製 GIF）", "Record selection (⌥ click for GIF)" },
+    { BLOODSNAP_BAR_OCR, NO, "text.viewfinder", "提取文字 (T)", "擷取文字 (T)", "Extract text (T)" },
+    { BLOODSNAP_BAR_FORMULA, NO, "function", "识别公式文本 (⇧T)", "辨識公式文字 (⇧T)", "Read formula text (⇧T)" },
+    { BLOODSNAP_BAR_TRANSLATE, YES, "character.bubble", "原位翻译 (Y) · 双栏 (⌥Y)", "原位翻譯 (Y) · 雙欄 (⌥Y)", "Translate in place (Y) · Compare (⌥Y)" },
+    { BLOODSNAP_BAR_PIN,          NO,  "pin",                    "贴到桌面 (P)",                   "貼到桌面 (P)",                    "Pin to desktop (P)" },
+    { BLOODSNAP_BAR_SAVE, NO, "square.and.arrow.down", "保存到默认目录 (S)", "儲存至預設目錄 (S)", "Save to default folder (S)" },
+    { BLOODSNAP_BAR_SAVE_AS, NO, "chevron.down", "选择目录或另存为… (⌘S)", "選擇目錄或另存為… (⌘S)", "Choose folder or save as… (⌘S)" },
+    { BLOODSNAP_BAR_CANCEL,       NO,  "xmark",                  "直接退出截图 (Esc / Q)",         "直接退出截圖 (Esc / Q)",          "Exit capture (Esc / Q)" },
+    { BLOODSNAP_BAR_COPY,         NO,  "checkmark",              "复制到剪贴板 (↩ / ⌘C / 双击选区)", "複製到剪貼簿 (↩ / ⌘C / 按兩下選區)", "Copy to clipboard (↩ / ⌘C / double-click)" },
 };
 
-enum { MYSS_TOOLBAR_ITEM_COUNT = (int)(sizeof(kMyssToolbarSpecs) / sizeof(kMyssToolbarSpecs[0])) };
+enum { BLOODSNAP_TOOLBAR_ITEM_COUNT = (int)(sizeof(kBloodSnapToolbarSpecs) / sizeof(kBloodSnapToolbarSpecs[0])) };
 
 typedef struct {
     int action_id;
     NSRect frame;
-} myss_toolbar_slot_t;
+} bloodsnap_toolbar_slot_t;
 
-static MyssOverlayTool myss_group(MyssOverlayTool tool) {
+static BloodSnapOverlayTool bloodsnap_group(BloodSnapOverlayTool tool) {
     switch (tool) {
-        case MyssOverlayToolSpotlight: case MyssOverlayToolEllipse: return MyssOverlayToolRect;
-        case MyssOverlayToolHighlight: case MyssOverlayToolLine: return MyssOverlayToolPen;
-        case MyssOverlayToolBlur: return MyssOverlayToolMosaic;
+        case BloodSnapOverlayToolSpotlight: case BloodSnapOverlayToolEllipse: return BloodSnapOverlayToolRect;
+        case BloodSnapOverlayToolHighlight: case BloodSnapOverlayToolLine: return BloodSnapOverlayToolPen;
+        case BloodSnapOverlayToolBlur: return BloodSnapOverlayToolMosaic;
         default: return tool;
     }
 }
 
-static BOOL myss_grouped(int aid) {
-    return aid==MYSS_BAR_TOOL_RECT || aid==MYSS_BAR_TOOL_PEN || aid==MYSS_BAR_TOOL_ARROW || aid==MyssOverlayToolText || aid==MYSS_BAR_TOOL_MOSAIC;
+static BOOL bloodsnap_grouped(int aid) {
+    return aid==BLOODSNAP_BAR_TOOL_RECT || aid==BLOODSNAP_BAR_TOOL_PEN || aid==BLOODSNAP_BAR_TOOL_ARROW || aid==BloodSnapOverlayToolText || aid==BLOODSNAP_BAR_TOOL_MOSAIC;
 }
 
-@interface MyssOverlayBarSurface : NSView
+@interface BloodSnapOverlayBarSurface : NSView
 @property (readonly) BOOL darkSurface;
 @end
 
-@implementation MyssOverlayBarSurface
+@implementation BloodSnapOverlayBarSurface
 - (BOOL)darkSurface {
     return [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
 }
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirtyRect {
     CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
-    myss_fx_bar_radius(ctx,self.bounds,self.darkSurface,self.bounds.size.height==32 ? 8 : 8.5);
+    bloodsnap_fx_bar_radius(ctx,self.bounds,self.darkSurface,self.bounds.size.height==32 ? 8 : 8.5);
 }
 @end
 
-@interface MyssOverlayToolbarView : MyssOverlayBarSurface {
-    MyssOverlayLang _lang;
+@interface BloodSnapOverlayToolbarView : BloodSnapOverlayBarSurface {
+    BloodSnapOverlayLang _lang;
     CGFloat _scale;
-    MyssOverlayTool _activeTool;
+    BloodSnapOverlayTool _activeTool;
     int _hoveredAction;
     BOOL _canUndo;
     NSInteger _counterBadge;
     BOOL _editingPin;
     NSAttributedString *_copyAttr;
     NSSize _copyTextSz;
-    myss_toolbar_slot_t _slots[MYSS_TOOLBAR_ITEM_COUNT];
+    bloodsnap_toolbar_slot_t _slots[BLOODSNAP_TOOLBAR_ITEM_COUNT];
 }
-- (instancetype)initWithLang:(MyssOverlayLang)lang scale:(CGFloat)scale;
+- (instancetype)initWithLang:(BloodSnapOverlayLang)lang scale:(CGFloat)scale;
 - (void)releaseIconResources;
-- (void)setActiveTool:(MyssOverlayTool)tool;
+- (void)setActiveTool:(BloodSnapOverlayTool)tool;
 - (void)setHoveredAction:(int)actionId;
 @property(nonatomic) BOOL canRedo;
 - (void)setCanUndo:(BOOL)canUndo;
@@ -1410,40 +1410,40 @@ static BOOL myss_grouped(int aid) {
 - (void)positionForSelection:(NSRect)selRect inBounds:(NSRect)bounds;
 @end
 
-@implementation MyssOverlayToolbarView
+@implementation BloodSnapOverlayToolbarView
 
 - (NSString *)copyButtonLabel {
     switch (_lang) {
-        case MyssLangZhHant: return @"複製";
-        case MyssLangEn:     return @"Copy";
-        case MyssLangZhHans:
+        case BloodSnapLangZhHant: return @"複製";
+        case BloodSnapLangEn:     return @"Copy";
+        case BloodSnapLangZhHans:
         default:             return @"复制";
     }
 }
 
 - (void)configureForPin {
     _editingPin=YES;
-    _copyAttr=myss_make_attr_str(_lang==MyssLangEn?@"Done":@"完成",[NSFont systemFontOfSize:12 weight:NSFontWeightMedium],NSColor.whiteColor);
-    CGFloat shift=NSMinX([self buttonRectForAction:MYSS_BAR_CANCEL])-NSMinX([self buttonRectForAction:MYSS_BAR_LONGSHOT]);
-    for (int i=0;i<MYSS_TOOLBAR_ITEM_COUNT;i++) {
+    _copyAttr=bloodsnap_make_attr_str(_lang==BloodSnapLangEn?@"Done":@"完成",[NSFont systemFontOfSize:12 weight:NSFontWeightMedium],NSColor.whiteColor);
+    CGFloat shift=NSMinX([self buttonRectForAction:BLOODSNAP_BAR_CANCEL])-NSMinX([self buttonRectForAction:BLOODSNAP_BAR_LONGSHOT]);
+    for (int i=0;i<BLOODSNAP_TOOLBAR_ITEM_COUNT;i++) {
         int action=_slots[i].action_id;
-        if (action==MYSS_BAR_CANCEL || action==MYSS_BAR_COPY) _slots[i].frame.origin.x-=shift;
-        else if (action==MYSS_BAR_LONGSHOT || action==MYSS_BAR_RECORD || action==MYSS_BAR_OCR || action==MYSS_BAR_FORMULA || action==MYSS_BAR_TRANSLATE || action==MYSS_BAR_PIN || action==MYSS_BAR_SAVE || action==MYSS_BAR_SAVE_AS) _slots[i].frame=NSZeroRect;
+        if (action==BLOODSNAP_BAR_CANCEL || action==BLOODSNAP_BAR_COPY) _slots[i].frame.origin.x-=shift;
+        else if (action==BLOODSNAP_BAR_LONGSHOT || action==BLOODSNAP_BAR_RECORD || action==BLOODSNAP_BAR_OCR || action==BLOODSNAP_BAR_FORMULA || action==BLOODSNAP_BAR_TRANSLATE || action==BLOODSNAP_BAR_PIN || action==BLOODSNAP_BAR_SAVE || action==BLOODSNAP_BAR_SAVE_AS) _slots[i].frame=NSZeroRect;
     }
     [self setFrameSize:NSMakeSize(NSWidth(self.frame)-shift,NSHeight(self.frame))];
     [self updateHistoryButtons];
 }
 
 - (NSString *)tooltipForAction:(int)actionId {
-    if (_editingPin && actionId==MYSS_BAR_COPY) return myss_ui(@"更新贴图 (↩)",@"更新貼圖 (↩)",@"Update pin (↩)");
-    for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
-        if (kMyssToolbarSpecs[i].action_id == actionId) {
+    if (_editingPin && actionId==BLOODSNAP_BAR_COPY) return bloodsnap_ui(@"更新贴图 (↩)",@"更新貼圖 (↩)",@"Update pin (↩)");
+    for (int i = 0; i < BLOODSNAP_TOOLBAR_ITEM_COUNT; i++) {
+        if (kBloodSnapToolbarSpecs[i].action_id == actionId) {
             const char *s = NULL;
             switch (_lang) {
-                case MyssLangZhHant: s = kMyssToolbarSpecs[i].tip_zh_hant; break;
-                case MyssLangEn:     s = kMyssToolbarSpecs[i].tip_en; break;
-                case MyssLangZhHans:
-                default:             s = kMyssToolbarSpecs[i].tip_zh_hans; break;
+                case BloodSnapLangZhHant: s = kBloodSnapToolbarSpecs[i].tip_zh_hant; break;
+                case BloodSnapLangEn:     s = kBloodSnapToolbarSpecs[i].tip_en; break;
+                case BloodSnapLangZhHans:
+                default:             s = kBloodSnapToolbarSpecs[i].tip_zh_hans; break;
             }
             return (s != NULL) ? [NSString stringWithUTF8String:s] : @"";
         }
@@ -1451,13 +1451,13 @@ static BOOL myss_grouped(int aid) {
     return @"";
 }
 
-- (instancetype)initWithLang:(MyssOverlayLang)lang scale:(CGFloat)scale {
+- (instancetype)initWithLang:(BloodSnapOverlayLang)lang scale:(CGFloat)scale {
     self = [super initWithFrame:NSMakeRect(0, 0, 520.0, 36.0)];
     if (self != nil) {
         _lang = lang;
         _scale = (scale >= 1.0) ? scale : 1.0;
-        _activeTool = MyssOverlayToolSelect;
-        _hoveredAction = MYSS_BAR_NONE;
+        _activeTool = BloodSnapOverlayToolSelect;
+        _hoveredAction = BLOODSNAP_BAR_NONE;
         _canUndo = NO;
         _counterBadge = 1;
         memset(_slots, 0, sizeof(_slots));
@@ -1471,25 +1471,25 @@ static BOOL myss_grouped(int aid) {
         const CGFloat divAdvance = 9.0;
 
         NSFont *copyFont = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
-        _copyAttr = myss_make_attr_str([self copyButtonLabel], copyFont, [NSColor whiteColor]);
+        _copyAttr = bloodsnap_make_attr_str([self copyButtonLabel], copyFont, [NSColor whiteColor]);
         _copyTextSz = [_copyAttr size];
-        NSImage *chk = myss_cached_sf_symbol(@"checkmark", 10.5, NSFontWeightSemibold, [NSColor whiteColor]);
+        NSImage *chk = bloodsnap_cached_sf_symbol(@"checkmark", 10.5, NSFontWeightSemibold, [NSColor whiteColor]);
         CGFloat checkW = (chk != nil && chk.size.width > 1.0) ? fmin(13.0, ceil(chk.size.width)) : 11.0;
         CGFloat copyContentW = checkW + 4.0 + ceil(_copyTextSz.width);
-        CGFloat copyBtnW = _lang == MyssLangEn ? fmax(62.0, copyContentW + 20.0) : 62;
+        CGFloat copyBtnW = _lang == BloodSnapLangEn ? fmax(62.0, copyContentW + 20.0) : 62;
 
         CGFloat x = 16;
-        for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
-            BOOL isCopy = (kMyssToolbarSpecs[i].action_id == MYSS_BAR_COPY);
-            CGFloat w = isCopy ? copyBtnW : myss_grouped(kMyssToolbarSpecs[i].action_id) ? 36 : iconBtnW;
-            _slots[i].action_id = kMyssToolbarSpecs[i].action_id;
-            if (_slots[i].action_id==MYSS_BAR_SAVE) w=24;
-            if (_slots[i].action_id==MYSS_BAR_SAVE_AS) w=13;
+        for (int i = 0; i < BLOODSNAP_TOOLBAR_ITEM_COUNT; i++) {
+            BOOL isCopy = (kBloodSnapToolbarSpecs[i].action_id == BLOODSNAP_BAR_COPY);
+            CGFloat w = isCopy ? copyBtnW : bloodsnap_grouped(kBloodSnapToolbarSpecs[i].action_id) ? 36 : iconBtnW;
+            _slots[i].action_id = kBloodSnapToolbarSpecs[i].action_id;
+            if (_slots[i].action_id==BLOODSNAP_BAR_SAVE) w=24;
+            if (_slots[i].action_id==BLOODSNAP_BAR_SAVE_AS) w=13;
             if (isCopy) x+=2;
             _slots[i].frame = NSMakeRect(x,padY+(isCopy?.5:0),w,btnH-(isCopy?1:0));
             x += w;
-            if (i + 1 < MYSS_TOOLBAR_ITEM_COUNT && _slots[i].action_id!=MYSS_BAR_SAVE) {
-                x += kMyssToolbarSpecs[i].divider_after ? divAdvance : gap;
+            if (i + 1 < BLOODSNAP_TOOLBAR_ITEM_COUNT && _slots[i].action_id!=BLOODSNAP_BAR_SAVE) {
+                x += kBloodSnapToolbarSpecs[i].divider_after ? divAdvance : gap;
             }
         }
         CGFloat totalW = ceil(x + padX);
@@ -1497,12 +1497,12 @@ static BOOL myss_grouped(int aid) {
 
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
-        self.layer.actions = myss_no_actions_dict();
+        self.layer.actions = bloodsnap_no_actions_dict();
         self.layer.opaque = NO;
         self.layer.backgroundColor = nil;
         self.layer.masksToBounds = NO;
         self.layer.contentsScale = _scale;
-        self.layer.shadowColor = myss_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
+        self.layer.shadowColor = bloodsnap_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
         self.layer.shadowOpacity = 0.46f;
         self.layer.shadowRadius = 11.0;
         self.layer.shadowOffset = CGSizeMake(0.0, 4.0);
@@ -1525,52 +1525,52 @@ static BOOL myss_grouped(int aid) {
     [super drawRect:dirtyRect];
 
     BOOL dark=self.darkSurface;
-    CGContextSetFillColorWithColor(ctx,[myss_fx_color(dark?0x7a8699:0x798395) colorWithAlphaComponent:.55].CGColor);
+    CGContextSetFillColorWithColor(ctx,[bloodsnap_fx_color(dark?0x7a8699:0x798395) colorWithAlphaComponent:.55].CGColor);
     for (int x=8;x<=13;x+=5) for (int y=13;y<=22;y+=(y==13?4:5)) CGContextFillEllipseInRect(ctx,CGRectMake(x-1,y-1,2,2));
-    NSColor *iconNormalColor = myss_fx_color(dark?0xf2f5fa:0x141923);
-    NSColor *secondary = myss_fx_color(dark?0xa3afc2:0x515b6d);
-    NSColor *iconActiveColor = myss_fx_color(dark?0x4a96ff:0x0c6ef3);
+    NSColor *iconNormalColor = bloodsnap_fx_color(dark?0xf2f5fa:0x141923);
+    NSColor *secondary = bloodsnap_fx_color(dark?0xa3afc2:0x515b6d);
+    NSColor *iconActiveColor = bloodsnap_fx_color(dark?0x4a96ff:0x0c6ef3);
 
-    for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
+    for (int i = 0; i < BLOODSNAP_TOOLBAR_ITEM_COUNT; i++) {
         if (i<2 && !_canUndo && !_canRedo) continue;
         int aid = _slots[i].action_id;
         NSRect bf = _slots[i].frame;
         if (NSIsEmptyRect(bf)) continue;
         BOOL isHovered = (_hoveredAction == aid);
 
-        if (aid == MYSS_BAR_COPY) {
-            myss_draw_copy_button(ctx,bf,dark,isHovered,_copyAttr,_scale);
+        if (aid == BLOODSNAP_BAR_COPY) {
+            bloodsnap_draw_copy_button(ctx,bf,dark,isHovered,_copyAttr,_scale);
         } else {
-            BOOL isActive = myss_group(_activeTool)==aid;
-            BOOL disabled = (aid==MYSS_BAR_UNDO && !_canUndo) || (aid==MYSS_BAR_REDO && !_canRedo);
+            BOOL isActive = bloodsnap_group(_activeTool)==aid;
+            BOOL disabled = (aid==BLOODSNAP_BAR_UNDO && !_canUndo) || (aid==BLOODSNAP_BAR_REDO && !_canRedo);
             BOOL showHover = isHovered && !disabled;
             CGFloat alpha = disabled ? .3 : .96;
 
             if (isActive) {
-                myss_fx_round(ctx,bf,5.5,[myss_fx_color(dark?0x4790ff:0x0c6ef3) colorWithAlphaComponent:(dark?51:33)/255.],0);
-                myss_fx_round(ctx,NSInsetRect(bf,.5,.5),5,[iconActiveColor colorWithAlphaComponent:.35],1);
+                bloodsnap_fx_round(ctx,bf,5.5,[bloodsnap_fx_color(dark?0x4790ff:0x0c6ef3) colorWithAlphaComponent:(dark?51:33)/255.],0);
+                bloodsnap_fx_round(ctx,NSInsetRect(bf,.5,.5),5,[iconActiveColor colorWithAlphaComponent:.35],1);
             } else if (showHover) {
-                myss_fx_round(ctx,bf,5.5,[myss_fx_color(dark?0xffffff:0x0f1c38) colorWithAlphaComponent:(dark?23:17)/255.],0);
+                bloodsnap_fx_round(ctx,bf,5.5,[bloodsnap_fx_color(dark?0xffffff:0x0f1c38) colorWithAlphaComponent:(dark?23:17)/255.],0);
             }
 
-            NSString *symName = [NSString stringWithUTF8String:kMyssToolbarSpecs[i].symbol_name];
-            if (aid == MYSS_BAR_TOOL_COUNTER) {
+            NSString *symName = [NSString stringWithUTF8String:kBloodSnapToolbarSpecs[i].symbol_name];
+            if (aid == BLOODSNAP_BAR_TOOL_COUNTER) {
                 NSString *dyn = [NSString stringWithFormat:@"%ld.circle", (long)_counterBadge];
                 if ([NSImage imageWithSystemSymbolName:dyn accessibilityDescription:nil] != nil) {
                     symName = dyn;
                 }
             }
-            NSColor *col = isActive ? iconActiveColor : (aid==MYSS_BAR_CANCEL ? secondary : iconNormalColor);
-            if (_editingPin && aid==MYSS_BAR_CANCEL) col=myss_fx_color(dark?0xf65d61:0xdc2626);
-            if (myss_grouped(aid) || aid==MYSS_BAR_SAVE_AS) {
+            NSColor *col = isActive ? iconActiveColor : (aid==BLOODSNAP_BAR_CANCEL ? secondary : iconNormalColor);
+            if (_editingPin && aid==BLOODSNAP_BAR_CANCEL) col=bloodsnap_fx_color(dark?0xf65d61:0xdc2626);
+            if (bloodsnap_grouped(aid) || aid==BLOODSNAP_BAR_SAVE_AS) {
                 if (isActive) {
-                    if (_activeTool==MyssOverlayToolEllipse) symName=@"circle";
-                    if (_activeTool==MyssOverlayToolSpotlight) symName=@"light.max";
-                    if (_activeTool==MyssOverlayToolBlur) symName=@"drop.circle";
-                    if (_activeTool==MyssOverlayToolHighlight) symName=@"highlighter";
-                    if (_activeTool==MyssOverlayToolLine) symName=@"line.diagonal";
+                    if (_activeTool==BloodSnapOverlayToolEllipse) symName=@"circle";
+                    if (_activeTool==BloodSnapOverlayToolSpotlight) symName=@"light.max";
+                    if (_activeTool==BloodSnapOverlayToolBlur) symName=@"drop.circle";
+                    if (_activeTool==BloodSnapOverlayToolHighlight) symName=@"highlighter";
+                    if (_activeTool==BloodSnapOverlayToolLine) symName=@"line.diagonal";
                 }
-                CGFloat cx=aid==MYSS_BAR_SAVE_AS ? NSMidX(bf)-1 : NSMaxX(bf)-8, cy=NSMidY(bf)+.5;
+                CGFloat cx=aid==BLOODSNAP_BAR_SAVE_AS ? NSMidX(bf)-1 : NSMaxX(bf)-8, cy=NSMidY(bf)+.5;
                 CGContextSaveGState(ctx);
                 CGContextSetStrokeColorWithColor(ctx,[(isActive?iconActiveColor:secondary) colorWithAlphaComponent:isActive?.85:.65].CGColor);
                 CGContextSetLineWidth(ctx,1.2);
@@ -1581,29 +1581,29 @@ static BOOL myss_grouped(int aid) {
                 CGContextAddLineToPoint(ctx,cx+2,cy-.9);
                 CGContextStrokePath(ctx);
                 CGContextRestoreGState(ctx);
-                if (aid==MYSS_BAR_SAVE_AS) continue;
+                if (aid==BLOODSNAP_BAR_SAVE_AS) continue;
                 bf.size.width-=9;
             }
             CGFloat pt=14;
             NSFontWeight weight=NSFontWeightMedium;
             if ([symName isEqual:@"pencil"]) { pt=15; weight=NSFontWeightSemibold; }
-            else if (aid==MYSS_BAR_TOOL_ARROW) weight=NSFontWeightSemibold;
-            else if (aid==MyssOverlayToolText) { pt=14.5; weight=NSFontWeightSemibold; }
-            else if (aid==MYSS_BAR_CANCEL) { pt=13.5; weight=NSFontWeightSemibold; }
-            else if (aid==MYSS_BAR_OCR || aid==MYSS_BAR_TOOL_COUNTER || [symName isEqual:@"function"] || [symName isEqual:@"character.bubble"]) pt=15;
-            else if (aid==MYSS_BAR_TOOL_MOSAIC || aid==MyssOverlayToolEraser || aid==MYSS_BAR_PIN || aid==MYSS_BAR_SAVE) pt=14.5;
-            myss_draw_ink(ctx,symName,pt,weight,NSMakePoint(NSMidX(bf),NSMidY(bf)),[col colorWithAlphaComponent:alpha]);
+            else if (aid==BLOODSNAP_BAR_TOOL_ARROW) weight=NSFontWeightSemibold;
+            else if (aid==BloodSnapOverlayToolText) { pt=14.5; weight=NSFontWeightSemibold; }
+            else if (aid==BLOODSNAP_BAR_CANCEL) { pt=13.5; weight=NSFontWeightSemibold; }
+            else if (aid==BLOODSNAP_BAR_OCR || aid==BLOODSNAP_BAR_TOOL_COUNTER || [symName isEqual:@"function"] || [symName isEqual:@"character.bubble"]) pt=15;
+            else if (aid==BLOODSNAP_BAR_TOOL_MOSAIC || aid==BloodSnapOverlayToolEraser || aid==BLOODSNAP_BAR_PIN || aid==BLOODSNAP_BAR_SAVE) pt=14.5;
+            bloodsnap_draw_ink(ctx,symName,pt,weight,NSMakePoint(NSMidX(bf),NSMidY(bf)),[col colorWithAlphaComponent:alpha]);
         }
 
-        if (kMyssToolbarSpecs[i].divider_after && i + 1 < MYSS_TOOLBAR_ITEM_COUNT) {
+        if (kBloodSnapToolbarSpecs[i].divider_after && i + 1 < BLOODSNAP_TOOLBAR_ITEM_COUNT) {
             CGFloat dx = NSMaxX(bf)+4;
-            [[myss_fx_color(dark?0xffffff:0x141f33) colorWithAlphaComponent:(dark?26:28)/255.] setFill];
+            [[bloodsnap_fx_color(dark?0xffffff:0x141f33) colorWithAlphaComponent:(dark?26:28)/255.] setFill];
             NSRectFillUsingOperation(NSMakeRect(dx, floor((b.size.height - 20.0) * 0.5), 1, 20.0), NSCompositingOperationSourceOver);
         }
     }
 }
 
-- (void)setActiveTool:(MyssOverlayTool)tool {
+- (void)setActiveTool:(BloodSnapOverlayTool)tool {
     if (_activeTool == tool) return;
     _activeTool = tool;
     [self setNeedsDisplay:YES];
@@ -1623,7 +1623,7 @@ static BOOL myss_grouped(int aid) {
         bar.origin.x = fmax(4,bar.origin.x-delta);
         bar.size.width += delta;
         self.frame = bar;
-        for (int i=2;i<MYSS_TOOLBAR_ITEM_COUNT;i++) _slots[i].frame.origin.x += delta;
+        for (int i=2;i<BLOODSNAP_TOOLBAR_ITEM_COUNT;i++) _slots[i].frame.origin.x += delta;
     }
     CGPathRef shadow = CGPathCreateWithRoundedRect(self.bounds,8.5,8.5,NULL);
     self.layer.shadowPath = shadow;
@@ -1651,18 +1651,18 @@ static BOOL myss_grouped(int aid) {
 }
 
 - (int)hitTestActionAtLocalPoint:(NSPoint)localPt outButtonRect:(NSRect *)outRect {
-    for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
+    for (int i = 0; i < BLOODSNAP_TOOLBAR_ITEM_COUNT; i++) {
         if (i<2 && !_canUndo && !_canRedo) continue;
         if (NSPointInRect(localPt, _slots[i].frame)) {
             if (outRect != NULL) *outRect = _slots[i].frame;
             return _slots[i].action_id;
         }
     }
-    return MYSS_BAR_NONE;
+    return BLOODSNAP_BAR_NONE;
 }
 
 - (NSRect)buttonRectForAction:(int)actionId {
-    for (int i = 0; i < MYSS_TOOLBAR_ITEM_COUNT; i++) {
+    for (int i = 0; i < BLOODSNAP_TOOLBAR_ITEM_COUNT; i++) {
         if (_slots[i].action_id == actionId) return _slots[i].frame;
     }
     return NSZeroRect;
@@ -1692,10 +1692,10 @@ static BOOL myss_grouped(int aid) {
 
 /* ---- Overlay Panel ---- */
 
-@interface MyssOverlayPanel : NSPanel
+@interface BloodSnapOverlayPanel : NSPanel
 @end
 
-@implementation MyssOverlayPanel
+@implementation BloodSnapOverlayPanel
 - (NSRect)constrainFrameRect:(NSRect)frame toScreen:(__unused NSScreen *)screen { return frame; }
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
@@ -1703,13 +1703,13 @@ static BOOL myss_grouped(int aid) {
 
 /* ---- Pure GPU Layer-Backed Overlay View (ZERO full-screen -drawRect:) ---- */
 
-static const uint32_t myss_palette[] = {0xff3b30,0xff9500,0xffcc00,0x34c759,0x007aff,0xffffff};
-enum { MyssStyleShape=200, MyssStyleArrow=210, MyssStyleDash=220, MyssStyleCapsule, MyssStyleClear, MyssStylePicker, MyssStyleColor=230, MyssStyleSize=250 };
+static const uint32_t bloodsnap_palette[] = {0xff3b30,0xff9500,0xffcc00,0x34c759,0x007aff,0xffffff};
+enum { BloodSnapStyleShape=200, BloodSnapStyleArrow=210, BloodSnapStyleDash=220, BloodSnapStyleCapsule, BloodSnapStyleClear, BloodSnapStylePicker, BloodSnapStyleColor=230, BloodSnapStyleSize=250 };
 #import "overlay_style_bar.h"
 
-@interface MyssOverlayView : NSView <NSTextFieldDelegate> {
-    MyssOverlayEffects *_effects;
-    MyssSidePills *_pills;
+@interface BloodSnapOverlayView : NSView <NSTextFieldDelegate> {
+    BloodSnapOverlayEffects *_effects;
+    BloodSnapSidePills *_pills;
     CALayer *_effectsPreview;
     BOOL _redactionRunning;
     NSInteger _recognitionMode;
@@ -1722,11 +1722,11 @@ enum { MyssStyleShape=200, MyssStyleArrow=210, MyssStyleDash=220, MyssStyleCapsu
     uint32_t _imgH;
     double _scale;
     int32_t _colorSpaceTag;
-    MyssOverlayLang _lang;
+    BloodSnapOverlayLang _lang;
     NSArray<NSValue *> *_snapRects;
     CGPoint _quartzOrigin;
     CGDirectDisplayID _displayID;
-    MyssCaliper *_caliper;
+    BloodSnapCaliper *_caliper;
     NSRect _measured, _indexedWindow;
     NSMutableOrderedSet<NSValue *> *_snapIndex;
     NSArray<NSValue *> *_snapStack;
@@ -1751,11 +1751,11 @@ enum { MyssStyleShape=200, MyssStyleArrow=210, MyssStyleDash=220, MyssStyleCapsu
     CALayer *_handleLayers[8];
 
     /* Dedicated subviews */
-    MyssOverlayAnnotationsView *_annotationsView;
-    MyssOverlayDimHudView *_dimHudView;
-    MyssOverlayMagnifierView *_magnifierView;
-    MyssOverlayToolbarView *_toolbarView;
-    MyssOverlayTooltipView *_tooltipView;
+    BloodSnapOverlayAnnotationsView *_annotationsView;
+    BloodSnapOverlayDimHudView *_dimHudView;
+    BloodSnapOverlayMagnifierView *_magnifierView;
+    BloodSnapOverlayToolbarView *_toolbarView;
+    BloodSnapOverlayTooltipView *_tooltipView;
 
     /* Interactive state */
     BOOL _hasSelection;
@@ -1774,42 +1774,42 @@ enum { MyssStyleShape=200, MyssStyleArrow=210, MyssStyleDash=220, MyssStyleCapsu
     BOOL _isDraggingSelection;
     NSPoint _dragOrigin;
     NSRect _dragStartRect;
-    MyssOverlayHandle _activeHandle;
+    BloodSnapOverlayHandle _activeHandle;
 
     NSPoint _mousePt;
     BOOL _hasMouse;
     int _hoveredBarAction;
     NSTrackingArea *_trackingArea;
 
-    MyssOverlayTool _activeTool;
-    NSMutableArray<MyssOverlayAnnotation *> *_annotations;
-    MyssOverlayAnnotation *_draftAnnotation;
+    BloodSnapOverlayTool _activeTool;
+    NSMutableArray<BloodSnapOverlayAnnotation *> *_annotations;
+    BloodSnapOverlayAnnotation *_draftAnnotation;
     NSRect _draftPrevDirtyRect;
     NSInteger _nextCounter;
-    NSMutableArray<NSArray<MyssOverlayAnnotation *> *> *_undoSteps, *_redoSteps;
-    MyssOverlayAnnotation *_styles[MyssOverlayToolEraser+1];
-    MyssOverlayTool _variants[MyssOverlayToolEraser+1];
-    MyssOverlayAnnotation *_dragOriginal, *_textDraft;
-    __weak MyssOverlayAnnotation *_scrollTarget;
+    NSMutableArray<NSArray<BloodSnapOverlayAnnotation *> *> *_undoSteps, *_redoSteps;
+    BloodSnapOverlayAnnotation *_styles[BloodSnapOverlayToolEraser+1];
+    BloodSnapOverlayTool _variants[BloodSnapOverlayToolEraser+1];
+    BloodSnapOverlayAnnotation *_dragOriginal, *_textDraft;
+    __weak BloodSnapOverlayAnnotation *_scrollTarget;
     NSTimeInterval _lastScrollTime;
     CGFloat _scrollRemainder;
     BOOL _scrollCheckpointed;
     NSInteger _editHandle;
     BOOL _edited, _erasing, _draggingBar;
     NSPoint _barOffset;
-    MyssStyleBar *_subbar;
+    BloodSnapStyleBar *_subbar;
     NSTextField *_textInput;
 }
-- (void)myssShowCorner;
-- (void)myssShowBackdrop;
-- (void)myssShowEffects;
-- (void)myssAutoRedact;
+- (void)bloodsnapShowCorner;
+- (void)bloodsnapShowBackdrop;
+- (void)bloodsnapShowEffects;
+- (void)bloodsnapAutoRedact;
 
 - (instancetype)initWithFrame:(NSRect)frame
                       cgImage:(CGImageRef)img
                         scale:(double)scale
                    colorSpace:(int32_t)csTag
-                         lang:(MyssOverlayLang)lang
+                         lang:(BloodSnapOverlayLang)lang
                     snapRects:(NSArray<NSValue *> *)snapRects;
 - (void)releaseMediaResources;
 - (void)refreshEffectsPreview;
@@ -1817,43 +1817,43 @@ enum { MyssStyleShape=200, MyssStyleArrow=210, MyssStyleDash=220, MyssStyleCapsu
 - (void)refreshAnnotations;
 @end
 
-@interface MyssCaptureSession : NSObject
-@property (strong) NSMutableArray<MyssOverlayPanel *> *panels;
-@property (weak) MyssOverlayView *active;
+@interface BloodSnapCaptureSession : NSObject
+@property (strong) NSMutableArray<BloodSnapOverlayPanel *> *panels;
+@property (weak) BloodSnapOverlayView *active;
 @property BOOL snapDisabled;
 @property uint32_t action;
 @property (strong) id activity;
 @property (strong) id observer;
 @property (copy) NSDictionary<NSValue *, NSNumber *> *owners;
 @end
-@implementation MyssCaptureSession
+@implementation BloodSnapCaptureSession
 @end
-static MyssCaptureSession *captureSession;
-void myss_set_capture_action(uint32_t action) { captureSession.action = action; }
+static BloodSnapCaptureSession *captureSession;
+void bloodsnap_set_capture_action(uint32_t action) { captureSession.action = action; }
 static CGDirectDisplayID lastDisplay;
 static NSRect lastSelection;
 
-static void myss_close_overlay_on_main(void) {
-    MyssCaptureSession *session = captureSession;
+static void bloodsnap_close_overlay_on_main(void) {
+    BloodSnapCaptureSession *session = captureSession;
     if (!session) return;
     captureSession = nil;
     if (session.observer) [NSNotificationCenter.defaultCenter removeObserver:session.observer];
-    for (MyssOverlayPanel *p in session.panels) {
-        [(MyssOverlayView *)p.contentView releaseMediaResources];
+    for (BloodSnapOverlayPanel *p in session.panels) {
+        [(BloodSnapOverlayView *)p.contentView releaseMediaResources];
         [p orderOut:nil];
         p.contentView = nil;
     }
     if (session.activity) [NSProcessInfo.processInfo endActivity:session.activity];
-    myss_mac_reclaim_memory();
+    bloodsnap_mac_reclaim_memory();
 }
 
-@implementation MyssOverlayView
+@implementation BloodSnapOverlayView
 
 - (instancetype)initWithFrame:(NSRect)frame
                       cgImage:(CGImageRef)img
                         scale:(double)scale
                    colorSpace:(int32_t)csTag
-                         lang:(MyssOverlayLang)lang
+                         lang:(BloodSnapOverlayLang)lang
                     snapRects:(NSArray<NSValue *> *)snapRects {
     self = [super initWithFrame:frame];
     if (self != nil) {
@@ -1861,29 +1861,29 @@ static void myss_close_overlay_on_main(void) {
         _imgW = (_backdropImage != NULL) ? (uint32_t)CGImageGetWidth(_backdropImage) : 0u;
         _imgH = (_backdropImage != NULL) ? (uint32_t)CGImageGetHeight(_backdropImage) : 0u;
         _scale = (scale > 0.0 && isfinite(scale)) ? scale : 2.0;
-        _colorSpaceTag = (csTag == MYSS_CS_DISPLAY_P3 || csTag == MYSS_CS_SRGB)
+        _colorSpaceTag = (csTag == BLOODSNAP_CS_DISPLAY_P3 || csTag == BLOODSNAP_CS_SRGB)
             ? csTag
-            : myss_overlay_detect_colorspace_tag(_backdropImage != NULL ? CGImageGetColorSpace(_backdropImage) : NULL);
+            : bloodsnap_overlay_detect_colorspace_tag(_backdropImage != NULL ? CGImageGetColorSpace(_backdropImage) : NULL);
         _lang = lang;
         _snapRects = snapRects ?: @[];
-        _activeTool = MyssOverlayToolSelect;
+        _activeTool = BloodSnapOverlayToolSelect;
         _annotations = [NSMutableArray array];
-        _effects = [MyssOverlayEffects new];
-        _effects.english = _lang == MyssLangEn;
-        _effects.traditional = _lang == MyssLangZhHant;
-        __weak MyssOverlayView *weakOverlay = self;
+        _effects = [BloodSnapOverlayEffects new];
+        _effects.english = _lang == BloodSnapLangEn;
+        _effects.traditional = _lang == BloodSnapLangZhHant;
+        __weak BloodSnapOverlayView *weakOverlay = self;
         _effects.changed = ^{ [weakOverlay refreshEffectsPreview]; };
         _undoSteps = [NSMutableArray array];
         _redoSteps = [NSMutableArray array];
-        for (int i=0;i<=MyssOverlayToolEraser;i++) {
-            _styles[i]=[MyssOverlayAnnotation new];
+        for (int i=0;i<=BloodSnapOverlayToolEraser;i++) {
+            _styles[i]=[BloodSnapOverlayAnnotation new];
             _styles[i].tool=i;
             _variants[i]=i;
         }
-        _styles[MyssOverlayToolHighlight].g=.8;
-        _styles[MyssOverlayToolHighlight].b=0;
+        _styles[BloodSnapOverlayToolHighlight].g=.8;
+        _styles[BloodSnapOverlayToolHighlight].b=0;
         _nextCounter = 1;
-        _hoveredBarAction = MYSS_BAR_NONE;
+        _hoveredBarAction = BLOODSNAP_BAR_NONE;
         _animatedSnapRect = NSZeroRect;
         _hasAnimatedSnap = NO;
         _snapDisplayLink = nil;
@@ -1896,12 +1896,12 @@ static void myss_close_overlay_on_main(void) {
         /* Pure GPU container layer: NEVER allocate a full-screen backing bitmap */
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
-        self.layer.actions = myss_no_actions_dict();
+        self.layer.actions = bloodsnap_no_actions_dict();
         self.layer.opaque = YES;
-        self.layer.backgroundColor = myss_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
+        self.layer.backgroundColor = bloodsnap_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
 
         CGFloat s = (CGFloat)_scale;
-        NSDictionary *noAct = myss_no_actions_dict();
+        NSDictionary *noAct = bloodsnap_no_actions_dict();
 
         /* 1. Opaque GPU backdrop layer (bound once to CGImageRef) */
         _backdropLayer = [CALayer layer];
@@ -1924,7 +1924,7 @@ static void myss_close_overlay_on_main(void) {
         _effectDraftBorderLayer.actions = noAct;
         _effectDraftBorderLayer.frame = self.bounds;
         _effectDraftBorderLayer.fillColor = NULL;
-        _effectDraftBorderLayer.strokeColor = myss_srgb_cgcolor(1.0, 1.0, 1.0, 0.72);
+        _effectDraftBorderLayer.strokeColor = bloodsnap_srgb_cgcolor(1.0, 1.0, 1.0, 0.72);
         _effectDraftBorderLayer.lineWidth = 1.0;
         _effectDraftBorderLayer.lineDashPattern = @[@4.0, @3.0];
         _effectDraftBorderLayer.contentsScale = s;
@@ -1933,7 +1933,7 @@ static void myss_close_overlay_on_main(void) {
         [self.layer addSublayer:_effectDraftBorderLayer];
 
         /* 2. Four solid dim veil layers */
-        CGColorRef veilColor = myss_srgb_cgcolor(0, 0, 0, 117.0/255);
+        CGColorRef veilColor = bloodsnap_srgb_cgcolor(0, 0, 0, 117.0/255);
         CALayer *veils[4];
         for (int i = 0; i < 4; i++) {
             CALayer *vl = [CALayer layer];
@@ -1955,7 +1955,7 @@ static void myss_close_overlay_on_main(void) {
         _veilRight.hidden = YES;
 
         /* 3. Dedicated lazy annotations subview (0-byte footprint while empty) */
-        _annotationsView = [[MyssOverlayAnnotationsView alloc] initWithFrame:NSZeroRect];
+        _annotationsView = [[BloodSnapOverlayAnnotationsView alloc] initWithFrame:NSZeroRect];
         _annotationsView.annotationsRef = _annotations;
         _annotationsView.hidden = YES;
         _annotationsView.layer.zPosition = 20.0;
@@ -1967,7 +1967,7 @@ static void myss_close_overlay_on_main(void) {
         _snapBorderLayer.frame = self.bounds;
         _snapBorderLayer.fillColor = nil;
         BOOL darkSnap = [[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua,NSAppearanceNameAqua]] isEqual:NSAppearanceNameDarkAqua];
-        _snapBorderLayer.strokeColor = myss_hex_cgcolor(darkSnap ? 0x4A96FF : 0x0C6EF3, 0.95);
+        _snapBorderLayer.strokeColor = bloodsnap_hex_cgcolor(darkSnap ? 0x4A96FF : 0x0C6EF3, 0.95);
         _snapBorderLayer.lineWidth = 2.0;
         _snapBorderLayer.contentsScale = s;
         _snapBorderLayer.hidden = YES;
@@ -1975,7 +1975,7 @@ static void myss_close_overlay_on_main(void) {
         [self.layer addSublayer:_snapBorderLayer];
 
         /* 5. Selection border (#338FFAFF 1.5pt) + 8 handle CALayers */
-        CGColorRef selBlue = myss_hex_cgcolor(0x338FFAu, 1.0);
+        CGColorRef selBlue = bloodsnap_hex_cgcolor(0x338FFAu, 1.0);
         _selectionBorderLayer = [CAShapeLayer layer];
         _selectionBorderLayer.actions = noAct;
         _selectionBorderLayer.frame = self.bounds;
@@ -1987,7 +1987,7 @@ static void myss_close_overlay_on_main(void) {
         _selectionBorderLayer.zPosition = 31.0;
         [self.layer addSublayer:_selectionBorderLayer];
 
-        CGColorRef whiteCol = myss_srgb_cgcolor(1.0, 1.0, 1.0, 1.0);
+        CGColorRef whiteCol = bloodsnap_srgb_cgcolor(1.0, 1.0, 1.0, 1.0);
         for (int i = 0; i < 8; i++) {
             CALayer *hl = [CALayer layer];
             hl.actions = noAct;
@@ -2004,37 +2004,37 @@ static void myss_close_overlay_on_main(void) {
         }
 
         /* 6. Dimensions HUD pill */
-        _dimHudView = [[MyssOverlayDimHudView alloc] initWithScale:s];
+        _dimHudView = [[BloodSnapOverlayDimHudView alloc] initWithScale:s];
         _dimHudView.hidden = YES;
         _dimHudView.layer.zPosition = 40.0;
         [self addSubview:_dimHudView];
 
         /* 7. Carbon Dark Porcelain bottom toolbar */
-        _toolbarView = [[MyssOverlayToolbarView alloc] initWithLang:_lang scale:s];
+        _toolbarView = [[BloodSnapOverlayToolbarView alloc] initWithLang:_lang scale:s];
         _toolbarView.hidden = YES;
         _toolbarView.layer.zPosition = 50.0;
-        _pills = [[MyssSidePills alloc] initWithEnglish:_effects.english traditional:_effects.traditional];
+        _pills = [[BloodSnapSidePills alloc] initWithEnglish:_effects.english traditional:_effects.traditional];
         _pills.hidden = YES;
         _pills.performSlot = ^(NSInteger slot, CGFloat delta, NSEventModifierFlags mods) {
             [weakOverlay usePill:slot delta:delta modifiers:mods];
         };
         [self addSubview:_pills];
         [self addSubview:_toolbarView];
-        _subbar = [MyssStyleBar new];
+        _subbar = [BloodSnapStyleBar new];
         _subbar.wantsLayer=YES;
         _subbar.layer.zPosition=51;
         _subbar.hidden=YES;
         [self addSubview:_subbar];
 
         /* 8. Floating dark translucent hover tooltip pill */
-        _tooltipView = [[MyssOverlayTooltipView alloc] initWithScale:s];
+        _tooltipView = [[BloodSnapOverlayTooltipView alloc] initWithScale:s];
         _tooltipView.hidden = YES;
         _tooltipView.layer.zPosition = 60.0;
         [self addSubview:_tooltipView];
 
         /* 9. 150x156pt GPU magnifier loupe */
         CGColorSpaceRef imgCS = (_backdropImage != NULL) ? CGImageGetColorSpace(_backdropImage) : NULL;
-        _magnifierView = [[MyssOverlayMagnifierView alloc] initWithScale:s colorSpace:imgCS];
+        _magnifierView = [[BloodSnapOverlayMagnifierView alloc] initWithScale:s colorSpace:imgCS];
         _magnifierView.readoutView.lang = lang;
         _magnifierView.hidden = YES;
         _magnifierView.layer.zPosition = 70.0;
@@ -2089,7 +2089,7 @@ static void myss_close_overlay_on_main(void) {
     _snapRects = nil;
 }
 
-static int32_t myss_pin_show_cgimage_on_main(
+static int32_t bloodsnap_pin_show_cgimage_on_main(
     CGImageRef cgImg,
     double scale,
     double x,
@@ -2097,7 +2097,7 @@ static int32_t myss_pin_show_cgimage_on_main(
     uint32_t *out_pin_id
 );
 
-static bool myss_overlay_write_cgimage_file(CGImageRef img, double scale, NSURL *url, bool isJpeg) {
+static bool bloodsnap_overlay_write_cgimage_file(CGImageRef img, double scale, NSURL *url, bool isJpeg) {
     if (img == NULL || url == nil) return false;
     CFStringRef uti = isJpeg ? (__bridge CFStringRef)UTTypeJPEG.identifier : (__bridge CFStringRef)UTTypePNG.identifier;
     CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, uti, 1, NULL);
@@ -2109,7 +2109,7 @@ static bool myss_overlay_write_cgimage_file(CGImageRef img, double scale, NSURL 
         @(dpi), (__bridge NSString *)kCGImagePropertyDPIHeight,
         nil];
     if (isJpeg) {
-        props[(__bridge NSString *)kCGImageDestinationLossyCompressionQuality] = @(myss_mac_jpeg_quality());
+        props[(__bridge NSString *)kCGImageDestinationLossyCompressionQuality] = @(bloodsnap_mac_jpeg_quality());
     }
     CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)props);
     bool ok = CGImageDestinationFinalize(dst);
@@ -2117,7 +2117,7 @@ static bool myss_overlay_write_cgimage_file(CGImageRef img, double scale, NSURL 
     return ok;
 }
 
-static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
+static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
     if (img == NULL) return nil;
     NSMutableData *out = [NSMutableData data];
     CGImageDestinationRef dst = CGImageDestinationCreateWithData(
@@ -2149,7 +2149,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 }
 
 - (void)activateDisplay {
-    MyssOverlayView *old = captureSession.active;
+    BloodSnapOverlayView *old = captureSession.active;
     if (old == self) return;
     if (old) {
         old->_hasMouse = NO;
@@ -2177,17 +2177,17 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     _backdropLayer.opaque=NO;
     [_toolbarView configureForPin];
     [_pills removeAllToolTips];
-    [_pills addToolTipRect:NSMakeRect(2,3,24,24) owner:myss_ui(@"圆角 (B)",@"圓角 (B)",@"Corners (B)") userData:NULL];
-    [_pills addToolTipRect:NSMakeRect(2,29,24,24) owner:myss_ui(@"水印 (J)",@"浮水印 (J)",@"Watermark (J)") userData:NULL];
-    [_pills addToolTipRect:NSMakeRect(2,55,24,24) owner:myss_ui(@"背景美化 (G)",@"背景美化 (G)",@"Backdrop (G)") userData:NULL];
+    [_pills addToolTipRect:NSMakeRect(2,3,24,24) owner:bloodsnap_ui(@"圆角 (B)",@"圓角 (B)",@"Corners (B)") userData:NULL];
+    [_pills addToolTipRect:NSMakeRect(2,29,24,24) owner:bloodsnap_ui(@"水印 (J)",@"浮水印 (J)",@"Watermark (J)") userData:NULL];
+    [_pills addToolTipRect:NSMakeRect(2,55,24,24) owner:bloodsnap_ui(@"背景美化 (G)",@"背景美化 (G)",@"Backdrop (G)") userData:NULL];
     [self syncSelectionChrome];
-    [self setActiveToolAndSync:MyssOverlayToolPen];
+    [self setActiveToolAndSync:BloodSnapOverlayToolPen];
 }
 
 - (void)repeatSelection:(NSRect)rect {
     _selectionRect = NSIntersectionRect(rect, self.bounds);
     _hasSelection = !NSIsEmptyRect(_selectionRect);
-    [self finishWithEventKind:MYSS_EVENT_OVERLAY_COPY];
+    [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_COPY];
 }
 
 - (void)syncInitialCursorAtPoint:(NSPoint)pt {
@@ -2295,7 +2295,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     if (ctx == NULL) return nil;
     CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
     CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)mw, (CGFloat)mh), _backdropImage);
-    BOOL ok = !blur || myss_apply_rgba_effect(ctx,MYSS_CMD_BLUR,CGRectMake(0,0,mw,mh),1,strength/step);
+    BOOL ok = !blur || bloodsnap_apply_rgba_effect(ctx,BLOODSNAP_CMD_BLUR,CGRectMake(0,0,mw,mh),1,strength/step);
     id texture = ok ? CFBridgingRelease(CGBitmapContextCreateImage(ctx)) : nil;
     CGContextRelease(ctx);
     return texture;
@@ -2308,10 +2308,10 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     NSRect imageFrame=_backdropLayer.frame;
     CGFloat w = NSWidth(imageFrame), h = NSHeight(imageFrame);
     for (NSUInteger i=0; i<_annotations.count+(_draftAnnotation!=nil); i++) {
-        MyssOverlayAnnotation *ann = i<_annotations.count ? _annotations[i] : _draftAnnotation;
-        BOOL blur = ann.tool == MyssOverlayToolBlur;
-        if (!blur && ann.tool != MyssOverlayToolMosaic) continue;
-        NSRect r = NSIntersectionRect(myss_norm_rect(ann.startPt,ann.endPt),self.bounds);
+        BloodSnapOverlayAnnotation *ann = i<_annotations.count ? _annotations[i] : _draftAnnotation;
+        BOOL blur = ann.tool == BloodSnapOverlayToolBlur;
+        if (!blur && ann.tool != BloodSnapOverlayToolMosaic) continue;
+        NSRect r = NSIntersectionRect(bloodsnap_norm_rect(ann.startPt,ann.endPt),self.bounds);
         if (NSIsEmptyRect(r)) continue;
         CGFloat strength = MAX(6,round(4+ann.strokeWidth*1.8));
         NSNumber *key = @(blur ? -strength : strength);
@@ -2319,7 +2319,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         if (image) used[key] = image;
         if (count == _redactionLayers.count) {
             CALayer *layer = [CALayer layer];
-            layer.actions = myss_no_actions_dict();
+            layer.actions = bloodsnap_no_actions_dict();
             layer.zPosition = 2;
             layer.backgroundColor = NSColor.blackColor.CGColor;
             [self.layer addSublayer:layer];
@@ -2338,8 +2338,8 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     _redactionTextures = used;
 
     if (_draftAnnotation != nil &&
-        (_draftAnnotation.tool == MyssOverlayToolMosaic || _draftAnnotation.tool == MyssOverlayToolBlur)) {
-        NSRect dr = myss_norm_rect(_draftAnnotation.startPt, _draftAnnotation.endPt);
+        (_draftAnnotation.tool == BloodSnapOverlayToolMosaic || _draftAnnotation.tool == BloodSnapOverlayToolBlur)) {
+        NSRect dr = bloodsnap_norm_rect(_draftAnnotation.startPt, _draftAnnotation.endPt);
         if (dr.size.width >= 1.0 && dr.size.height >= 1.0) {
             CGPathRef bp = CGPathCreateWithRect(dr, NULL);
             _effectDraftBorderLayer.path = bp;
@@ -2379,26 +2379,26 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     return r;
 }
 
-- (NSPoint)handlePoint:(MyssOverlayHandle)h forRect:(NSRect)r {
+- (NSPoint)handlePoint:(BloodSnapOverlayHandle)h forRect:(NSRect)r {
     switch (h) {
-        case MyssHandleTopLeft:     return NSMakePoint(NSMinX(r), NSMinY(r));
-        case MyssHandleTop:         return NSMakePoint(NSMidX(r), NSMinY(r));
-        case MyssHandleTopRight:    return NSMakePoint(NSMaxX(r), NSMinY(r));
-        case MyssHandleRight:       return NSMakePoint(NSMaxX(r), NSMidY(r));
-        case MyssHandleBottomRight: return NSMakePoint(NSMaxX(r), NSMaxY(r));
-        case MyssHandleBottom:      return NSMakePoint(NSMidX(r), NSMaxY(r));
-        case MyssHandleBottomLeft:  return NSMakePoint(NSMinX(r), NSMaxY(r));
-        case MyssHandleLeft:        return NSMakePoint(NSMinX(r), NSMidY(r));
+        case BloodSnapHandleTopLeft:     return NSMakePoint(NSMinX(r), NSMinY(r));
+        case BloodSnapHandleTop:         return NSMakePoint(NSMidX(r), NSMinY(r));
+        case BloodSnapHandleTopRight:    return NSMakePoint(NSMaxX(r), NSMinY(r));
+        case BloodSnapHandleRight:       return NSMakePoint(NSMaxX(r), NSMidY(r));
+        case BloodSnapHandleBottomRight: return NSMakePoint(NSMaxX(r), NSMaxY(r));
+        case BloodSnapHandleBottom:      return NSMakePoint(NSMidX(r), NSMaxY(r));
+        case BloodSnapHandleBottomLeft:  return NSMakePoint(NSMinX(r), NSMaxY(r));
+        case BloodSnapHandleLeft:        return NSMakePoint(NSMinX(r), NSMidY(r));
         default:                    return r.origin;
     }
 }
 
-- (MyssOverlayHandle)hitTestHandles:(NSPoint)pt {
-    if (!_hasSelection) return MyssHandleNone;
+- (BloodSnapOverlayHandle)hitTestHandles:(NSPoint)pt {
+    if (!_hasSelection) return BloodSnapHandleNone;
     const CGFloat rad = 8.0;
-    MyssOverlayHandle handles[8] = {
-        MyssHandleTopLeft, MyssHandleTop, MyssHandleTopRight, MyssHandleRight,
-        MyssHandleBottomRight, MyssHandleBottom, MyssHandleBottomLeft, MyssHandleLeft
+    BloodSnapOverlayHandle handles[8] = {
+        BloodSnapHandleTopLeft, BloodSnapHandleTop, BloodSnapHandleTopRight, BloodSnapHandleRight,
+        BloodSnapHandleBottomRight, BloodSnapHandleBottom, BloodSnapHandleBottomLeft, BloodSnapHandleLeft
     };
     for (int i = 0; i < 8; i++) {
         NSPoint hp = [self handlePoint:handles[i] forRect:_selectionRect];
@@ -2407,9 +2407,9 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         }
     }
     if (NSPointInRect(pt, _selectionRect)) {
-        return MyssHandleBody;
+        return BloodSnapHandleBody;
     }
-    return MyssHandleNone;
+    return BloodSnapHandleNone;
 }
 
 /* ---- O(1) GPU Layer Updaters ---- */
@@ -2501,9 +2501,9 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         _selectionBorderLayer.path = p;
         CGPathRelease(p);
 
-        MyssOverlayHandle handles[8] = {
-            MyssHandleTopLeft, MyssHandleTop, MyssHandleTopRight, MyssHandleRight,
-            MyssHandleBottomRight, MyssHandleBottom, MyssHandleBottomLeft, MyssHandleLeft
+        BloodSnapOverlayHandle handles[8] = {
+            BloodSnapHandleTopLeft, BloodSnapHandleTop, BloodSnapHandleTopRight, BloodSnapHandleRight,
+            BloodSnapHandleBottomRight, BloodSnapHandleBottom, BloodSnapHandleBottomLeft, BloodSnapHandleLeft
         };
         for (int i = 0; i < 8; i++) {
             NSPoint hp = [self handlePoint:handles[i] forRect:_selectionRect];
@@ -2528,8 +2528,8 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         [self positionStyles];
         [self positionPills];
     } else {
-        _hoveredBarAction = MYSS_BAR_NONE;
-        [_toolbarView setHoveredAction:MYSS_BAR_NONE];
+        _hoveredBarAction = BLOODSNAP_BAR_NONE;
+        [_toolbarView setHoveredAction:BLOODSNAP_BAR_NONE];
         [_tooltipView hideTooltip];
     }
 }
@@ -2538,16 +2538,16 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     _annotationsView.crop = _selectionRect;
     // A small arrow should not require a transparent backing store the size of the display.
     NSRect u = _annotationsView.selected ? _annotationsView.selected.boundingRect : NSZeroRect;
-    BOOL spotlight = _draftAnnotation.tool == MyssOverlayToolSpotlight;
-    for (MyssOverlayAnnotation *ann in _annotations) {
-        if (ann.tool == MyssOverlayToolMosaic || ann.tool == MyssOverlayToolBlur) continue;
-        if (ann.tool == MyssOverlayToolSpotlight) spotlight = YES;
+    BOOL spotlight = _draftAnnotation.tool == BloodSnapOverlayToolSpotlight;
+    for (BloodSnapOverlayAnnotation *ann in _annotations) {
+        if (ann.tool == BloodSnapOverlayToolMosaic || ann.tool == BloodSnapOverlayToolBlur) continue;
+        if (ann.tool == BloodSnapOverlayToolSpotlight) spotlight = YES;
         NSRect ar = [ann boundingRect];
         u = NSIsEmptyRect(u) ? ar : NSUnionRect(u, ar);
     }
     if (_draftAnnotation != nil &&
-        _draftAnnotation.tool != MyssOverlayToolMosaic &&
-        _draftAnnotation.tool != MyssOverlayToolBlur) {
+        _draftAnnotation.tool != BloodSnapOverlayToolMosaic &&
+        _draftAnnotation.tool != BloodSnapOverlayToolBlur) {
         NSRect dr = [_draftAnnotation boundingRect];
         u = NSIsEmptyRect(u) ? dr : NSUnionRect(u, dr);
     }
@@ -2593,7 +2593,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         _caliper.hidden=!_hasMouse || !_backdropImage || overToolbar || _isDraggingSelection;
         if (!_caliper.hidden) _measured=[_caliper measure:_backdropImage point:_mousePt bounds:self.bounds];
     }
-    BOOL automatic = !_hasSelection || (_isDraggingSelection && _activeHandle != MyssHandleBody);
+    BOOL automatic = !_hasSelection || (_isDraggingSelection && _activeHandle != BloodSnapHandleBody);
     BOOL hideForTool = !_optionHeld && !_eyedropper && !(_loupeVisible ? _loupeVisible.boolValue : automatic);
     if (!_hasMouse || _backdropImage == NULL || hideForTool || overToolbar) {
         _magnifierView.hidden = YES;
@@ -2615,9 +2615,9 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 
 - (void)syncToolbarHoverAt:(NSPoint)pt {
     if (_toolbarView.hidden) {
-        if (_hoveredBarAction != MYSS_BAR_NONE) {
-            _hoveredBarAction = MYSS_BAR_NONE;
-            [_toolbarView setHoveredAction:MYSS_BAR_NONE];
+        if (_hoveredBarAction != BLOODSNAP_BAR_NONE) {
+            _hoveredBarAction = BLOODSNAP_BAR_NONE;
+            [_toolbarView setHoveredAction:BLOODSNAP_BAR_NONE];
             [_tooltipView hideTooltip];
         }
         return;
@@ -2629,32 +2629,32 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         if (aid != _hoveredBarAction) {
             _hoveredBarAction = aid;
             [_toolbarView setHoveredAction:aid];
-            if (aid != MYSS_BAR_NONE) {
+            if (aid != BLOODSNAP_BAR_NONE) {
                 NSRect btnInOverlay = NSOffsetRect(btnLocal, _toolbarView.frame.origin.x, _toolbarView.frame.origin.y);
                 NSString *tip = [_toolbarView tooltipForAction:aid];
                 [_tooltipView showText:tip
                          forButtonRect:btnInOverlay
                            toolbarRect:_toolbarView.frame
                               inBounds:self.bounds];
-                if (aid == MYSS_BAR_OCR) {
+                if (aid == BLOODSNAP_BAR_OCR) {
                     /* Head-start persistent Vision worker while pointer hovers OCR icon */
-                    myss_mac_vision_worker_prewarm();
+                    bloodsnap_mac_vision_worker_prewarm();
                 }
             } else {
                 [_tooltipView hideTooltip];
             }
         }
-    } else if (_hoveredBarAction != MYSS_BAR_NONE) {
-        _hoveredBarAction = MYSS_BAR_NONE;
-        [_toolbarView setHoveredAction:MYSS_BAR_NONE];
+    } else if (_hoveredBarAction != BLOODSNAP_BAR_NONE) {
+        _hoveredBarAction = BLOODSNAP_BAR_NONE;
+        [_toolbarView setHoveredAction:BLOODSNAP_BAR_NONE];
         [_tooltipView hideTooltip];
     }
 }
 
 - (void)recomputeCounterNumber {
     NSInteger maxIdx = 0;
-    for (MyssOverlayAnnotation *ann in _annotations) {
-        if (ann.tool == MyssOverlayToolCounter && ann.counterIndex > maxIdx) {
+    for (BloodSnapOverlayAnnotation *ann in _annotations) {
+        if (ann.tool == BloodSnapOverlayToolCounter && ann.counterIndex > maxIdx) {
             maxIdx = ann.counterIndex;
         }
     }
@@ -2664,7 +2664,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 
 - (void)positionStyles {
     NSRect bar = _toolbarView.frame;
-    NSRect button = [_toolbarView buttonRectForAction:(int)myss_group(_activeTool)];
+    NSRect button = [_toolbarView buttonRectForAction:(int)bloodsnap_group(_activeTool)];
     CGFloat w = _subbar.frame.size.width;
     CGFloat x = NSMinX(bar)+NSMidX(button)-w/2;
     CGFloat y = NSMaxY(bar)+5;
@@ -2677,7 +2677,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     if (!_activeTool) return;
     _subbar.subviews=@[];
     _subbar.pickedColor=nil;
-    MyssOverlayAnnotation *a = _annotationsView.selected ?: _styles[_activeTool];
+    BloodSnapOverlayAnnotation *a = _annotationsView.selected ?: _styles[_activeTool];
     __block CGFloat x=4;
     void (^separator)(void) = ^{
         NSView *line=[[NSView alloc] initWithFrame:NSMakeRect(x+2,7,1,18)];
@@ -2688,59 +2688,59 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         b.tag=tag;
         b.transparent=YES;
         b.state=on?NSControlStateValueOn:NSControlStateValueOff;
-        BOOL contiguous=tag>=MyssStyleColor || tag==MyssStylePicker || tag==MyssStyleClear || tag==MYSS_BAR_REDACT;
+        BOOL contiguous=tag>=BloodSnapStyleColor || tag==BloodSnapStylePicker || tag==BloodSnapStyleClear || tag==BLOODSNAP_BAR_REDACT;
         b.frame=NSMakeRect(x,4,w+(contiguous?1:0),24);
         [self->_subbar addSubview:b];
         x+=w+1;
     };
-    MyssOverlayTool group=myss_group(_activeTool);
-    if (group==MyssOverlayToolRect) {
-        item(MyssOverlayToolRect,@"rectangle",25,a.tool==MyssOverlayToolRect);
-        item(MyssOverlayToolEllipse,@"circle",25,a.tool==MyssOverlayToolEllipse);
-        item(MyssOverlayToolSpotlight,@"light.max",25,a.tool==MyssOverlayToolSpotlight);
-        if (a.tool!=MyssOverlayToolSpotlight) {
+    BloodSnapOverlayTool group=bloodsnap_group(_activeTool);
+    if (group==BloodSnapOverlayToolRect) {
+        item(BloodSnapOverlayToolRect,@"rectangle",25,a.tool==BloodSnapOverlayToolRect);
+        item(BloodSnapOverlayToolEllipse,@"circle",25,a.tool==BloodSnapOverlayToolEllipse);
+        item(BloodSnapOverlayToolSpotlight,@"light.max",25,a.tool==BloodSnapOverlayToolSpotlight);
+        if (a.tool!=BloodSnapOverlayToolSpotlight) {
             separator();
-            NSArray *icons=a.tool==MyssOverlayToolRect ? @[@"rectangle",@"rectangle.dashed",@"rectangle.fill"] : @[@"circle",@"circle.dashed",@"circle.fill"];
-            for (int i=0;i<3;i++) item(MyssStyleShape+i,icons[i],23,a.style==i);
+            NSArray *icons=a.tool==BloodSnapOverlayToolRect ? @[@"rectangle",@"rectangle.dashed",@"rectangle.fill"] : @[@"circle",@"circle.dashed",@"circle.fill"];
+            for (int i=0;i<3;i++) item(BloodSnapStyleShape+i,icons[i],23,a.style==i);
         }
-    } else if (group==MyssOverlayToolPen) {
-        item(MyssOverlayToolPen,@"pencil",25,a.tool==MyssOverlayToolPen);
-        item(MyssOverlayToolHighlight,@"highlighter",25,a.tool==MyssOverlayToolHighlight);
-        item(MyssOverlayToolLine,@"line.diagonal",25,a.tool==MyssOverlayToolLine);
-    } else if (group==MyssOverlayToolArrow) {
+    } else if (group==BloodSnapOverlayToolPen) {
+        item(BloodSnapOverlayToolPen,@"pencil",25,a.tool==BloodSnapOverlayToolPen);
+        item(BloodSnapOverlayToolHighlight,@"highlighter",25,a.tool==BloodSnapOverlayToolHighlight);
+        item(BloodSnapOverlayToolLine,@"line.diagonal",25,a.tool==BloodSnapOverlayToolLine);
+    } else if (group==BloodSnapOverlayToolArrow) {
         NSArray *icons=@[@"arrow.right",@"➤",@"chevron.right",@"arrow.left.and.right"];
-        for (int i=0;i<4;i++) item(MyssStyleArrow+i,icons[i],24,a.arrow==i);
-    } else if (group==MyssOverlayToolText) {
-        item(MyssStyleCapsule,_lang==MyssLangEn ? @"Capsule" : _lang==MyssLangZhHant ? @"膠囊底" : @"胶囊底",54,a.capsule);
+        for (int i=0;i<4;i++) item(BloodSnapStyleArrow+i,icons[i],24,a.arrow==i);
+    } else if (group==BloodSnapOverlayToolText) {
+        item(BloodSnapStyleCapsule,_lang==BloodSnapLangEn ? @"Capsule" : _lang==BloodSnapLangZhHant ? @"膠囊底" : @"胶囊底",54,a.capsule);
         x+=1;
-    } else if (group==MyssOverlayToolMosaic) {
-        item(MyssOverlayToolMosaic,@"checkerboard.rectangle",25,a.tool==MyssOverlayToolMosaic);
-        item(MyssOverlayToolBlur,@"drop.circle",25,a.tool==MyssOverlayToolBlur);
+    } else if (group==BloodSnapOverlayToolMosaic) {
+        item(BloodSnapOverlayToolMosaic,@"checkerboard.rectangle",25,a.tool==BloodSnapOverlayToolMosaic);
+        item(BloodSnapOverlayToolBlur,@"drop.circle",25,a.tool==BloodSnapOverlayToolBlur);
     }
-    if (_activeTool==MyssOverlayToolLine || _activeTool==MyssOverlayToolArrow) item(MyssStyleDash,@"┄",22,a.style==MyssDashed);
+    if (_activeTool==BloodSnapOverlayToolLine || _activeTool==BloodSnapOverlayToolArrow) item(BloodSnapStyleDash,@"┄",22,a.style==BloodSnapDashed);
     if (x>4) separator();
-    for (NSNumber *size in @[@2,@5,@10]) item(MyssStyleSize+size.integerValue,@"circle.fill",17,a.strokeWidth==size.integerValue);
+    for (NSNumber *size in @[@2,@5,@10]) item(BloodSnapStyleSize+size.integerValue,@"circle.fill",17,a.strokeWidth==size.integerValue);
     x+=2;
-    MyssStyleSlider *slider=[[MyssStyleSlider alloc] initWithFrame:NSMakeRect(x,2,86,28)];
+    BloodSnapStyleSlider *slider=[[BloodSnapStyleSlider alloc] initWithFrame:NSMakeRect(x,2,86,28)];
     slider.tool=a.tool;
     slider.minValue=1; slider.maxValue=18; slider.doubleValue=a.strokeWidth;
     slider.target=self; slider.action=@selector(changeStyle:); slider.controlSize=NSControlSizeSmall;
-    slider.continuous=NO; slider.tag=MyssStyleSize;
+    slider.continuous=NO; slider.tag=BloodSnapStyleSize;
     [_subbar addSubview:slider];
     x+=86;
-    if (a.tool!=MyssOverlayToolSpotlight) separator();
-    if (group==MyssOverlayToolMosaic) item(MYSS_BAR_REDACT,_lang==MyssLangEn ? @"Auto redact" : _lang==MyssLangZhHant ? @"一鍵隱碼" : @"一键隐码",_lang==MyssLangEn ? 98 : 82,NO);
-    else if (group==MyssOverlayToolEraser) item(MyssStyleClear,_lang==MyssLangEn ? @"Clear" : @"清空",63,NO);
-    else if (a.tool!=MyssOverlayToolSpotlight) {
+    if (a.tool!=BloodSnapOverlayToolSpotlight) separator();
+    if (group==BloodSnapOverlayToolMosaic) item(BLOODSNAP_BAR_REDACT,_lang==BloodSnapLangEn ? @"Auto redact" : _lang==BloodSnapLangZhHant ? @"一鍵隱碼" : @"一键隐码",_lang==BloodSnapLangEn ? 98 : 82,NO);
+    else if (group==BloodSnapOverlayToolEraser) item(BloodSnapStyleClear,_lang==BloodSnapLangEn ? @"Clear" : @"清空",63,NO);
+    else if (a.tool!=BloodSnapOverlayToolSpotlight) {
         uint32_t rgb=(lround(a.r*255)<<16)|(lround(a.g*255)<<8)|lround(a.b*255);
         BOOL preset=NO;
         for (int i=0;i<6;i++) {
-            item(MyssStyleColor+i,@"",18,rgb==myss_palette[i]);
-            if (rgb==myss_palette[i]) preset=YES;
+            item(BloodSnapStyleColor+i,@"",18,rgb==bloodsnap_palette[i]);
+            if (rgb==bloodsnap_palette[i]) preset=YES;
         }
-        if (!preset) _subbar.pickedColor=myss_fx_color(rgb);
+        if (!preset) _subbar.pickedColor=bloodsnap_fx_color(rgb);
         x+=2;
-        item(MyssStylePicker,@"eyedropper",26,NO);
+        item(BloodSnapStylePicker,@"eyedropper",26,NO);
     }
     [_subbar setFrameSize:NSMakeSize(x+4,32)];
     _subbar.needsDisplay=YES;
@@ -2748,7 +2748,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     [self positionPills];
 }
 
-- (void)setActiveToolAndSync:(MyssOverlayTool)tool {
+- (void)setActiveToolAndSync:(BloodSnapOverlayTool)tool {
     [self finishText:YES];
     _scrollTarget=nil;
     if (_draftAnnotation && _draftAnnotation.tool!=tool) {
@@ -2761,7 +2761,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     _dragOriginal=nil;
     _activeTool = tool;
     [_effects dismiss];
-    _variants[myss_group(tool)]=tool;
+    _variants[bloodsnap_group(tool)]=tool;
     [self syncAnnotationsViewFrame];
     [self buildStyles];
     [_annotationsView setNeedsDisplay:YES];
@@ -2836,12 +2836,12 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) return;
     NSPoint pt=[self convertPoint:event.locationInWindow fromView:nil];
     if (!_subbar.hidden && NSPointInRect(pt,_subbar.frame)) {
-        NSView *slider=[_subbar viewWithTag:MyssStyleSize];
+        NSView *slider=[_subbar viewWithTag:BloodSnapStyleSize];
         if (!NSPointInRect([_subbar convertPoint:pt fromView:self],slider.frame)) return;
     } else if (!NSPointInRect(pt,_selectionRect) || (!_toolbarView.hidden && NSPointInRect(pt,_toolbarView.frame)) ||
                (!_pills.hidden && NSPointInRect(pt,_pills.frame)) || (_effects.panel && NSPointInRect(pt,_effects.panel.frame))) return;
 
-    MyssOverlayAnnotation *a=_annotationsView.selected ?: _styles[_activeTool];
+    BloodSnapOverlayAnnotation *a=_annotationsView.selected ?: _styles[_activeTool];
     if (_scrollTarget!=a || event.timestamp-_lastScrollTime>.4 || (event.phase & NSEventPhaseBegan)) {
         _scrollTarget=a;
         _scrollRemainder=0;
@@ -2867,13 +2867,13 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     [self applyAnnotationSize:size to:a];
 }
 
-- (void)applyAnnotationSize:(CGFloat)size to:(MyssOverlayAnnotation *)a {
+- (void)applyAnnotationSize:(CGFloat)size to:(BloodSnapOverlayAnnotation *)a {
     a.strokeWidth=size;
     _styles[_activeTool].strokeWidth=size;
     // Keep the slider in the responder chain for the whole gesture.
-    [(NSSlider *)[_subbar viewWithTag:MyssStyleSize] setDoubleValue:size];
+    [(NSSlider *)[_subbar viewWithTag:BloodSnapStyleSize] setDoubleValue:size];
     for (NSNumber *preset in @[@2,@5,@10]) {
-        NSButton *button=(NSButton *)[_subbar viewWithTag:MyssStyleSize+preset.integerValue];
+        NSButton *button=(NSButton *)[_subbar viewWithTag:BloodSnapStyleSize+preset.integerValue];
         button.state=size==preset.integerValue ? NSControlStateValueOn : NSControlStateValueOff;
     }
     if (_annotationsView.selected) [self refreshAnnotationsRebuildingStyles:NO];
@@ -2882,50 +2882,50 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 - (void)changeStyle:(NSControl *)sender {
     [self finishText:YES];
     NSInteger tag=sender.tag;
-    if (tag==MYSS_BAR_REDACT) { [self myssAutoRedact]; return; }
-    if (tag==MyssStylePicker) {
-        __weak MyssOverlayView *weakSelf=self;
+    if (tag==BLOODSNAP_BAR_REDACT) { [self bloodsnapAutoRedact]; return; }
+    if (tag==BloodSnapStylePicker) {
+        __weak BloodSnapOverlayView *weakSelf=self;
         [[NSColorSampler new] showSamplerWithSelectionHandler:^(NSColor *sample) {
-            MyssOverlayView *view=weakSelf;
+            BloodSnapOverlayView *view=weakSelf;
             NSColor *color=[sample colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
             if (!view || !color || !view->_backdropImage) return;
-            MyssOverlayAnnotation *a=view->_annotationsView.selected ?: view->_styles[view->_activeTool];
+            BloodSnapOverlayAnnotation *a=view->_annotationsView.selected ?: view->_styles[view->_activeTool];
             if (view->_annotationsView.selected) [view checkpointAnnotations];
-            MyssOverlayAnnotation *style=view->_styles[a.tool];
+            BloodSnapOverlayAnnotation *style=view->_styles[a.tool];
             style.r=a.r=color.redComponent; style.g=a.g=color.greenComponent; style.b=a.b=color.blueComponent;
             [view refreshAnnotations];
         }];
         return;
     }
-    if (tag<MyssStyleShape) { _annotationsView.selected=nil; [self setActiveToolAndSync:tag]; return; }
-    if (tag==MyssStyleClear) {
+    if (tag<BloodSnapStyleShape) { _annotationsView.selected=nil; [self setActiveToolAndSync:tag]; return; }
+    if (tag==BloodSnapStyleClear) {
         if (!_annotations.count) return;
         [self checkpointAnnotations];
         [_annotations removeAllObjects];
         _annotationsView.selected=nil;
     } else {
-        MyssOverlayAnnotation *a = _annotationsView.selected ?: _styles[_activeTool];
-        if (tag>=MyssStyleSize) {
-            BOOL slider=tag==MyssStyleSize;
-            CGFloat size=slider ? round(sender.doubleValue) : tag-MyssStyleSize;
-            if (_annotationsView.selected && (!slider || ![(MyssStyleSlider *)sender continuingDrag])) [self checkpointAnnotations];
+        BloodSnapOverlayAnnotation *a = _annotationsView.selected ?: _styles[_activeTool];
+        if (tag>=BloodSnapStyleSize) {
+            BOOL slider=tag==BloodSnapStyleSize;
+            CGFloat size=slider ? round(sender.doubleValue) : tag-BloodSnapStyleSize;
+            if (_annotationsView.selected && (!slider || ![(BloodSnapStyleSlider *)sender continuingDrag])) [self checkpointAnnotations];
             [self applyAnnotationSize:size to:a];
             return;
         }
         if (_annotationsView.selected) [self checkpointAnnotations];
-        MyssOverlayAnnotation *style=_styles[_activeTool];
-        if (tag>=MyssStyleColor) {
-            uint32_t color=myss_palette[tag-MyssStyleColor];
+        BloodSnapOverlayAnnotation *style=_styles[_activeTool];
+        if (tag>=BloodSnapStyleColor) {
+            uint32_t color=bloodsnap_palette[tag-BloodSnapStyleColor];
             style.r=a.r=(color>>16)/255.; style.g=a.g=((color>>8)&255)/255.; style.b=a.b=(color&255)/255.;
-        } else if (tag==MyssStyleCapsule) style.capsule=a.capsule=!a.capsule;
-        else if (tag==MyssStyleDash) style.style=a.style=a.style==MyssDashed ? MyssSolid : MyssDashed;
-        else if (tag>=MyssStyleArrow) style.arrow=a.arrow=tag-MyssStyleArrow;
-        else style.style=a.style=tag-MyssStyleShape;
+        } else if (tag==BloodSnapStyleCapsule) style.capsule=a.capsule=!a.capsule;
+        else if (tag==BloodSnapStyleDash) style.style=a.style=a.style==BloodSnapDashed ? BloodSnapSolid : BloodSnapDashed;
+        else if (tag>=BloodSnapStyleArrow) style.arrow=a.arrow=tag-BloodSnapStyleArrow;
+        else style.style=a.style=tag-BloodSnapStyleShape;
     }
     [self refreshAnnotations];
 }
 
-- (void)beginText:(MyssOverlayAnnotation *)a {
+- (void)beginText:(BloodSnapOverlayAnnotation *)a {
     _textDraft=a;
     _textInput=[NSTextField textFieldWithString:a.text];
     _textInput.delegate=self;
@@ -2943,7 +2943,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 }
 
 - (void)layoutTextInput {
-    MyssOverlayAnnotation *a=_textDraft;
+    BloodSnapOverlayAnnotation *a=_textDraft;
     CGFloat limit=fmin(NSWidth(self.bounds),fmax(120,NSWidth(_selectionRect)-8));
     NSString *value=_textInput.currentEditor.string ?: _textInput.stringValue;
     if ([value hasSuffix:@"\n"]) value=[value stringByAppendingString:@" "];
@@ -2963,7 +2963,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 
 - (void)finishText:(BOOL)commit {
     if (!_textDraft) return;
-    MyssOverlayAnnotation *a=_textDraft;
+    BloodSnapOverlayAnnotation *a=_textDraft;
     _textDraft=nil;
     NSString *text=[_textInput.currentEditor.string copy] ?: _textInput.stringValue;
     _textInput.delegate=nil;
@@ -3001,16 +3001,16 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 - (void)controlTextDidEndEditing:(NSNotification *)note { [self finishText:YES]; }
 
 - (void)eraseAt:(NSPoint)p {
-    CGFloat radius=fmax(6,4+_styles[MyssOverlayToolEraser].strokeWidth*1.8);
+    CGFloat radius=fmax(6,4+_styles[BloodSnapOverlayToolEraser].strokeWidth*1.8);
     BOOL changed=NO;
     for (NSInteger i=(NSInteger)_annotations.count-1;i>=0;i--) {
-        MyssOverlayAnnotation *a=_annotations[i];
+        BloodSnapOverlayAnnotation *a=_annotations[i];
         if (![a contains:p tolerance:radius]) continue;
         if (!_edited) { [self checkpointAnnotations]; _edited=YES; }
         [_annotations removeObjectAtIndex:i];
         changed=YES;
         if (!a.points.count) continue;
-        MyssOverlayAnnotation *part=nil;
+        BloodSnapOverlayAnnotation *part=nil;
         for (NSValue *v in a.points) {
             NSPoint q=v.pointValue;
             if (hypot(p.x-q.x,p.y-q.y)<=radius+a.brushWidth/2) { part=nil; continue; }
@@ -3025,7 +3025,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 }
 
 - (void)editTo:(NSPoint)p {
-    MyssOverlayAnnotation *a=_annotationsView.selected, *old=_dragOriginal;
+    BloodSnapOverlayAnnotation *a=_annotationsView.selected, *old=_dragOriginal;
     if (!a) return;
     if (!_edited) { [self checkpointAnnotations]; _edited=YES; }
     CGFloat dx=p.x-_dragOrigin.x, dy=p.y-_dragOrigin.y;
@@ -3036,7 +3036,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         CGFloat sx=fmax(.05,(p.x-pivot.x)/(corner.x-pivot.x));
         CGFloat sy=fmax(.05,(p.y-pivot.y)/(corner.y-pivot.y));
         transform=CGAffineTransformMake(sx,0,0,sy,pivot.x*(1-sx),pivot.y*(1-sy));
-        if (a.tool==MyssOverlayToolText) a.strokeWidth=fmin(18,fmax(1,(old.fontSize*sy-10)/3));
+        if (a.tool==BloodSnapOverlayToolText) a.strokeWidth=fmin(18,fmax(1,(old.fontSize*sy-10)/3));
     }
     if (_editHandle<0 || old.handles.count==4) {
         a.startPt=CGPointApplyAffineTransform(old.startPt,transform);
@@ -3044,7 +3044,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         [a.points removeAllObjects];
         for (NSValue *v in old.points) [a.points addObject:[NSValue valueWithPoint:CGPointApplyAffineTransform(v.pointValue,transform)]];
     } else if (_editHandle==2) a.bend=NSMakePoint(old.bend.x+dx,old.bend.y+dy);
-    else if (_editHandle==1 || a.tool==MyssOverlayToolCounter) a.endPt=p;
+    else if (_editHandle==1 || a.tool==BloodSnapOverlayToolCounter) a.endPt=p;
     else a.startPt=p;
     [self syncAnnotationsViewFrame];
     [self syncEffectPreviewLayers];
@@ -3071,7 +3071,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         _snapIndex=[NSMutableOrderedSet orderedSet];
         _manualTier=nil;
     }
-    _snapStack=myss_snap_stack(_snapIndex.array,pt,window);
+    _snapStack=bloodsnap_snap_stack(_snapIndex.array,pt,window);
     if (_manualTier && ![_snapStack containsObject:_manualTier]) _manualTier=nil;
     _hoveredSnapRect=(_manualTier ?: _snapStack.firstObject).rectValue;
     if (!NSPointInRect(pt, NSInsetRect(window, 5, 5))) return;
@@ -3079,18 +3079,18 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     _queryPending = YES;
     CGImageRef image = CGImageRetain(_backdropImage);
     CGFloat scale = _scale;
-    __weak MyssOverlayView *weakSelf = self;
+    __weak BloodSnapOverlayView *weakSelf = self;
     BOOL prefetch = !_snapIndex.count;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-        NSArray *index = myss_ax_index(pid, pt, origin, window, prefetch);
-        CGRect target = myss_snap_stack(index,pt,window).firstObject.rectValue;
+        NSArray *index = bloodsnap_ax_index(pid, pt, origin, window, prefetch);
+        CGRect target = bloodsnap_snap_stack(index,pt,window).firstObject.rectValue;
         if (CGRectIsEmpty(target) || target.size.width * target.size.height > window.size.width * window.size.height * 0.15) {
-            CGRect visual = myss_visual_target(image, scale, pt, CGRectIsEmpty(target) ? window : target);
+            CGRect visual = bloodsnap_visual_target(image, scale, pt, CGRectIsEmpty(target) ? window : target);
             if (!CGRectIsEmpty(visual)) target = visual;
         }
         CGImageRelease(image);
         dispatch_async(dispatch_get_main_queue(), ^{
-            MyssOverlayView *view = weakSelf;
+            BloodSnapOverlayView *view = weakSelf;
             if (!view) return;
             view->_queryPending = NO;
             if (captureSession.active != view || captureSession.snapDisabled || view->_hasSelection || view->_isDraggingSelection) return;
@@ -3104,7 +3104,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
             }
             NSMutableOrderedSet *options = [view->_snapIndex mutableCopy];
             if (!NSEqualRects(target,window)) [options addObject:[NSValue valueWithRect:target]];
-            view->_snapStack=myss_snap_stack(options.array,pt,window);
+            view->_snapStack=bloodsnap_snap_stack(options.array,pt,window);
             view->_hoveredSnapRect=(view->_manualTier ?: view->_snapStack.firstObject).rectValue;
             [view ensureSnapAnimationRunning];
             [view syncVeilLayers];
@@ -3153,12 +3153,12 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     CGContextDrawImage(ctx, CGRectMake(0, 0, cw, ch), croppedImg);
     CGImageRelease(croppedImg);
 
-    for (MyssOverlayAnnotation *ann in _annotations) {
-        int kind = ann.tool == MyssOverlayToolMosaic ? MYSS_CMD_MOSAIC : ann.tool == MyssOverlayToolBlur ? MYSS_CMD_BLUR : 0;
+    for (BloodSnapOverlayAnnotation *ann in _annotations) {
+        int kind = ann.tool == BloodSnapOverlayToolMosaic ? BLOODSNAP_CMD_MOSAIC : ann.tool == BloodSnapOverlayToolBlur ? BLOODSNAP_CMD_BLUR : 0;
         if (!kind) continue;
-        NSRect rect = NSOffsetRect(myss_norm_rect(ann.startPt, ann.endPt), -NSMinX(_selectionRect), -NSMinY(_selectionRect));
+        NSRect rect = NSOffsetRect(bloodsnap_norm_rect(ann.startPt, ann.endPt), -NSMinX(_selectionRect), -NSMinY(_selectionRect));
         double strength = fmax(6, round(4 + ann.strokeWidth * 1.8));
-        if (!myss_apply_rgba_effect(ctx, kind, rect, _scale, strength)) {
+        if (!bloodsnap_apply_rgba_effect(ctx, kind, rect, _scale, strength)) {
             CGContextRelease(ctx);
             return NULL;
         }
@@ -3180,7 +3180,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 
 - (void)finishWithEventKind:(uint32_t)eventKind {
     if (_pinCompletion) {
-        BOOL cancel=eventKind==MYSS_EVENT_OVERLAY_CANCEL;
+        BOOL cancel=eventKind==BLOODSNAP_EVENT_OVERLAY_CANCEL;
         if (!cancel && _redactionRunning) { NSBeep(); return; }
         [self finishText:!cancel];
         CGImageRef output=cancel ? NULL : [self newFinishedImage];
@@ -3188,23 +3188,23 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         _pinCompletion(output);
         _pinCompletion=nil;
         if (output) CGImageRelease(output);
-        myss_close_overlay_on_main();
+        bloodsnap_close_overlay_on_main();
         return;
     }
-    if (eventKind == MYSS_EVENT_OVERLAY_CANCEL || !_hasSelection || _backdropImage == NULL) {
-        myss_close_overlay_on_main();
-        (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
+    if (eventKind == BLOODSNAP_EVENT_OVERLAY_CANCEL || !_hasSelection || _backdropImage == NULL) {
+        bloodsnap_close_overlay_on_main();
+        (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
         return;
     }
 
     uint32_t cw = 0u, ch = 0u;
     if (_redactionRunning) {
-        [self showRedactionStatus:myss_ui(@"正在识别敏感信息，请稍候",@"正在辨識敏感資訊，請稍候",@"Wait for redaction to finish")];
+        [self showRedactionStatus:bloodsnap_ui(@"正在识别敏感信息，请稍候",@"正在辨識敏感資訊，請稍候",@"Wait for redaction to finish")];
         return;
     }
     // A subimage can retain the full display bitmap for the lifetime of a pin.
-    _detachCrop=eventKind==MYSS_EVENT_OVERLAY_PIN && !_effects.active;
-    CGImageRef finalImg = eventKind == MYSS_EVENT_OVERLAY_OCR ? [self copyCroppedAnnotatedCGImage:NULL height:NULL] : [self newFinishedImage];
+    _detachCrop=eventKind==BLOODSNAP_EVENT_OVERLAY_PIN && !_effects.active;
+    CGImageRef finalImg = eventKind == BLOODSNAP_EVENT_OVERLAY_OCR ? [self copyCroppedAnnotatedCGImage:NULL height:NULL] : [self newFinishedImage];
     _detachCrop=NO;
     if (finalImg) {
         cw = (uint32_t)CGImageGetWidth(finalImg);
@@ -3212,8 +3212,8 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     }
     if (finalImg == NULL || cw == 0u || ch == 0u) {
         if (finalImg != NULL) CGImageRelease(finalImg);
-        myss_close_overlay_on_main();
-        (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
+        bloodsnap_close_overlay_on_main();
+        (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
         return;
     }
 
@@ -3223,51 +3223,51 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     int32_t csTag = _colorSpaceTag;
 
     /* Fast native zero-Blood-malloc paths for Pin, Copy, and Save */
-    if (eventKind == MYSS_EVENT_OVERLAY_PIN) {
-        myss_close_overlay_on_main();
+    if (eventKind == BLOODSNAP_EVENT_OVERLAY_PIN) {
+        bloodsnap_close_overlay_on_main();
         uint32_t pinId = 0u;
-        (void)myss_pin_show_cgimage_on_main(finalImg, savedScale, NAN, NAN, &pinId);
+        (void)bloodsnap_pin_show_cgimage_on_main(finalImg, savedScale, NAN, NAN, &pinId);
         CGImageRelease(finalImg);
-        myss_mac_reclaim_memory();
+        bloodsnap_mac_reclaim_memory();
         return;
     }
 
-    if (eventKind == MYSS_EVENT_OVERLAY_COPY) {
-        NSData *pngData = myss_overlay_encode_png_data(finalImg, savedScale);
+    if (eventKind == BLOODSNAP_EVENT_OVERLAY_COPY) {
+        NSData *pngData = bloodsnap_overlay_encode_png_data(finalImg, savedScale);
         BOOL copied = NO;
         if (pngData != nil && pngData.length > 0) {
-            int32_t crc = myss_mac_clipboard_write_smart(pngData.bytes, pngData.length, NULL, 0, 3);
-            copied = (crc == MYSS_MAC_OK);
+            int32_t crc = bloodsnap_mac_clipboard_write_smart(pngData.bytes, pngData.length, NULL, 0, 3);
+            copied = (crc == BLOODSNAP_MAC_OK);
         }
-        myss_close_overlay_on_main();
+        bloodsnap_close_overlay_on_main();
         if (copied) {
-            NSString *qaTitle = [NSString stringWithFormat:@"MySs %ux%u", cw, ch];
+            NSString *qaTitle = [NSString stringWithFormat:@"BloodSnap %ux%u", cw, ch];
             NSData *qaUtf8 = [qaTitle dataUsingEncoding:NSUTF8StringEncoding];
-            if (myss_mac_show_thumbnail()) {
-                (void)myss_mac_quick_access_show_cgimage((void *)finalImg, (const uint8_t *)qaUtf8.bytes, (uint64_t)qaUtf8.length);
+            if (bloodsnap_mac_show_thumbnail()) {
+                (void)bloodsnap_mac_quick_access_show_cgimage((void *)finalImg, (const uint8_t *)qaUtf8.bytes, (uint64_t)qaUtf8.length);
             }
-            myss_mac_history_add(pngData.bytes, pngData.length);
-            myss_mac_event_push(MYSS_EVENT_OVERLAY_COPIED_META, cw, ch, scale_x100, csTag, 0, 0);
+            bloodsnap_mac_history_add(pngData.bytes, pngData.length);
+            bloodsnap_mac_event_push(BLOODSNAP_EVENT_OVERLAY_COPIED_META, cw, ch, scale_x100, csTag, 0, 0);
         }
         CGImageRelease(finalImg);
-        myss_mac_reclaim_memory();
+        bloodsnap_mac_reclaim_memory();
         return;
     }
 
-    if (eventKind == MYSS_EVENT_OVERLAY_SAVE) {
-        myss_close_overlay_on_main();
-        BOOL jpeg = myss_mac_save_as_jpeg();
-        NSURL *folder=_saveFolder ?: myss_save_directory();
+    if (eventKind == BLOODSNAP_EVENT_OVERLAY_SAVE) {
+        bloodsnap_close_overlay_on_main();
+        BOOL jpeg = bloodsnap_mac_save_as_jpeg();
+        NSURL *folder=_saveFolder ?: bloodsnap_save_directory();
         NSURL *destination=nil;
         if (_quickSave && [NSFileManager.defaultManager isWritableFileAtPath:folder.path] && [folder hasDirectoryPath]) {
-            NSString *name=[NSString stringWithFormat:@"MySs-%@.%@", NSUUID.UUID.UUIDString, jpeg?@"jpg":@"png"];
+            NSString *name=[NSString stringWithFormat:@"BloodSnap-%@.%@", NSUUID.UUID.UUIDString, jpeg?@"jpg":@"png"];
             destination=[folder URLByAppendingPathComponent:name];
         } else {
             NSSavePanel *panel = [NSSavePanel savePanel];
             panel.canCreateDirectories = YES;
             panel.directoryURL=folder;
             panel.allowedContentTypes = jpeg ? @[UTTypeJPEG, UTTypePNG] : @[UTTypePNG, UTTypeJPEG];
-            panel.nameFieldStringValue = [NSString stringWithFormat:@"MySs-%ux%u.%@", cw, ch, jpeg ? @"jpg" : @"png"];
+            panel.nameFieldStringValue = [NSString stringWithFormat:@"BloodSnap-%ux%u.%@", cw, ch, jpeg ? @"jpg" : @"png"];
             if (@available(macOS 14.0, *)) [NSApp activate];
             else [NSApp activateIgnoringOtherApps:YES];
             if ([panel runModal] == NSModalResponseOK) destination=panel.URL;
@@ -3275,104 +3275,104 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         if (destination.isFileURL) {
             NSString *ext = destination.pathExtension.lowercaseString;
             bool isJpeg = ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"]);
-            if (myss_overlay_write_cgimage_file(finalImg, savedScale, destination, isJpeg)) {
+            if (bloodsnap_overlay_write_cgimage_file(finalImg, savedScale, destination, isJpeg)) {
                 NSData *saved = [NSData dataWithContentsOfURL:destination options:NSDataReadingMappedIfSafe error:nil];
-                myss_mac_history_add(saved.bytes, saved.length);
-                if (myss_mac_copy_after_save()) {
-                    NSData *png = isJpeg ? myss_overlay_encode_png_data(finalImg, savedScale) : saved;
-                    if (png.length) myss_mac_clipboard_write_smart(png.bytes, png.length, NULL, 0, 3);
+                bloodsnap_mac_history_add(saved.bytes, saved.length);
+                if (bloodsnap_mac_copy_after_save()) {
+                    NSData *png = isJpeg ? bloodsnap_overlay_encode_png_data(finalImg, savedScale) : saved;
+                    if (png.length) bloodsnap_mac_clipboard_write_smart(png.bytes, png.length, NULL, 0, 3);
                 }
                 NSData *pathUtf8 = [destination.path dataUsingEncoding:NSUTF8StringEncoding];
-                (void)myss_mac_event_push_bytes(
-                    MYSS_EVENT_OVERLAY_SAVED_META,
+                (void)bloodsnap_mac_event_push_bytes(
+                    BLOODSNAP_EVENT_OVERLAY_SAVED_META,
                     (int64_t)cw, (int64_t)ch, scale_x100, (int64_t)csTag,
                     (const uint8_t *)pathUtf8.bytes, (uint64_t)pathUtf8.length
                 );
-            } else [self showRedactionStatus:myss_ui(@"截图保存失败",@"截圖儲存失敗",@"Could not save screenshot")];
+            } else [self showRedactionStatus:bloodsnap_ui(@"截图保存失败",@"截圖儲存失敗",@"Could not save screenshot")];
         }
         CGImageRelease(finalImg);
-        myss_mac_reclaim_memory();
+        bloodsnap_mac_reclaim_memory();
         return;
     }
 
-    /* MYSS_EVENT_OVERLAY_OCR: close overlay immediately (0 ms) and run async warm Vision worker */
-    MyssOverlayLang savedLang = _lang;
+    /* BLOODSNAP_EVENT_OVERLAY_OCR: close overlay immediately (0 ms) and run async warm Vision worker */
+    BloodSnapOverlayLang savedLang = _lang;
     NSRect anchor=[self.window convertRectToScreen:[self convertRect:_selectionRect toView:nil]];
     NSInteger recognition=_recognitionMode;
-    myss_close_overlay_on_main();
+    bloodsnap_close_overlay_on_main();
     if (recognition==2 || recognition==3 || recognition==4) {
-        myss_language_image(finalImg,savedScale,(int)recognition,anchor);
+        bloodsnap_language_image(finalImg,savedScale,(int)recognition,anchor);
         CGImageRelease(finalImg);
         return;
     }
-    const char *ocrToastBody = (savedLang == MyssLangEn)
+    const char *ocrToastBody = (savedLang == BloodSnapLangEn)
         ? "Recognizing text..."
-        : ((savedLang == MyssLangZhHant) ? "正在辨識文字..." : "正在识字...");
-    (void)myss_mac_show_toast(
-        (const uint8_t *)"MySs OCR", 8u,
+        : ((savedLang == BloodSnapLangZhHant) ? "正在辨識文字..." : "正在识字...");
+    (void)bloodsnap_mac_show_toast(
+        BLOODSNAP_TOAST_TITLE(" OCR"),
         (const uint8_t *)ocrToastBody, (uint64_t)strlen(ocrToastBody),
         1200u
     );
-    int32_t arc = myss_mac_vision_ocr_async_cgimage((void *)finalImg, savedScale, 1, 1, anchor);
+    int32_t arc = bloodsnap_mac_vision_ocr_async_cgimage((void *)finalImg, savedScale, 1, 1, anchor);
     CGImageRelease(finalImg);
-    if (arc != MYSS_MAC_OK) {
-        (void)myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
+    if (arc != BLOODSNAP_MAC_OK) {
+        (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0u, 0u);
     }
 }
 
 - (void)startLiveSelection:(uint32_t)action {
     if (!_hasSelection || !_displayID || NSWidth(_selectionRect)<32 || NSHeight(_selectionRect)<32) {
-        [self showRedactionStatus:myss_ui(@"请框选至少 32 × 32 点的区域",@"請框選至少 32 × 32 點的區域",@"Select at least 32 × 32 points")];
+        [self showRedactionStatus:bloodsnap_ui(@"请框选至少 32 × 32 点的区域",@"請框選至少 32 × 32 點的區域",@"Select at least 32 × 32 points")];
         return;
     }
     NSPoint origin=CGDisplayBounds(_displayID).origin;
     NSRect region=NSOffsetRect(_selectionRect,origin.x,origin.y);
     uint32_t number=_displayID;
-    myss_close_overlay_on_main();
+    bloodsnap_close_overlay_on_main();
     [CATransaction flush];
-    if (action==MYSS_EVENT_MENU_LONG_SHOT) {
-        myss_mac_reclaim_memory();
-        myss_mac_longshot_launch(number,region);
+    if (action==BLOODSNAP_EVENT_MENU_LONG_SHOT) {
+        bloodsnap_mac_reclaim_memory();
+        bloodsnap_mac_longshot_launch(number,region);
         return;
     }
     NSData *display=[@(number).stringValue dataUsingEncoding:NSUTF8StringEncoding];
-    myss_mac_event_push_bytes(action,llround(NSMinX(region)),llround(NSMinY(region)),llround(NSWidth(region)),llround(NSHeight(region)),display.bytes,display.length);
+    bloodsnap_mac_event_push_bytes(action,llround(NSMinX(region)),llround(NSMinY(region)),llround(NSWidth(region)),llround(NSHeight(region)),display.bytes,display.length);
 }
 
 - (void)handleActionBarClick:(int)aid {
     [self finishText:YES];
-    if (aid == MYSS_BAR_LONGSHOT) { [self startLiveSelection:MYSS_EVENT_MENU_LONG_SHOT]; return; }
-    if (aid == MYSS_BAR_RECORD) {
-        [self startLiveSelection:(NSEvent.modifierFlags & NSEventModifierFlagOption) ? MYSS_EVENT_MENU_RECORD_GIF : MYSS_EVENT_MENU_RECORD_MP4];
+    if (aid == BLOODSNAP_BAR_LONGSHOT) { [self startLiveSelection:BLOODSNAP_EVENT_MENU_LONG_SHOT]; return; }
+    if (aid == BLOODSNAP_BAR_RECORD) {
+        [self startLiveSelection:(NSEvent.modifierFlags & NSEventModifierFlagOption) ? BLOODSNAP_EVENT_MENU_RECORD_GIF : BLOODSNAP_EVENT_MENU_RECORD_MP4];
         return;
     }
-    if (aid == MYSS_BAR_FORMULA || aid == MYSS_BAR_TRANSLATE) {
-        _recognitionMode = aid == MYSS_BAR_FORMULA ? 2 : 3;
-        [self finishWithEventKind:MYSS_EVENT_OVERLAY_OCR];
+    if (aid == BLOODSNAP_BAR_FORMULA || aid == BLOODSNAP_BAR_TRANSLATE) {
+        _recognitionMode = aid == BLOODSNAP_BAR_FORMULA ? 2 : 3;
+        [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_OCR];
         _recognitionMode = 0;
         return;
     }
-    if (aid==MYSS_BAR_SAVE_AS) {
+    if (aid==BLOODSNAP_BAR_SAVE_AS) {
         NSRect button=[_toolbarView buttonRectForAction:aid];
         [[self saveMenu] popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(button),NSMaxY(button)) inView:_toolbarView];
         return;
     }
-    _quickSave = aid==MYSS_BAR_SAVE;
-    if (aid >= 1 && aid <= MyssOverlayToolEraser) {
-        MyssOverlayTool chosen = _variants[aid];
-        MyssOverlayTool next = (_activeTool == chosen) ? MyssOverlayToolSelect : chosen;
+    _quickSave = aid==BLOODSNAP_BAR_SAVE;
+    if (aid >= 1 && aid <= BloodSnapOverlayToolEraser) {
+        BloodSnapOverlayTool chosen = _variants[aid];
+        BloodSnapOverlayTool next = (_activeTool == chosen) ? BloodSnapOverlayToolSelect : chosen;
         [self setActiveToolAndSync:next];
         return;
     }
-    if (aid==MYSS_BAR_UNDO || aid==MYSS_BAR_REDO) { [self restoreAnnotations:aid==MYSS_BAR_REDO]; return; }
-    if (aid==MYSS_BAR_WATERMARK) { [self myssShowEffects]; return; }
-    if (aid==MYSS_BAR_CORNER) { [self myssShowCorner]; return; }
-    if (aid==MYSS_BAR_BACKDROP) { [self myssShowBackdrop]; return; }
-    if (aid == MYSS_BAR_PIN)    { [self finishWithEventKind:MYSS_EVENT_OVERLAY_PIN]; return; }
-    if (aid == MYSS_BAR_OCR)    { [self finishWithEventKind:MYSS_EVENT_OVERLAY_OCR]; return; }
-    if (aid == MYSS_BAR_SAVE)   { [self finishWithEventKind:MYSS_EVENT_OVERLAY_SAVE]; return; }
-    if (aid == MYSS_BAR_COPY)   { [self finishWithEventKind:MYSS_EVENT_OVERLAY_COPY]; return; }
-    if (aid == MYSS_BAR_CANCEL) { [self finishWithEventKind:MYSS_EVENT_OVERLAY_CANCEL]; return; }
+    if (aid==BLOODSNAP_BAR_UNDO || aid==BLOODSNAP_BAR_REDO) { [self restoreAnnotations:aid==BLOODSNAP_BAR_REDO]; return; }
+    if (aid==BLOODSNAP_BAR_WATERMARK) { [self bloodsnapShowEffects]; return; }
+    if (aid==BLOODSNAP_BAR_CORNER) { [self bloodsnapShowCorner]; return; }
+    if (aid==BLOODSNAP_BAR_BACKDROP) { [self bloodsnapShowBackdrop]; return; }
+    if (aid == BLOODSNAP_BAR_PIN)    { [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_PIN]; return; }
+    if (aid == BLOODSNAP_BAR_OCR)    { [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_OCR]; return; }
+    if (aid == BLOODSNAP_BAR_SAVE)   { [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_SAVE]; return; }
+    if (aid == BLOODSNAP_BAR_COPY)   { [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_COPY]; return; }
+    if (aid == BLOODSNAP_BAR_CANCEL) { [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_CANCEL]; return; }
 }
 
 /* ---- Input Handling (ZERO full-screen invalidation!) ---- */
@@ -3421,7 +3421,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         NSPoint localPt = NSMakePoint(pt.x - _toolbarView.frame.origin.x, pt.y - _toolbarView.frame.origin.y);
         if (localPt.x < 16) { _draggingBar=YES; _barOffset=localPt; return; }
         int aid = [_toolbarView hitTestActionAtLocalPoint:localPt outButtonRect:NULL];
-        if (aid != MYSS_BAR_NONE) {
+        if (aid != BLOODSNAP_BAR_NONE) {
             [self handleActionBarClick:aid];
         }
         return;
@@ -3438,18 +3438,18 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     [_effects dismiss];
     if (_hasSelection && NSPointInRect(pt,_selectionRect)) {
         _edited=NO;
-        if (_activeTool==MyssOverlayToolEraser) {
+        if (_activeTool==BloodSnapOverlayToolEraser) {
             _erasing=YES; _dragOrigin=pt; [self eraseAt:pt]; return;
         }
         _editHandle=-1;
-        MyssOverlayAnnotation *hit=nil;
+        BloodSnapOverlayAnnotation *hit=nil;
         NSArray<NSValue *> *handles=_annotationsView.selected.handles;
         for (NSUInteger i=0;i<handles.count;i++) {
             NSPoint q=handles[i].pointValue;
             if (hypot(pt.x-q.x,pt.y-q.y)<=6) { hit=_annotationsView.selected; _editHandle=i; break; }
         }
         if (!hit && !(event.modifierFlags & NSEventModifierFlagOption)) {
-            for (MyssOverlayAnnotation *a in _annotations.reverseObjectEnumerator) {
+            for (BloodSnapOverlayAnnotation *a in _annotations.reverseObjectEnumerator) {
                 if ([a contains:pt tolerance:4]) { hit=a; break; }
             }
         }
@@ -3457,7 +3457,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
             _annotationsView.selected=hit;
             [self setActiveToolAndSync:hit.tool];
             [self syncAnnotationsViewFrame];
-            if (hit.tool==MyssOverlayToolText && event.clickCount==2) [self beginText:hit];
+            if (hit.tool==BloodSnapOverlayToolText && event.clickCount==2) [self beginText:hit];
             else { _dragOriginal=[hit copy]; _dragOrigin=pt; }
             return;
         }
@@ -3467,8 +3467,8 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         }
     }
     /* 2. Double-click inside selection copies immediately */
-    if (event.clickCount == 2 && _hasSelection && _activeTool == MyssOverlayToolSelect && NSPointInRect(pt, _selectionRect)) {
-        [self finishWithEventKind:MYSS_EVENT_OVERLAY_COPY];
+    if (event.clickCount == 2 && _hasSelection && _activeTool == BloodSnapOverlayToolSelect && NSPointInRect(pt, _selectionRect)) {
+        [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_COPY];
         return;
     }
 
@@ -3489,7 +3489,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         }
         _isDraggingSelection = YES;
         _dragOrigin = pt;
-        _activeHandle = MyssHandleNone;
+        _activeHandle = BloodSnapHandleNone;
         _selectionRect = NSMakeRect(pt.x, pt.y, 1.0, 1.0);
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -3502,15 +3502,15 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     }
 
     /* 4. Interactive annotation drawing when a tool is active */
-    if (_activeTool != MyssOverlayToolSelect && NSPointInRect(pt, _selectionRect)) {
-        MyssOverlayAnnotation *ann = [_styles[_activeTool] copy];
+    if (_activeTool != BloodSnapOverlayToolSelect && NSPointInRect(pt, _selectionRect)) {
+        BloodSnapOverlayAnnotation *ann = [_styles[_activeTool] copy];
         ann.startPt = pt;
         ann.endPt = pt;
-        if (_activeTool == MyssOverlayToolPen || _activeTool==MyssOverlayToolHighlight) {
+        if (_activeTool == BloodSnapOverlayToolPen || _activeTool==BloodSnapOverlayToolHighlight) {
             [ann.points addObject:[NSValue valueWithPoint:pt]];
-        } else if (_activeTool == MyssOverlayToolCounter) ann.counterIndex = _nextCounter;
+        } else if (_activeTool == BloodSnapOverlayToolCounter) ann.counterIndex = _nextCounter;
         _draftAnnotation = ann;
-        BOOL isGpuEffect = (_activeTool == MyssOverlayToolMosaic || _activeTool == MyssOverlayToolBlur);
+        BOOL isGpuEffect = (_activeTool == BloodSnapOverlayToolMosaic || _activeTool == BloodSnapOverlayToolBlur);
         _annotationsView.draftAnnotationRef = isGpuEffect ? nil : _draftAnnotation;
         _draftPrevDirtyRect = [ann boundingRect];
         [CATransaction begin];
@@ -3526,8 +3526,8 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 
     if (_pinCompletion) return;
     /* 5. Selection resize/move or start a fresh selection outside */
-    MyssOverlayHandle h = [self hitTestHandles:pt];
-    if (h != MyssHandleNone) {
+    BloodSnapOverlayHandle h = [self hitTestHandles:pt];
+    if (h != BloodSnapHandleNone) {
         _isDraggingSelection = YES;
         _activeHandle = h;
         _dragOrigin = pt;
@@ -3542,9 +3542,9 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         _draftAnnotation = nil;
         _annotationsView.draftAnnotationRef = nil;
         _nextCounter = 1;
-        _activeTool = MyssOverlayToolSelect;
+        _activeTool = BloodSnapOverlayToolSelect;
         _isDraggingSelection = YES;
-        _activeHandle = MyssHandleNone;
+        _activeHandle = BloodSnapHandleNone;
         _dragOrigin = pt;
         _selectionRect = NSMakeRect(pt.x, pt.y, 1.0, 1.0);
     }
@@ -3587,16 +3587,16 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         NSPoint origin=_draftAnnotation.startPt;
         if (event.modifierFlags & NSEventModifierFlagShift) {
             CGFloat dx=pt.x-origin.x,dy=pt.y-origin.y;
-            if (_activeTool==MyssOverlayToolRect || _activeTool==MyssOverlayToolEllipse) {
+            if (_activeTool==BloodSnapOverlayToolRect || _activeTool==BloodSnapOverlayToolEllipse) {
                 CGFloat side=fmax(fabs(dx),fabs(dy));
                 pt=NSMakePoint(origin.x+copysign(side,dx),origin.y+copysign(side,dy));
-            } else if (_activeTool==MyssOverlayToolLine || _activeTool==MyssOverlayToolArrow) {
+            } else if (_activeTool==BloodSnapOverlayToolLine || _activeTool==BloodSnapOverlayToolArrow) {
                 CGFloat angle=round(atan2(dy,dx)/M_PI_4)*M_PI_4;
                 pt=NSMakePoint(origin.x+hypot(dx,dy)*cos(angle),origin.y+hypot(dx,dy)*sin(angle));
             }
         }
         _draftAnnotation.endPt = pt;
-        if (_draftAnnotation.tool == MyssOverlayToolMosaic || _draftAnnotation.tool == MyssOverlayToolBlur) {
+        if (_draftAnnotation.tool == BloodSnapOverlayToolMosaic || _draftAnnotation.tool == BloodSnapOverlayToolBlur) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             [self syncEffectPreviewLayers];
@@ -3614,20 +3614,20 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         _draftPrevDirtyRect = nowRect;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        [self invalidateAnnotationsInOverlayRect:_draftAnnotation.tool==MyssOverlayToolSpotlight ? _selectionRect : dirty];
+        [self invalidateAnnotationsInOverlayRect:_draftAnnotation.tool==BloodSnapOverlayToolSpotlight ? _selectionRect : dirty];
         [CATransaction commit];
         return;
     }
 
     if (!_isDraggingSelection) return;
 
-    if (_activeHandle == MyssHandleNone) {
-        NSRect r = myss_norm_rect(_dragOrigin, pt);
+    if (_activeHandle == BloodSnapHandleNone) {
+        NSRect r = bloodsnap_norm_rect(_dragOrigin, pt);
         if (r.size.width >= 3.0 || r.size.height >= 3.0) {
             _hasSelection = YES;
             _selectionRect = [self clampRectToBounds:r];
         }
-    } else if (_activeHandle == MyssHandleBody) {
+    } else if (_activeHandle == BloodSnapHandleBody) {
         CGFloat dx = pt.x - _dragOrigin.x;
         CGFloat dy = pt.y - _dragOrigin.y;
         NSRect r = _dragStartRect;
@@ -3647,16 +3647,16 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         CGFloat dy = pt.y - _dragOrigin.y;
         const CGFloat minSz = 8.0;
 
-        if (_activeHandle == MyssHandleTopLeft || _activeHandle == MyssHandleLeft || _activeHandle == MyssHandleBottomLeft) {
+        if (_activeHandle == BloodSnapHandleTopLeft || _activeHandle == BloodSnapHandleLeft || _activeHandle == BloodSnapHandleBottomLeft) {
             minX = fmin(maxX - minSz, fmax(0.0, minX + dx));
         }
-        if (_activeHandle == MyssHandleTopRight || _activeHandle == MyssHandleRight || _activeHandle == MyssHandleBottomRight) {
+        if (_activeHandle == BloodSnapHandleTopRight || _activeHandle == BloodSnapHandleRight || _activeHandle == BloodSnapHandleBottomRight) {
             maxX = fmax(minX + minSz, fmin(self.bounds.size.width, maxX + dx));
         }
-        if (_activeHandle == MyssHandleTopLeft || _activeHandle == MyssHandleTop || _activeHandle == MyssHandleTopRight) {
+        if (_activeHandle == BloodSnapHandleTopLeft || _activeHandle == BloodSnapHandleTop || _activeHandle == BloodSnapHandleTopRight) {
             minY = fmin(maxY - minSz, fmax(0.0, minY + dy));
         }
-        if (_activeHandle == MyssHandleBottomLeft || _activeHandle == MyssHandleBottom || _activeHandle == MyssHandleBottomRight) {
+        if (_activeHandle == BloodSnapHandleBottomLeft || _activeHandle == BloodSnapHandleBottom || _activeHandle == BloodSnapHandleBottomRight) {
             maxY = fmax(minY + minSz, fmin(self.bounds.size.height, maxY + dy));
         }
         _selectionRect = NSMakeRect(minX, minY, maxX - minX, maxY - minY);
@@ -3685,15 +3685,15 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         return;
     }
     if (_draftAnnotation != nil) {
-        MyssOverlayAnnotation *done = _draftAnnotation;
+        BloodSnapOverlayAnnotation *done = _draftAnnotation;
         _draftAnnotation = nil;
         _annotationsView.draftAnnotationRef = nil;
-        if (done.tool==MyssOverlayToolText) {
+        if (done.tool==BloodSnapOverlayToolText) {
             [_annotationsView setNeedsDisplay:YES];
             [self beginText:done];
             return;
         }
-        if (done.tool!=MyssOverlayToolCounter && !done.points.count && NSEqualPoints(done.startPt,done.endPt)) {
+        if (done.tool!=BloodSnapOverlayToolCounter && !done.points.count && NSEqualPoints(done.startPt,done.endPt)) {
             [self refreshAnnotations]; return;
         }
         [self checkpointAnnotations];
@@ -3721,9 +3721,9 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         [CATransaction commit];
         if (_hasSelection) {
             uint32_t action=captureSession.action;
-            if (action==MYSS_EVENT_MENU_TRANSLATE) [self handleActionBarClick:MYSS_BAR_TRANSLATE];
-            if (action==MYSS_EVENT_MENU_CAPTURE_OCR) [self finishWithEventKind:MYSS_EVENT_OVERLAY_OCR];
-            if (action==MYSS_EVENT_MENU_LONG_SHOT || action==MYSS_EVENT_MENU_RECORD_MP4 || action==MYSS_EVENT_MENU_RECORD_GIF)
+            if (action==BLOODSNAP_EVENT_MENU_TRANSLATE) [self handleActionBarClick:BLOODSNAP_BAR_TRANSLATE];
+            if (action==BLOODSNAP_EVENT_MENU_CAPTURE_OCR) [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_OCR];
+            if (action==BLOODSNAP_EVENT_MENU_LONG_SHOT || action==BLOODSNAP_EVENT_MENU_RECORD_MP4 || action==BLOODSNAP_EVENT_MENU_RECORD_GIF)
                 [self startLiveSelection:action];
         }
     }
@@ -3731,7 +3731,7 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 
 - (void)rightMouseDown:(NSEvent *)event {
     (void)event;
-    [self finishWithEventKind:MYSS_EVENT_OVERLAY_CANCEL];
+    [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_CANCEL];
 }
 
 - (void)flagsChanged:(NSEvent *)event {
@@ -3743,11 +3743,11 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     if (!_hasMouse || !_backdropImage) return;
     [self sampleCursor];
     NSString *value = coordinate ? _magnifierView.coordinateText : _magnifierView.colorText;
-    if (!value || myss_mac_clipboard_write_text((const uint8_t *)value.UTF8String, [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) != MYSS_MAC_OK) {
+    if (!value || bloodsnap_mac_clipboard_write_text((const uint8_t *)value.UTF8String, [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) != BLOODSNAP_MAC_OK) {
         NSBeep();
         return;
     }
-    if (!_hasSelection) [self finishWithEventKind:MYSS_EVENT_OVERLAY_CANCEL];
+    if (!_hasSelection) [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_CANCEL];
 }
 
 - (void)keyDown:(NSEvent *)event {
@@ -3775,14 +3775,14 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         if ((!opt && event.keyCode==6) || (event.keyCode==53 && _caliper)) {
             if (event.isARepeat) return;
             if (_caliper) { [_caliper removeFromSuperlayer]; _caliper=nil; }
-            else { _caliper=[MyssCaliper layer]; _caliper.frame=self.bounds; [self.layer addSublayer:_caliper]; }
+            else { _caliper=[BloodSnapCaliper layer]; _caliper.frame=self.bounds; [self.layer addSublayer:_caliper]; }
             [self syncMagnifier];
             return;
         }
         if (_hasSelection && !opt) {
-            if (event.keyCode == 11) { [self myssShowCorner]; return; }
-            if (event.keyCode == 38) { [self myssShowEffects]; return; }
-            if (event.keyCode == 5) { [self myssShowBackdrop]; return; }
+            if (event.keyCode == 11) { [self bloodsnapShowCorner]; return; }
+            if (event.keyCode == 38) { [self bloodsnapShowEffects]; return; }
+            if (event.keyCode == 5) { [self bloodsnapShowBackdrop]; return; }
         }
         if (event.keyCode == 8 && (!_hasSelection || opt || _eyedropper)) { [self copyCursorValue:NO]; return; }
         if (event.keyCode == 7) { [self copyCursorValue:YES]; return; }
@@ -3818,14 +3818,14 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     if (keyCode == 53) { /* Escape */
         if ([_effects dismiss]) return;
         if (_annotationsView.selected || _activeTool) {
-            [self setActiveToolAndSync:MyssOverlayToolSelect];
+            [self setActiveToolAndSync:BloodSnapOverlayToolSelect];
             return;
         }
-        [self finishWithEventKind:MYSS_EVENT_OVERLAY_CANCEL];
+        [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_CANCEL];
         return;
     }
     if (_pinCompletion && (keyCode==36 || keyCode==76 || [chars isEqual:@"s"] || [chars isEqual:@"p"])) {
-        [self finishWithEventKind:MYSS_EVENT_OVERLAY_PIN];
+        [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_PIN];
         return;
     }
     if (_pinCompletion && [@[@"c",@"o",@"t",@"y"] containsObject:chars]) return;
@@ -3834,19 +3834,19 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
         return;
     }
     if (keyCode == 36 || keyCode == 76) { /* Return / Keypad Enter */
-        [self finishWithEventKind:MYSS_EVENT_OVERLAY_COPY];
+        [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_COPY];
         return;
     }
     if (cmd && [chars isEqualToString:@"c"]) {
-        [self finishWithEventKind:MYSS_EVENT_OVERLAY_COPY];
+        [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_COPY];
         return;
     }
     if (cmd && [chars isEqualToString:@"s"]) {
         [self saveAs:nil];
         return;
     }
-    if (cmd && [chars isEqualToString:@"b"] && _activeTool==MyssOverlayToolText) {
-        [self changeStyle:(NSControl *)[_subbar viewWithTag:MyssStyleCapsule]];
+    if (cmd && [chars isEqualToString:@"b"] && _activeTool==BloodSnapOverlayToolText) {
+        [self changeStyle:(NSControl *)[_subbar viewWithTag:BloodSnapStyleCapsule]];
         return;
     }
     if (cmd && [chars isEqualToString:@"z"]) {
@@ -3855,18 +3855,18 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
     }
     if (!cmd && !(mods & NSEventModifierFlagControl) && [chars isEqualToString:@"y"] && _hasSelection) {
         _recognitionMode=(mods & NSEventModifierFlagOption)?4:3;
-        [self finishWithEventKind:MYSS_EVENT_OVERLAY_OCR];
+        [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_OCR];
         _recognitionMode=0;
         return;
     }
     if (!cmd && !ctrlOrOpt) {
         /* Confirm / Export / Exit shortcuts */
-        if ([chars isEqualToString:@"p"]) { [self finishWithEventKind:MYSS_EVENT_OVERLAY_PIN]; return; }
-        if ([chars isEqualToString:@"o"]) { [self finishWithEventKind:MYSS_EVENT_OVERLAY_OCR]; return; }
-        if ([chars isEqualToString:@"c"]) { [self finishWithEventKind:MYSS_EVENT_OVERLAY_COPY]; return; }
-        if ([chars isEqualToString:@"s"]) { [self handleActionBarClick:MYSS_BAR_SAVE]; return; }
-        if ([chars isEqualToString:@"t"]) { [self handleActionBarClick:(mods & NSEventModifierFlagShift)?MYSS_BAR_FORMULA:MYSS_BAR_OCR]; return; }
-        if ([chars isEqualToString:@"q"]) { [self finishWithEventKind:MYSS_EVENT_OVERLAY_CANCEL]; return; }
+        if ([chars isEqualToString:@"p"]) { [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_PIN]; return; }
+        if ([chars isEqualToString:@"o"]) { [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_OCR]; return; }
+        if ([chars isEqualToString:@"c"]) { [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_COPY]; return; }
+        if ([chars isEqualToString:@"s"]) { [self handleActionBarClick:BLOODSNAP_BAR_SAVE]; return; }
+        if ([chars isEqualToString:@"t"]) { [self handleActionBarClick:(mods & NSEventModifierFlagShift)?BLOODSNAP_BAR_FORMULA:BLOODSNAP_BAR_OCR]; return; }
+        if ([chars isEqualToString:@"q"]) { [self finishWithEventKind:BLOODSNAP_EVENT_OVERLAY_CANCEL]; return; }
 
         if (!_hasSelection) return;
         if ((keyCode==51 || keyCode==117) && _annotationsView.selected) {
@@ -3876,18 +3876,18 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
             [self refreshAnnotations];
             return;
         }
-        if ([chars isEqualToString:@"k"] && _activeTool==MyssOverlayToolText) {
-            [self changeStyle:(NSControl *)[_subbar viewWithTag:MyssStyleCapsule]];
+        if ([chars isEqualToString:@"k"] && _activeTool==BloodSnapOverlayToolText) {
+            [self changeStyle:(NSControl *)[_subbar viewWithTag:BloodSnapStyleCapsule]];
             return;
         }
         BOOL shift=(mods & NSEventModifierFlagShift)!=0;
-        NSDictionary *shortcuts=@{@"0":@(MyssOverlayToolText), @"w":@(MyssOverlayToolText),
-            @"1":@(MyssOverlayToolRect), @"r":@(shift ? MyssOverlayToolEllipse : MyssOverlayToolRect),
-            @"2":@(MyssOverlayToolEllipse), @"3":@(MyssOverlayToolArrow), @"a":@(MyssOverlayToolArrow),
-            @"4":@(MyssOverlayToolLine), @"5":@(MyssOverlayToolPen), @"d":@(shift ? MyssOverlayToolHighlight : MyssOverlayToolPen),
-            @"6":@(MyssOverlayToolHighlight), @"7":@(MyssOverlayToolCounter), @"n":@(MyssOverlayToolCounter),
-            @"8":@(MyssOverlayToolMosaic), @"m":@(shift ? MyssOverlayToolBlur : MyssOverlayToolMosaic),
-            @"9":@(MyssOverlayToolBlur), @"e":@(MyssOverlayToolEraser), @"v":@(MyssOverlayToolSelect)};
+        NSDictionary *shortcuts=@{@"0":@(BloodSnapOverlayToolText), @"w":@(BloodSnapOverlayToolText),
+            @"1":@(BloodSnapOverlayToolRect), @"r":@(shift ? BloodSnapOverlayToolEllipse : BloodSnapOverlayToolRect),
+            @"2":@(BloodSnapOverlayToolEllipse), @"3":@(BloodSnapOverlayToolArrow), @"a":@(BloodSnapOverlayToolArrow),
+            @"4":@(BloodSnapOverlayToolLine), @"5":@(BloodSnapOverlayToolPen), @"d":@(shift ? BloodSnapOverlayToolHighlight : BloodSnapOverlayToolPen),
+            @"6":@(BloodSnapOverlayToolHighlight), @"7":@(BloodSnapOverlayToolCounter), @"n":@(BloodSnapOverlayToolCounter),
+            @"8":@(BloodSnapOverlayToolMosaic), @"m":@(shift ? BloodSnapOverlayToolBlur : BloodSnapOverlayToolMosaic),
+            @"9":@(BloodSnapOverlayToolBlur), @"e":@(BloodSnapOverlayToolEraser), @"v":@(BloodSnapOverlayToolSelect)};
         NSNumber *tool=shortcuts[chars];
         if (tool) [self setActiveToolAndSync:tool.integerValue];
     }
@@ -3897,27 +3897,27 @@ static NSData *myss_overlay_encode_png_data(CGImageRef img, double scale) {
 
 /* ---- C Overlay Entrypoints ---- */
 
-void myss_repeat_last_capture(void) {
-    myss_close_overlay_on_main();
+void bloodsnap_repeat_last_capture(void) {
+    bloodsnap_close_overlay_on_main();
     if (!lastDisplay || !CGDisplayIsActive(lastDisplay)) {
-        myss_mac_event_push(MYSS_EVENT_MENU_CAPTURE_AREA, 0, 0, 0, 0, 0, 0);
+        bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_CAPTURE_AREA, 0, 0, 0, 0, 0, 0);
         return;
     }
     void *raw = NULL;
     double scale = 1;
-    int32_t space = MYSS_CS_UNKNOWN;
-    if (myss_mac_capture_display_cgimage(lastDisplay, &raw, &scale, &space) != MYSS_MAC_OK) {
+    int32_t space = BLOODSNAP_CS_UNKNOWN;
+    if (bloodsnap_mac_capture_display_cgimage(lastDisplay, &raw, &scale, &space) != BLOODSNAP_MAC_OK) {
         NSBeep();
         return;
     }
     CGImageRef image = raw;
     NSRect bounds = NSMakeRect(0, 0, CGImageGetWidth(image) / scale, CGImageGetHeight(image) / scale);
-    MyssOverlayView *view = [[MyssOverlayView alloc] initWithFrame:bounds cgImage:image scale:scale colorSpace:space lang:MyssLangZhHans snapRects:@[]];
+    BloodSnapOverlayView *view = [[BloodSnapOverlayView alloc] initWithFrame:bounds cgImage:image scale:scale colorSpace:space lang:BloodSnapLangZhHans snapRects:@[]];
     CGImageRelease(image);
     [view repeatSelection:lastSelection];
 }
 
-int32_t myss_mac_overlay_begin_cgimage(
+int32_t bloodsnap_mac_overlay_begin_cgimage(
     void *cgimage_ptr,
     double scale,
     int32_t color_space,
@@ -3928,20 +3928,20 @@ int32_t myss_mac_overlay_begin_cgimage(
 ) {
     if (cgimage_ptr == NULL || (snap_f64_len % 4u) != 0u ||
         (snap_f64_len > 0u && snap_rects_f64 == NULL)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     CGImageRef rawImg = (CGImageRef)cgimage_ptr;
     size_t w = CGImageGetWidth(rawImg);
     size_t h = CGImageGetHeight(rawImg);
     if (w == 0 || h == 0 || w > 32768u || h > 32768u) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
 
     @autoreleasepool {
         if (NSApp == nil) {
-            return MYSS_MAC_ERR_NO_APP;
+            return BLOODSNAP_MAC_ERR_NO_APP;
         }
-        MyssFrozenDisplay *frame = [MyssFrozenDisplay new];
+        BloodSnapFrozenDisplay *frame = [BloodSnapFrozenDisplay new];
         frame.image = (__bridge id)rawImg;
         frame.scale = scale;
         frame.colorSpace = color_space;
@@ -3954,25 +3954,25 @@ int32_t myss_mac_overlay_begin_cgimage(
             [snaps addObject:[NSValue valueWithRect:sr]];
         }
 
-        return myss_begin_frozen_displays(@[frame], snaps, @{}, lang_tag, lang_len);
+        return bloodsnap_begin_frozen_displays(@[frame], snaps, @{}, lang_tag, lang_len);
     }
 }
 
-int32_t myss_begin_frozen_displays(NSArray<MyssFrozenDisplay *> *displays, NSArray<NSValue *> *snaps,
+int32_t bloodsnap_begin_frozen_displays(NSArray<BloodSnapFrozenDisplay *> *displays, NSArray<NSValue *> *snaps,
                                   NSDictionary<NSValue *, NSNumber *> *owners, const uint8_t *lang_tag, uint64_t lang_len) {
-    if (!displays.count) return MYSS_MAC_ERR_FAILED;
-    MyssOverlayLang lang = myss_overlay_parse_lang(lang_tag, lang_len);
-    __block int32_t rc = MYSS_MAC_OK;
+    if (!displays.count) return BLOODSNAP_MAC_ERR_FAILED;
+    BloodSnapOverlayLang lang = bloodsnap_overlay_parse_lang(lang_tag, lang_len);
+    __block int32_t rc = BLOODSNAP_MAC_OK;
     dispatch_block_t blk = ^{
-        myss_close_overlay_on_main();
-        captureSession = [MyssCaptureSession new];
+        bloodsnap_close_overlay_on_main();
+        captureSession = [BloodSnapCaptureSession new];
         captureSession.panels = [NSMutableArray array];
         captureSession.owners = owners;
         captureSession.observer = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
-            myss_close_overlay_on_main();
-            myss_mac_event_push(MYSS_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0, 0);
+            bloodsnap_close_overlay_on_main();
+            bloodsnap_mac_event_push(BLOODSNAP_EVENT_OVERLAY_CANCEL, 0, 0, 0, 0, 0, 0);
         }];
-        for (MyssFrozenDisplay *snapshot in displays) {
+        for (BloodSnapFrozenDisplay *snapshot in displays) {
             @autoreleasepool {
                 CGImageRef img = (__bridge CGImageRef)snapshot.image;
                 double scale = snapshot.scale;
@@ -3982,17 +3982,17 @@ int32_t myss_begin_frozen_displays(NSArray<MyssFrozenDisplay *> *displays, NSArr
                     if ([candidate.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == snapshot.displayID) screen = candidate;
                 }
                 if (screen == nil) {
-                    rc = MYSS_MAC_ERR_FAILED;
+                    rc = BLOODSNAP_MAC_ERR_FAILED;
                     return;
                 }
                 NSRect frame = screen.frame;
-                MyssOverlayPanel *panel = [[MyssOverlayPanel alloc]
+                BloodSnapOverlayPanel *panel = [[BloodSnapOverlayPanel alloc]
                     initWithContentRect:frame
                               styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
                                 backing:NSBackingStoreBuffered
                                   defer:NO];
                 if (panel == nil) {
-                    rc = MYSS_MAC_ERR_FAILED;
+                    rc = BLOODSNAP_MAC_ERR_FAILED;
                     return;
                 }
                 [panel setFrame:frame display:NO];
@@ -4025,17 +4025,17 @@ int32_t myss_begin_frozen_displays(NSArray<MyssFrozenDisplay *> *displays, NSArr
                 if (captureSession.activity == nil) {
                     captureSession.activity = [[NSProcessInfo processInfo]
                         beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
-                                          reason:@"MySs interactive high-refresh screenshot overlay"];
+                                          reason:@"BloodSnap interactive high-refresh screenshot overlay"];
                 }
 
                 NSNumber *dispNum = screen.deviceDescription[@"NSScreenNumber"];
                 CGRect dispBounds = (dispNum != nil)
                     ? CGDisplayBounds((CGDirectDisplayID)dispNum.unsignedIntValue)
                     : CGRectZero;
-                NSArray<NSValue *> *localSnaps = myss_local_snaps(snaps,dispBounds.origin);
+                NSArray<NSValue *> *localSnaps = bloodsnap_local_snaps(snaps,dispBounds.origin);
 
                 double effScale = (scale > 0.0 && isfinite(scale)) ? scale : (double)screen.backingScaleFactor;
-                MyssOverlayView *view = [[MyssOverlayView alloc]
+                BloodSnapOverlayView *view = [[BloodSnapOverlayView alloc]
                     initWithFrame:NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height)
                           cgImage:img
                             scale:effScale
@@ -4062,13 +4062,13 @@ int32_t myss_begin_frozen_displays(NSArray<MyssFrozenDisplay *> *displays, NSArr
     };
     dispatch_block_t present = ^{
         blk();
-        if (rc != MYSS_MAC_OK) myss_close_overlay_on_main();
+        if (rc != BLOODSNAP_MAC_OK) bloodsnap_close_overlay_on_main();
     };
     if (NSThread.isMainThread) present(); else dispatch_sync(dispatch_get_main_queue(), present);
     return rc;
 }
 
-int32_t myss_mac_overlay_begin(
+int32_t bloodsnap_mac_overlay_begin(
     const uint8_t *rgba,
     uint64_t len,
     uint32_t w,
@@ -4079,24 +4079,24 @@ int32_t myss_mac_overlay_begin(
 ) {
     if (rgba == NULL || w == 0u || h == 0u || (snap_f64_len % 4u) != 0u ||
         (snap_f64_len > 0u && snap_rects_f64 == NULL)) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     uint64_t expected = (uint64_t)w * (uint64_t)h * 4u;
-    if (expected > MYSS_MAC_MAX_BUF_BYTES || len < expected) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (expected > BLOODSNAP_MAC_MAX_BUF_BYTES || len < expected) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     @autoreleasepool {
         if (NSApp == nil) {
-            return MYSS_MAC_ERR_NO_APP;
+            return BLOODSNAP_MAC_ERR_NO_APP;
         }
-        CGImageRef img = myss_overlay_cgimage_from_rgba(rgba, w, h, true);
+        CGImageRef img = bloodsnap_overlay_cgimage_from_rgba(rgba, w, h, true);
         if (img == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
-        int32_t rc = myss_mac_overlay_begin_cgimage(
+        int32_t rc = bloodsnap_mac_overlay_begin_cgimage(
             (void *)img,
             scale,
-            MYSS_CS_SRGB,
+            BLOODSNAP_CS_SRGB,
             snap_rects_f64,
             snap_f64_len,
             (const uint8_t *)"zh-Hans",
@@ -4107,14 +4107,14 @@ int32_t myss_mac_overlay_begin(
     }
 }
 
-void myss_mac_overlay_close(void) {
+void bloodsnap_mac_overlay_close(void) {
     @autoreleasepool {
         if ([NSThread isMainThread]) {
-            myss_close_overlay_on_main();
+            bloodsnap_close_overlay_on_main();
         } else if (NSApp != nil) {
             dispatch_sync(dispatch_get_main_queue(), ^{
                 @autoreleasepool {
-                    myss_close_overlay_on_main();
+                    bloodsnap_close_overlay_on_main();
                 }
             });
         }
@@ -4123,25 +4123,25 @@ void myss_mac_overlay_close(void) {
 
 /* ---- Offscreen Debug Snapshot of Toolbar + Hover Tooltip Pill ---- */
 
-@interface MyssOverlayPreviewCanvasView : NSView
+@interface BloodSnapOverlayPreviewCanvasView : NSView
 @end
-@implementation MyssOverlayPreviewCanvasView
+@implementation BloodSnapOverlayPreviewCanvasView
 - (BOOL)isFlipped { return YES; }
 @end
 
-static int32_t myss_render_toolbar_snapshot_at_scale(NSString *outPath, MyssOverlayLang lang, CGFloat scale) {
-    MyssOverlayToolbarView *toolbar = [[MyssOverlayToolbarView alloc] initWithLang:lang scale:scale];
-    MyssOverlayTooltipView *tooltip = [[MyssOverlayTooltipView alloc] initWithScale:scale];
+static int32_t bloodsnap_render_toolbar_snapshot_at_scale(NSString *outPath, BloodSnapOverlayLang lang, CGFloat scale) {
+    BloodSnapOverlayToolbarView *toolbar = [[BloodSnapOverlayToolbarView alloc] initWithLang:lang scale:scale];
+    BloodSnapOverlayTooltipView *tooltip = [[BloodSnapOverlayTooltipView alloc] initWithScale:scale];
 
     CGFloat barW = toolbar.frame.size.width;
     CGFloat barH = toolbar.frame.size.height;
     CGFloat canvasW = fmax(580.0, barW + 64.0);
     CGFloat canvasH = 148.0;
 
-    MyssOverlayPreviewCanvasView *canvas = [[MyssOverlayPreviewCanvasView alloc]
+    BloodSnapOverlayPreviewCanvasView *canvas = [[BloodSnapOverlayPreviewCanvasView alloc]
         initWithFrame:NSMakeRect(0.0, 0.0, canvasW, canvasH)];
     canvas.wantsLayer = YES;
-    canvas.layer.backgroundColor = myss_hex_cgcolor(0x11141Bu, 1.0);
+    canvas.layer.backgroundColor = bloodsnap_hex_cgcolor(0x11141Bu, 1.0);
     canvas.layer.contentsScale = scale;
 
     NSWindow *offscreenWin = [[NSWindow alloc]
@@ -4155,16 +4155,16 @@ static int32_t myss_render_toolbar_snapshot_at_scale(NSString *outPath, MyssOver
     CALayer *card = [CALayer layer];
     card.frame = CGRectMake(16.0, 14.0, canvasW - 32.0, canvasH - 28.0);
     card.cornerRadius = 12.0;
-    card.backgroundColor = myss_hex_cgcolor(0x181C26u, 1.0);
-    card.borderColor = myss_hex_cgcolor(0xFFFFFFu, 0.10);
+    card.backgroundColor = bloodsnap_hex_cgcolor(0x181C26u, 1.0);
+    card.borderColor = bloodsnap_hex_cgcolor(0xFFFFFFu, 0.10);
     card.borderWidth = 1.0;
     card.zPosition = 0.0;
     [canvas.layer addSublayer:card];
 
     CALayer *selHint = [CALayer layer];
     selHint.frame = CGRectMake(28.0, 24.0, canvasW - 56.0, 44.0);
-    selHint.backgroundColor = myss_hex_cgcolor(0x232B3Cu, 0.55);
-    selHint.borderColor = myss_hex_cgcolor(0x338FFAu, 0.85);
+    selHint.backgroundColor = bloodsnap_hex_cgcolor(0x232B3Cu, 0.55);
+    selHint.borderColor = bloodsnap_hex_cgcolor(0x338FFAu, 0.85);
     selHint.borderWidth = 1.5;
     selHint.zPosition = 1.0;
     [canvas.layer addSublayer:selHint];
@@ -4180,11 +4180,11 @@ static int32_t myss_render_toolbar_snapshot_at_scale(NSString *outPath, MyssOver
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [toolbar setCanUndo:NO];
-    [toolbar setActiveTool:MyssOverlayToolArrow];
-    [toolbar setHoveredAction:MYSS_BAR_TOOL_MOSAIC];
-    NSRect btnLocal = [toolbar buttonRectForAction:MYSS_BAR_TOOL_MOSAIC];
+    [toolbar setActiveTool:BloodSnapOverlayToolArrow];
+    [toolbar setHoveredAction:BLOODSNAP_BAR_TOOL_MOSAIC];
+    NSRect btnLocal = [toolbar buttonRectForAction:BLOODSNAP_BAR_TOOL_MOSAIC];
     NSRect btnInCanvas = NSOffsetRect(btnLocal, toolbar.frame.origin.x, toolbar.frame.origin.y);
-    [tooltip showText:[toolbar tooltipForAction:MYSS_BAR_TOOL_MOSAIC]
+    [tooltip showText:[toolbar tooltipForAction:BLOODSNAP_BAR_TOOL_MOSAIC]
         forButtonRect:btnInCanvas
           toolbarRect:toolbar.frame
              inBounds:canvas.bounds];
@@ -4196,7 +4196,7 @@ static int32_t myss_render_toolbar_snapshot_at_scale(NSString *outPath, MyssOver
     [tooltip displayIfNeeded];
     [CATransaction flush];
 
-    int32_t rc = MYSS_MAC_ERR_FAILED;
+    int32_t rc = BLOODSNAP_MAC_ERR_FAILED;
     size_t pxW = (size_t)llround(canvasW * scale);
     size_t pxH = (size_t)llround(canvasH * scale);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -4238,7 +4238,7 @@ static int32_t myss_render_toolbar_snapshot_at_scale(NSString *outPath, MyssOver
             if (dest != NULL) {
                 CGImageDestinationAddImage(dest, snapshot, NULL);
                 if (CGImageDestinationFinalize(dest)) {
-                    rc = MYSS_MAC_OK;
+                    rc = BLOODSNAP_MAC_OK;
                 }
                 CFRelease(dest);
             }
@@ -4253,30 +4253,30 @@ static int32_t myss_render_toolbar_snapshot_at_scale(NSString *outPath, MyssOver
     return rc;
 }
 
-int32_t myss_mac_overlay_debug_render_toolbar(
+int32_t bloodsnap_mac_overlay_debug_render_toolbar(
     const uint8_t *out_png_path,
     uint64_t path_len,
     const uint8_t *lang_tag,
     uint64_t lang_len
 ) {
     if (out_png_path == NULL || path_len == 0u) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     @autoreleasepool {
-        NSString *outPath = myss_overlay_copy_utf8(out_png_path, path_len);
-        if (outPath.length == 0) return MYSS_MAC_ERR_INVALID_ARG;
-        MyssOverlayLang lang = myss_overlay_parse_lang(lang_tag, lang_len);
+        NSString *outPath = bloodsnap_overlay_copy_utf8(out_png_path, path_len);
+        if (outPath.length == 0) return BLOODSNAP_MAC_ERR_INVALID_ARG;
+        BloodSnapOverlayLang lang = bloodsnap_overlay_parse_lang(lang_tag, lang_len);
 
-        __block int32_t rc = MYSS_MAC_ERR_FAILED;
+        __block int32_t rc = BLOODSNAP_MAC_ERR_FAILED;
         dispatch_block_t blk = ^{
             @autoreleasepool {
                 NSApplication *app = [NSApplication sharedApplication];
                 [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-                rc = myss_render_toolbar_snapshot_at_scale(outPath, lang, 2.0);
-                if (rc == MYSS_MAC_OK && [outPath containsString:@"overlay-toolbar-"]) {
+                rc = bloodsnap_render_toolbar_snapshot_at_scale(outPath, lang, 2.0);
+                if (rc == BLOODSNAP_MAC_OK && [outPath containsString:@"overlay-toolbar-"]) {
                     NSString *p1x = [outPath stringByReplacingOccurrencesOfString:@"overlay-toolbar-"
                                                                        withString:@"overlay-toolbar-1x-"];
-                    (void)myss_render_toolbar_snapshot_at_scale(p1x, lang, 1.0);
+                    (void)bloodsnap_render_toolbar_snapshot_at_scale(p1x, lang, 1.0);
                 }
             }
         };
@@ -4292,12 +4292,12 @@ int32_t myss_mac_overlay_debug_render_toolbar(
 
 /* ---- Floating Pin Window (Single-CGImageRef, 50% Pin RAM Reduction) ---- */
 
-@class MyssPinPanel;
+@class BloodSnapPinPanel;
 
-@interface MyssPinView : NSView <NSDraggingSource> {
+@interface BloodSnapPinView : NSView <NSDraggingSource> {
     CGImageRef _image;
 }
-@property (nonatomic, weak) MyssPinPanel *pinPanel;
+@property (nonatomic, weak) BloodSnapPinPanel *pinPanel;
 - (instancetype)initWithFrame:(NSRect)frame image:(CGImageRef)image;
 - (void)releaseImage;
 - (void)deferHideBar;
@@ -4305,7 +4305,7 @@ int32_t myss_mac_overlay_debug_render_toolbar(
 @end
 #import "overlay_pin_bar.h"
 
-@interface MyssPinPanel : NSPanel
+@interface BloodSnapPinPanel : NSPanel
 @property (nonatomic, assign) uint32_t pinId;
 @property (nonatomic, assign) uint32_t imgW;
 @property (nonatomic, assign) uint32_t imgH;
@@ -4314,35 +4314,35 @@ int32_t myss_mac_overlay_debug_render_toolbar(
 @property (nonatomic, assign) double zoomFactor;
 @property (nonatomic, assign) BOOL isDraggingWindow;
 @property (nonatomic, assign) BOOL isClickThrough;
-@property (nonatomic, strong) MyssPinView *pinView;
+@property (nonatomic, strong) BloodSnapPinView *pinView;
 - (void)closePinAndNotify;
 - (void)applyZoom:(double)newZoom;
 - (void)toggleClickThrough;
 @end
 
-static NSMutableDictionary<NSNumber *, MyssPinPanel *> *g_pins = nil;
+static NSMutableDictionary<NSNumber *, BloodSnapPinPanel *> *g_pins = nil;
 static uint32_t g_next_pin_id = 1u;
 
-@interface MyssPinExport : NSObject <NSFilePromiseProviderDelegate>
+@interface BloodSnapPinExport : NSObject <NSFilePromiseProviderDelegate>
 @property(strong) id image;
 @property double scale;
 @end
-@implementation MyssPinExport
+@implementation BloodSnapPinExport
 - (NSString *)filePromiseProvider:(__unused NSFilePromiseProvider *)provider fileNameForType:(__unused NSString *)type {
-    return [NSString stringWithFormat:@"MySs-%@.png",NSUUID.UUID.UUIDString];
+    return [NSString stringWithFormat:@"BloodSnap-%@.png",NSUUID.UUID.UUIDString];
 }
 - (void)filePromiseProvider:(__unused NSFilePromiseProvider *)provider writePromiseToURL:(NSURL *)url completionHandler:(void (^)(NSError *))completion {
-    BOOL ok=myss_overlay_write_cgimage_file((__bridge CGImageRef)_image,_scale,url,NO);
+    BOOL ok=bloodsnap_overlay_write_cgimage_file((__bridge CGImageRef)_image,_scale,url,NO);
     completion(ok?nil:[NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil]);
 }
 @end
 
-@implementation MyssPinView {
-    NSArray<MyssTextLine *> *_lines;
+@implementation BloodSnapPinView {
+    NSArray<BloodSnapTextLine *> *_lines;
     NSString *_selectedText;
     CAShapeLayer *_highlight;
     NSPanel *_barPanel;
-    __weak MyssOverlayView *_editor;
+    __weak BloodSnapOverlayView *_editor;
     BOOL _reading, _exporting;
     NSUInteger _anchorLine, _generation;
     CGFloat _anchorX;
@@ -4355,9 +4355,9 @@ static uint32_t g_next_pin_id = 1u;
     if (self != nil) {
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
-        self.layer.actions = myss_no_actions_dict();
+        self.layer.actions = bloodsnap_no_actions_dict();
         self.layer.contentsGravity = kCAGravityResize;
-        self.layer.borderColor = myss_srgb_cgcolor(0.25, 0.58, 0.98, 0.75);
+        self.layer.borderColor = bloodsnap_srgb_cgcolor(0.25, 0.58, 0.98, 0.75);
         self.layer.borderWidth = 1.5;
         _anchorLine=NSNotFound;
         [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingInVisibleRect|NSTrackingActiveAlways|NSTrackingMouseEnteredAndExited owner:self userInfo:nil]];
@@ -4376,7 +4376,7 @@ static uint32_t g_next_pin_id = 1u;
 #include "overlay_pin.h"
 
 - (void)releaseImage {
-    if (_editor && captureSession.active==_editor) myss_close_overlay_on_main();
+    if (_editor && captureSession.active==_editor) bloodsnap_close_overlay_on_main();
     [self hideBar];
     _generation++;
     _reading=NO;
@@ -4394,7 +4394,7 @@ static uint32_t g_next_pin_id = 1u;
 - (BOOL)acceptsFirstResponder { return YES; }
 
 - (void)mouseDown:(NSEvent *)event {
-    MyssPinPanel *p = self.pinPanel;
+    BloodSnapPinPanel *p = self.pinPanel;
     if (p == nil) return;
     [p makeKeyAndOrderFront:nil];
     [p makeFirstResponder:self];
@@ -4420,7 +4420,7 @@ static uint32_t g_next_pin_id = 1u;
 - (void)mouseDragged:(NSEvent *)event {
     if (_exporting) { _exporting=NO; [self dragPNG:event]; return; }
     if (_anchorLine!=NSNotFound) { [self selectTo:[self convertPoint:event.locationInWindow fromView:nil]]; return; }
-    MyssPinPanel *p = self.pinPanel;
+    BloodSnapPinPanel *p = self.pinPanel;
     if (p == nil || !p.isDraggingWindow) return;
     NSPoint now = [NSEvent mouseLocation];
     NSRect f = p.frame;
@@ -4431,7 +4431,7 @@ static uint32_t g_next_pin_id = 1u;
 
 - (void)mouseUp:(NSEvent *)event {
     (void)event;
-    MyssPinPanel *p = self.pinPanel;
+    BloodSnapPinPanel *p = self.pinPanel;
     if (p == nil) return;
     _exporting=NO;
     _anchorLine=NSNotFound;
@@ -4445,7 +4445,7 @@ static uint32_t g_next_pin_id = 1u;
 }
 
 - (void)scrollWheel:(NSEvent *)event {
-    MyssPinPanel *p = self.pinPanel;
+    BloodSnapPinPanel *p = self.pinPanel;
     if (p == nil) return;
     double delta = (double)event.scrollingDeltaY;
     if (fabs(delta) < 0.01) return;
@@ -4458,7 +4458,7 @@ static uint32_t g_next_pin_id = 1u;
 }
 
 - (void)keyDown:(NSEvent *)event {
-    MyssPinPanel *p = self.pinPanel;
+    BloodSnapPinPanel *p = self.pinPanel;
     if (p == nil) return;
     if (event.keyCode==8 && (event.modifierFlags & NSEventModifierFlagCommand)) {
         if (_selectedText.length) [self copySelection:nil]; else [self onMenuCopy:nil];
@@ -4478,35 +4478,35 @@ static uint32_t g_next_pin_id = 1u;
 }
 
 - (void)pushPinEventWithKind:(uint32_t)kind {
-    MyssPinPanel *p = self.pinPanel;
+    BloodSnapPinPanel *p = self.pinPanel;
     if (p == nil || _image == NULL) return;
-    myss_ov_buf_t rgba = {0};
-    if (!myss_overlay_cgimage_to_straight_rgba(_image, &rgba) || rgba.ptr == NULL) {
+    bloodsnap_ov_buf_t rgba = {0};
+    if (!bloodsnap_overlay_cgimage_to_straight_rgba(_image, &rgba) || rgba.ptr == NULL) {
         return;
     }
     uint64_t tok = 0u, outLen = 0u;
-    int32_t rc = myss_mac_buf_store_bytes(rgba.ptr, (uint64_t)rgba.len, &tok, &outLen);
-    myss_ov_buf_free(&rgba);
-    if (rc == MYSS_MAC_OK) {
-        (void)myss_mac_event_push(kind, (int64_t)p.pinId, (int64_t)p.imgW,
+    int32_t rc = bloodsnap_mac_buf_store_bytes(rgba.ptr, (uint64_t)rgba.len, &tok, &outLen);
+    bloodsnap_ov_buf_free(&rgba);
+    if (rc == BLOODSNAP_MAC_OK) {
+        (void)bloodsnap_mac_event_push(kind, (int64_t)p.pinId, (int64_t)p.imgW,
                                   (int64_t)p.imgH, (int64_t)llround(p.imgScale * 100.0), tok, outLen);
     }
 }
 
 - (void)onMenuCopy:(__unused id)sender {
-    [self pushPinEventWithKind:MYSS_EVENT_PIN_COPY];
+    [self pushPinEventWithKind:BLOODSNAP_EVENT_PIN_COPY];
 }
 
 - (void)onMenuSave:(__unused id)sender {
-    [self pushPinEventWithKind:MYSS_EVENT_PIN_SAVE];
+    [self pushPinEventWithKind:BLOODSNAP_EVENT_PIN_SAVE];
 }
 
 - (void)onMenuOcr:(__unused id)sender {
-    MyssPinPanel *p = self.pinPanel;
+    BloodSnapPinPanel *p = self.pinPanel;
     if (p == nil || _image == NULL) return;
-    NSData *msg=[myss_ui(@"正在识字…",@"正在辨識文字…",@"Recognizing text…") dataUsingEncoding:NSUTF8StringEncoding];
-    (void)myss_mac_show_toast((const uint8_t *)"MySs OCR", 8u, msg.bytes, msg.length, 1200u);
-    (void)myss_mac_vision_ocr_async_cgimage((void *)_image, p.imgScale, 1, 1, p.frame);
+    NSData *msg=[bloodsnap_ui(@"正在识字…",@"正在辨識文字…",@"Recognizing text…") dataUsingEncoding:NSUTF8StringEncoding];
+    (void)bloodsnap_mac_show_toast(BLOODSNAP_TOAST_TITLE(" OCR"), msg.bytes, msg.length, 1200u);
+    (void)bloodsnap_mac_vision_ocr_async_cgimage((void *)_image, p.imgScale, 1, 1, p.frame);
 }
 
 - (void)onMenuToggleClickThrough:(__unused id)sender {
@@ -4523,34 +4523,34 @@ static uint32_t g_next_pin_id = 1u;
 
 - (NSMenu *)menuForEvent:(__unused NSEvent *)event {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Pin"];
-    if (_selectedText.length) [menu addItemWithTitle:myss_ui(@"复制所选文字",@"複製所選文字",@"Copy selected text") action:@selector(copySelection:) keyEquivalent:@"c"].target=self;
-    [menu addItemWithTitle:myss_ui(@"再次标注 (E)",@"再次標註 (E)",@"Annotate (E)") action:@selector(onMenuEdit:) keyEquivalent:@""].target=self;
-    NSMenuItem *iCopy = [[NSMenuItem alloc] initWithTitle:myss_ui(@"复制图像",@"複製影像",@"Copy image") action:@selector(onMenuCopy:) keyEquivalent:@""];
+    if (_selectedText.length) [menu addItemWithTitle:bloodsnap_ui(@"复制所选文字",@"複製所選文字",@"Copy selected text") action:@selector(copySelection:) keyEquivalent:@"c"].target=self;
+    [menu addItemWithTitle:bloodsnap_ui(@"再次标注 (E)",@"再次標註 (E)",@"Annotate (E)") action:@selector(onMenuEdit:) keyEquivalent:@""].target=self;
+    NSMenuItem *iCopy = [[NSMenuItem alloc] initWithTitle:bloodsnap_ui(@"复制图像",@"複製影像",@"Copy image") action:@selector(onMenuCopy:) keyEquivalent:@""];
     iCopy.target = self;
     [menu addItem:iCopy];
 
-    NSMenuItem *iSave = [[NSMenuItem alloc] initWithTitle:myss_ui(@"保存图像",@"儲存影像",@"Save image") action:@selector(onMenuSave:) keyEquivalent:@""];
+    NSMenuItem *iSave = [[NSMenuItem alloc] initWithTitle:bloodsnap_ui(@"保存图像",@"儲存影像",@"Save image") action:@selector(onMenuSave:) keyEquivalent:@""];
     iSave.target = self;
     [menu addItem:iSave];
 
-    NSMenuItem *iOcr = [[NSMenuItem alloc] initWithTitle:myss_ui(@"截图识字",@"截圖辨識文字",@"Recognize text") action:@selector(onMenuOcr:) keyEquivalent:@""];
+    NSMenuItem *iOcr = [[NSMenuItem alloc] initWithTitle:bloodsnap_ui(@"截图识字",@"截圖辨識文字",@"Recognize text") action:@selector(onMenuOcr:) keyEquivalent:@""];
     iOcr.target = self;
     [menu addItem:iOcr];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *iZoom = [[NSMenuItem alloc] initWithTitle:myss_ui(@"重置缩放 (100%)",@"重設縮放 (100%)",@"Reset zoom (100%)") action:@selector(onMenuResetZoom:) keyEquivalent:@""];
+    NSMenuItem *iZoom = [[NSMenuItem alloc] initWithTitle:bloodsnap_ui(@"重置缩放 (100%)",@"重設縮放 (100%)",@"Reset zoom (100%)") action:@selector(onMenuResetZoom:) keyEquivalent:@""];
     iZoom.target = self;
     [menu addItem:iZoom];
 
-    NSMenuItem *iGhost = [[NSMenuItem alloc] initWithTitle:myss_ui(@"鼠标穿透",@"滑鼠穿透",@"Click through") action:@selector(onMenuToggleClickThrough:) keyEquivalent:@""];
+    NSMenuItem *iGhost = [[NSMenuItem alloc] initWithTitle:bloodsnap_ui(@"鼠标穿透",@"滑鼠穿透",@"Click through") action:@selector(onMenuToggleClickThrough:) keyEquivalent:@""];
     iGhost.target = self;
     iGhost.state = (self.pinPanel != nil && self.pinPanel.isClickThrough) ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:iGhost];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *iClose = [[NSMenuItem alloc] initWithTitle:myss_ui(@"关闭贴图",@"關閉貼圖",@"Close pin") action:@selector(onMenuClose:) keyEquivalent:@""];
+    NSMenuItem *iClose = [[NSMenuItem alloc] initWithTitle:bloodsnap_ui(@"关闭贴图",@"關閉貼圖",@"Close pin") action:@selector(onMenuClose:) keyEquivalent:@""];
     iClose.target = self;
     [menu addItem:iClose];
 
@@ -4559,7 +4559,7 @@ static uint32_t g_next_pin_id = 1u;
 
 @end
 
-@implementation MyssPinPanel
+@implementation BloodSnapPinPanel
 
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return NO; }
@@ -4594,15 +4594,15 @@ static uint32_t g_next_pin_id = 1u;
     self.ignoresMouseEvents = self.isClickThrough;
     self.alphaValue = self.isClickThrough ? 0.65 : 1.0;
     if (self.isClickThrough) {
-        NSData *msg=[myss_ui(@"鼠标已穿透，可从菜单栏恢复贴图交互",@"滑鼠已穿透，可從選單列恢復貼圖互動",@"Click through enabled. Restore pin interaction from the menu bar.") dataUsingEncoding:NSUTF8StringEncoding];
-        myss_mac_show_toast((const uint8_t *)"MySs",4,msg.bytes,msg.length,2000);
+        NSData *msg=[bloodsnap_ui(@"鼠标已穿透，可从菜单栏恢复贴图交互",@"滑鼠已穿透，可從選單列恢復貼圖互動",@"Click through enabled. Restore pin interaction from the menu bar.") dataUsingEncoding:NSUTF8StringEncoding];
+        bloodsnap_mac_show_toast(BLOODSNAP_TOAST_TITLE(""),msg.bytes,msg.length,2000);
     }
 }
 
 - (void)closePinAndNotify {
     if (!self.pinView) return;
     uint32_t pid = self.pinId;
-    MyssPinView *view=self.pinView;
+    BloodSnapPinView *view=self.pinView;
     self.pinView=nil;
     [view releaseImage];
     self.contentView = nil;
@@ -4610,23 +4610,23 @@ static uint32_t g_next_pin_id = 1u;
     if (g_pins != nil) {
         [g_pins removeObjectForKey:@(pid)];
     }
-    (void)myss_mac_event_push(MYSS_EVENT_PIN_CLOSED, (int64_t)pid, 0, 0, 0, 0u, 0u);
-    myss_mac_reclaim_memory();
+    (void)bloodsnap_mac_event_push(BLOODSNAP_EVENT_PIN_CLOSED, (int64_t)pid, 0, 0, 0, 0u, 0u);
+    bloodsnap_mac_reclaim_memory();
 }
 
 @end
 
-static int32_t myss_pin_show_cgimage_on_main(
+static int32_t bloodsnap_pin_show_cgimage_on_main(
     CGImageRef cgImg,
     double scale,
     double x,
     double y,
     uint32_t *out_pin_id
 ) {
-    if (cgImg == NULL) return MYSS_MAC_ERR_INVALID_ARG;
+    if (cgImg == NULL) return BLOODSNAP_MAC_ERR_INVALID_ARG;
     uint32_t w = (uint32_t)CGImageGetWidth(cgImg);
     uint32_t h = (uint32_t)CGImageGetHeight(cgImg);
-    if (w == 0u || h == 0u) return MYSS_MAC_ERR_INVALID_ARG;
+    if (w == 0u || h == 0u) return BLOODSNAP_MAC_ERR_INVALID_ARG;
 
     double s = (scale > 0.0 && isfinite(scale)) ? scale : 2.0;
     CGFloat bw = fmax(16.0, (CGFloat)w / (CGFloat)s);
@@ -4639,12 +4639,12 @@ static int32_t myss_pin_show_cgimage_on_main(
     CGFloat wy = (!autoCenter && isfinite(y)) ? (CGFloat)y : (vis.origin.y + floor((vis.size.height - bh) * 0.5));
     NSRect frame = NSMakeRect(wx, wy, bw, bh);
 
-    MyssPinPanel *panel = [[MyssPinPanel alloc]
+    BloodSnapPinPanel *panel = [[BloodSnapPinPanel alloc]
         initWithContentRect:frame
                   styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
                     backing:NSBackingStoreBuffered
                       defer:NO];
-    if (panel == nil) return MYSS_MAC_ERR_FAILED;
+    if (panel == nil) return BLOODSNAP_MAC_ERR_FAILED;
     [panel setFrame:frame display:NO];
     panel.level = NSFloatingWindowLevel;
     panel.floatingPanel = YES;
@@ -4673,7 +4673,7 @@ static int32_t myss_pin_show_cgimage_on_main(
     panel.baseSize = NSMakeSize(bw, bh);
     panel.zoomFactor = 1.0;
 
-    MyssPinView *pv = [[MyssPinView alloc] initWithFrame:NSMakeRect(0.0, 0.0, bw, bh) image:cgImg];
+    BloodSnapPinView *pv = [[BloodSnapPinView alloc] initWithFrame:NSMakeRect(0.0, 0.0, bw, bh) image:cgImg];
     pv.pinPanel = panel;
     panel.pinView = pv;
     panel.contentView = pv;
@@ -4684,10 +4684,10 @@ static int32_t myss_pin_show_cgimage_on_main(
     g_pins[@(pid)] = panel;
     [panel orderFrontRegardless];
     if (out_pin_id != NULL) *out_pin_id = pid;
-    return MYSS_MAC_OK;
+    return BLOODSNAP_MAC_OK;
 }
 
-int32_t myss_mac_pin_show(
+int32_t bloodsnap_mac_pin_show(
     const uint8_t *rgba,
     uint64_t len,
     uint32_t w,
@@ -4698,28 +4698,28 @@ int32_t myss_mac_pin_show(
     uint32_t *out_pin_id
 ) {
     if (rgba == NULL || w == 0u || h == 0u || out_pin_id == NULL) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     *out_pin_id = 0u;
     uint64_t expected = (uint64_t)w * (uint64_t)h * 4u;
-    if (expected > MYSS_MAC_MAX_BUF_BYTES || len < expected) {
-        return MYSS_MAC_ERR_INVALID_ARG;
+    if (expected > BLOODSNAP_MAC_MAX_BUF_BYTES || len < expected) {
+        return BLOODSNAP_MAC_ERR_INVALID_ARG;
     }
     @autoreleasepool {
         if (NSApp == nil) {
-            return MYSS_MAC_ERR_NO_APP;
+            return BLOODSNAP_MAC_ERR_NO_APP;
         }
-        CGImageRef cgImg = myss_overlay_cgimage_from_rgba(rgba, w, h, false);
+        CGImageRef cgImg = bloodsnap_overlay_cgimage_from_rgba(rgba, w, h, false);
         if (cgImg == NULL) {
-            return MYSS_MAC_ERR_FAILED;
+            return BLOODSNAP_MAC_ERR_FAILED;
         }
 
-        __block int32_t rc = MYSS_MAC_OK;
+        __block int32_t rc = BLOODSNAP_MAC_OK;
         __block uint32_t pid = 0u;
 
         dispatch_block_t blk = ^{
             @autoreleasepool {
-                rc = myss_pin_show_cgimage_on_main(cgImg, scale, x, y, &pid);
+                rc = bloodsnap_pin_show_cgimage_on_main(cgImg, scale, x, y, &pid);
             }
         };
 
@@ -4734,15 +4734,15 @@ int32_t myss_mac_pin_show(
     }
 }
 
-int32_t myss_mac_pin_close(uint32_t pin_id) {
+int32_t bloodsnap_mac_pin_close(uint32_t pin_id) {
     @autoreleasepool {
-        if (pin_id == 0u) return MYSS_MAC_ERR_INVALID_ARG;
-        __block int32_t rc = MYSS_MAC_ERR_NOT_FOUND;
+        if (pin_id == 0u) return BLOODSNAP_MAC_ERR_INVALID_ARG;
+        __block int32_t rc = BLOODSNAP_MAC_ERR_NOT_FOUND;
         dispatch_block_t blk = ^{
-            MyssPinPanel *p = g_pins[@(pin_id)];
+            BloodSnapPinPanel *p = g_pins[@(pin_id)];
             if (p != nil) {
                 [p closePinAndNotify];
-                rc = MYSS_MAC_OK;
+                rc = BLOODSNAP_MAC_OK;
             }
         };
         if ([NSThread isMainThread]) {
@@ -4754,20 +4754,20 @@ int32_t myss_mac_pin_close(uint32_t pin_id) {
     }
 }
 
-BOOL myss_has_click_through_pins(void) {
-    for (MyssPinPanel *pin in g_pins.allValues) if (pin.isClickThrough) return YES;
+BOOL bloodsnap_has_click_through_pins(void) {
+    for (BloodSnapPinPanel *pin in g_pins.allValues) if (pin.isClickThrough) return YES;
     return NO;
 }
 
-void myss_restore_pin_interaction(void) {
-    for (MyssPinPanel *pin in g_pins.allValues) if (pin.isClickThrough) [pin toggleClickThrough];
+void bloodsnap_restore_pin_interaction(void) {
+    for (BloodSnapPinPanel *pin in g_pins.allValues) if (pin.isClickThrough) [pin toggleClickThrough];
 }
 
-void myss_mac_pin_close_all(void) {
+void bloodsnap_mac_pin_close_all(void) {
     @autoreleasepool {
         dispatch_block_t blk = ^{
-            NSArray<MyssPinPanel *> *all = g_pins.allValues;
-            for (MyssPinPanel *p in all) {
+            NSArray<BloodSnapPinPanel *> *all = g_pins.allValues;
+            for (BloodSnapPinPanel *p in all) {
                 [p closePinAndNotify];
             }
             [g_pins removeAllObjects];

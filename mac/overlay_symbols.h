@@ -2,10 +2,10 @@
 #import <AppKit/AppKit.h>
 
 // Trim the transparent margins before centering the ink on the device pixel grid.
-static CGImageRef myss_ink_mask(NSString *name, CGFloat size, NSFontWeight weight, CGFloat scale) {
+static CGImageRef bloodsnap_ink_mask(NSString *name, CGFloat size, NSFontWeight weight, CGFloat scale) {
     NSImage *symbol = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
     NSImage *image = [symbol imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:weight]];
-    if ([name isEqual:@"myss.longshot"]) {
+    if ([name isEqual:@"bloodsnap.longshot"]) {
         image = [NSImage imageWithSize:NSMakeSize(16,16) flipped:YES drawingHandler:^BOOL(NSRect rect) {
             (void)rect;
             CGContextRef c=NSGraphicsContext.currentContext.CGContext;
@@ -47,14 +47,14 @@ static CGImageRef myss_ink_mask(NSString *name, CGFloat size, NSFontWeight weigh
     return result;
 }
 
-static void myss_draw_ink(CGContextRef c, NSString *name, CGFloat size, NSFontWeight weight, NSPoint center, NSColor *tint) {
+static void bloodsnap_draw_ink(CGContextRef c, NSString *name, CGFloat size, NSFontWeight weight, NSPoint center, NSColor *tint) {
     static NSCache *cache;
     if (!cache) { cache=[NSCache new]; cache.countLimit=128; }
     CGFloat scale=MAX(1,round(fabs(CGContextGetCTM(c).a)));
     NSString *key=[NSString stringWithFormat:@"%@/%.2f/%.2f/%.0f",name,size,weight,scale];
     id mask=[cache objectForKey:key];
     if (!mask) {
-        mask=CFBridgingRelease(myss_ink_mask(name,size,weight,scale));
+        mask=CFBridgingRelease(bloodsnap_ink_mask(name,size,weight,scale));
         if (!mask) return;
         [cache setObject:mask forKey:key];
     }

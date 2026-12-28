@@ -1,7 +1,7 @@
 #pragma once
 
 // Sample only the two one-pixel strips that intersect the cursor.
-static NSRange myss_color_run(CGImageRef image, CGRect line, NSUInteger cursor) {
+static NSRange bloodsnap_color_run(CGImageRef image, CGRect line, NSUInteger cursor) {
     CGImageRef patch = CGImageCreateWithImageInRect(image,line);
     if (!patch) return NSMakeRange(cursor,1);
     size_t w = CGImageGetWidth(patch), h = CGImageGetHeight(patch);
@@ -25,10 +25,10 @@ static NSRange myss_color_run(CGImageRef image, CGRect line, NSUInteger cursor) 
     return NSMakeRange(lo,hi-lo+1);
 }
 
-@interface MyssCaliper : CAShapeLayer
+@interface BloodSnapCaliper : CAShapeLayer
 - (NSRect)measure:(CGImageRef)image point:(NSPoint)pt bounds:(NSRect)bounds;
 @end
-@implementation MyssCaliper {
+@implementation BloodSnapCaliper {
     CATextLayer *_label;
 }
 - (instancetype)init {
@@ -51,8 +51,8 @@ static NSRange myss_color_run(CGImageRef image, CGRect line, NSUInteger cursor) 
     NSInteger w=CGImageGetWidth(image), h=CGImageGetHeight(image);
     CGFloat sx=w/NSWidth(bounds), sy=h/NSHeight(bounds);
     NSInteger x=MAX(0,MIN(w-1,floor(pt.x*sx))), y=MAX(0,MIN(h-1,floor(pt.y*sy)));
-    NSRange horizontal=myss_color_run(image,CGRectMake(0,y,w,1),x);
-    NSRange vertical=myss_color_run(image,CGRectMake(x,0,1,h),y);
+    NSRange horizontal=bloodsnap_color_run(image,CGRectMake(0,y,w,1),x);
+    NSRange vertical=bloodsnap_color_run(image,CGRectMake(x,0,1,h),y);
     NSRect r=NSMakeRect(horizontal.location/sx,vertical.location/sy,horizontal.length/sx,vertical.length/sy);
     CGMutablePathRef path=CGPathCreateMutable();
     CGPathMoveToPoint(path,NULL,NSMinX(r),pt.y);
