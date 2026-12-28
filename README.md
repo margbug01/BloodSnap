@@ -4,18 +4,17 @@
 
 <p align="center">
   <a href="#快速开始"><b>快速开始</b></a>　·　
-  <a href="#常用快捷键">常用快捷键</a>　·　
-  <a href="#从源码构建">从源码构建</a>
+  <a href="#常用快捷键">常用快捷键</a>
 </p>
 
 **BloodSnap** 是用 [Blood](https://github.com/anomalyco/blood) 编写的 macOS 菜单栏截图工具。按 <kbd>⌥</kbd> <kbd>A</kbd> 框选屏幕，标出重点、打码或把选区贴在屏幕上。遇到复制不了的文字，用 <kbd>⌥</kbd> <kbd>E</kbd> 在原图旁校对、翻译。
 
 ## 快速开始
 
-| 平台 | 系统要求 | 获取方式 |
-| --- | --- | --- |
-| **macOS** | macOS 14.4 起，已在 Apple Silicon 上测试 | [从源码构建](#从源码构建) |
-| **Windows 预览版** | Windows 10 22H2 或 Windows 11，x64 | [使用说明](win/README.txt) · [功能进度](CHECKS-WINDOWS.md) |
+| 平台 | 系统要求 |
+| --- | --- |
+| **macOS** | macOS 14.4 起，已在 Apple Silicon 上测试 |
+| **Windows 预览版** | Windows 10 22H2 或 Windows 11，x64 |
 
 首次打开 BloodSnap 后，点击 macOS 菜单栏的取景框图标，选择 **权限引导**，按提示允许屏幕录制并重启应用。自动滚动和划词操作还需要辅助功能权限。
 
@@ -34,7 +33,7 @@ macOS 上从菜单栏打开 **快捷操作**，也可以在 **设置 → 快捷�
 | 录制 MP4 | <kbd>⌥</kbd> <kbd>R</kbd> | 录制操作过程，裁剪片段、调整速度或导出 GIF |
 | 暂存架 | <kbd>⌥</kbd> <kbd>Q</kbd> | 点击复制，或按住 ⌘ 多选后加入拼图 |
 
-在 Windows 预览版中，用 <kbd>Alt</kbd> <kbd>A</kbd> 截图，<kbd>Alt</kbd> <kbd>P</kbd> 贴图。长截图和 MP4 录制尚未接入主菜单的连续采集流程，暂不支持 GIF 录制。当前已通过交叉编译和打包检查，仍需 Windows 实机验证。
+在 [Windows 预览版](win/README.txt)中，用 <kbd>Alt</kbd> <kbd>A</kbd> 截图，<kbd>Alt</kbd> <kbd>P</kbd> 贴图。长截图和 MP4 录制尚未接入主菜单的连续采集流程，暂不支持 GIF 录制。
 
 ## 对照原图，校对和翻译
 
@@ -50,44 +49,3 @@ macOS 上从菜单栏打开 **快捷操作**，也可以在 **设置 → 快捷�
 - **识字与翻译**　macOS 使用 Vision 在本机识字。默认的 Apple 翻译需要 macOS 15 或更高版本，首次使用可能需要下载语言包。
 - **自定义服务**　选择自定义服务或双引擎后，待译文字会发到你配置的地址。需要将选区图片发送给模型时，应用会先请求确认。
 - **历史与声音**　截图历史默认不写入磁盘。开启后，历史文件保存在本机，未加密。录屏默认关闭麦克风和系统声音，两者可单独开启。
-
-## 从源码构建
-
-在 macOS 上准备 Blood `0.0.25` 和包含 macOS 26 SDK 的 Xcode。在仓库根目录运行以下命令。
-
-```sh
-export PATH="$HOME/.blood/bin:$PATH"
-blood check
-bash scripts/bundle.sh
-open dist/BloodSnap.app
-```
-
-构建脚本会生成图标、签名并运行自检。确认能启动后，退出应用，运行 `bash scripts/install.sh` 安装到 `/Applications/BloodSnap.app`。
-
-<details>
-<summary><b>测试、命令行工具与 Windows 交叉编译</b></summary>
-
-```sh
-blood lint
-blood test
-blood test --release
-
-APP=dist/BloodSnap.app/Contents/MacOS/BloodSnap
-"$APP" --version
-"$APP" --self-test
-"$APP" --ocr-file Resources/QuickActions.png
-"$APP" --longshot-replay --self-test
-"$APP" --debug-render dist/preview --lang zh-Hans
-```
-
-`--debug-render` 支持 `zh-Hans`、`zh-Hant` 和 `en`。`--longshot-replay --dir DIR` 可回放指定目录的截图帧。`--vision-worker` 是应用内部通过标准输入输出通信的识字子进程。
-
-在 macOS 上安装 Homebrew 的 `mingw-w64` 后，可交叉编译独立的 Win32 预览版。脚本会检查可执行文件、图标、系统依赖和 ZIP 完整性，产物位于 `dist/`。
-
-```sh
-bash scripts/check-windows.sh
-```
-
-</details>
-
-[源码架构与 BloodUI 布局](docs/architecture.md) · [macOS 验收记录](CHECKS.md) · [Windows 验收记录](CHECKS-WINDOWS.md) · [早期功能核对](ALIGNMENT.md)
