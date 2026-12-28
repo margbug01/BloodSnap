@@ -90,7 +90,7 @@
         NSColor *fill = highlighted ? bloodsnap_fx_color(0x0989F8) : [bloodsnap_fx_color(0x232326) colorWithAlphaComponent:.76];
         CGContextSetFillColorWithColor(c,fill.CGColor);
         CGContextFillEllipseInRect(c,r);
-        bloodsnap_draw_ink(c,names[i],i==1 ? 17 : 19,NSFontWeightMedium,NSMakePoint(NSMidX(r),NSMidY(r)),NSColor.whiteColor);
+        bloodsnap_draw_ink(c,names[i],i==1 ? 15.5 : 17,NSFontWeightMedium,NSMakePoint(NSMidX(r),NSMidY(r)),NSColor.whiteColor);
     }
 }
 @end

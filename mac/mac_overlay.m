@@ -1292,7 +1292,7 @@ static const bloodsnap_toolbar_spec_t kBloodSnapToolbarSpecs[] = {
     { BLOODSNAP_BAR_LONGSHOT, NO, "bloodsnap.longshot", "滚动长截图", "捲動長截圖", "Scrolling capture" },
     { BLOODSNAP_BAR_RECORD, NO, "video", "选区录屏（⌥ 点击录制 GIF）", "選區錄影（⌥ 點擊錄製 GIF）", "Record selection (⌥ click for GIF)" },
     { BLOODSNAP_BAR_OCR, NO, "text.viewfinder", "提取文字 (T)", "擷取文字 (T)", "Extract text (T)" },
-    { BLOODSNAP_BAR_FORMULA, NO, "function", "识别公式文本 (⇧T)", "辨識公式文字 (⇧T)", "Read formula text (⇧T)" },
+    { BLOODSNAP_BAR_FORMULA, NO, "bloodsnap.formula", "识别公式文本 (⇧T)", "辨識公式文字 (⇧T)", "Read formula text (⇧T)" },
     { BLOODSNAP_BAR_TRANSLATE, YES, "translate", "原位翻译 (Y) · 双栏 (⌥Y)", "原位翻譯 (Y) · 雙欄 (⌥Y)", "Translate in place (Y) · Compare (⌥Y)" },
     { BLOODSNAP_BAR_PIN,          NO,  "pin",                    "贴到桌面 (P)",                   "貼到桌面 (P)",                    "Pin to desktop (P)" },
     { BLOODSNAP_BAR_SAVE, NO, "arrow.down.to.line", "保存到默认目录 (S)", "儲存至預設目錄 (S)", "Save to default folder (S)" },
@@ -1479,10 +1479,17 @@ static BOOL bloodsnap_grouped(int aid) {
         NSPoint center = NSMakePoint(NSMidX(button),NSMidY(button));
         if (bloodsnap_grouped(aid)) {
             center.x -= 7;
-            bloodsnap_draw_ink(ctx,@"chevron.down",9,NSFontWeightBold,
+            bloodsnap_draw_ink(ctx,@"chevron.down",8,NSFontWeightBold,
                 NSMakePoint(NSMaxX(button)-10,center.y),active?ink:secondary);
         }
-        CGFloat size = aid==BLOODSNAP_BAR_CANCEL || aid==BLOODSNAP_BAR_SAVE_AS ? 16 : 19;
+        CGFloat size = 17;
+        switch (aid) {
+            // SF Symbols of one point size differ a lot in ink. Even out the extremes.
+            case BLOODSNAP_BAR_TRANSLATE: size = 14; break;
+            case BLOODSNAP_BAR_CANCEL: case BLOODSNAP_BAR_SAVE_AS: size = 14.5; break;
+            case BLOODSNAP_BAR_PIN: size = 15.5; break;
+            default: break;
+        }
         NSFontWeight weight = aid==BLOODSNAP_BAR_TOOL_ARROW || aid==BLOODSNAP_BAR_CANCEL ? NSFontWeightSemibold : NSFontWeightMedium;
         bloodsnap_draw_ink(ctx,name,size,weight,center,disabled ? [ink colorWithAlphaComponent:.27] : ink);
         if (kBloodSnapToolbarSpecs[i].divider_after && NSMaxX(button)+9<NSWidth(b)) {
@@ -1588,6 +1595,7 @@ enum { BloodSnapStyleShape=200, BloodSnapStyleArrow=210, BloodSnapStyleDash=220,
     BloodSnapOverlayEffects *_effects;
     BloodSnapSidePills *_pills;
     CALayer *_effectsPreview;
+    NSRect _effectsCanvas; // Where the finished image is previewed, or empty.
     BOOL _redactionRunning;
     NSInteger _recognitionMode;
     void (^_pinCompletion)(CGImageRef);
@@ -2292,7 +2300,9 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
 - (void)syncVeilLayers {
     BOOL hasCutout = NO;
     NSRect cutout = NSZeroRect;
-    if (_hasSelection) {
+    if (!NSIsEmptyRect(_effectsCanvas)) {
+        // The finished image sits above a fully dimmed screen.
+    } else if (_hasSelection) {
         hasCutout = YES;
         cutout = _selectionRect;
     } else if (_hasHoveredSnap) {
@@ -2363,16 +2373,14 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
     }
 }
 
-- (void)syncSelectionChrome {
-    BOOL show = _hasSelection;
+- (void)syncSelectionOutline {
+    BOOL show = _hasSelection, previewing = !NSIsEmptyRect(_effectsCanvas);
     _selectionBorderLayer.hidden = !show || _pinCompletion;
     for (int i = 0; i < 8; i++) {
-        _handleLayers[i].hidden = !show || _pinCompletion;
+        _handleLayers[i].hidden = !show || _pinCompletion || previewing;
     }
-    _dimHudView.hidden = !show || _pinCompletion;
-
     if (show) {
-        CGPathRef p = CGPathCreateWithRect(_selectionRect, NULL);
+        CGPathRef p = CGPathCreateWithRect(previewing ? _effectsCanvas : _selectionRect, NULL);
         _selectionBorderLayer.path = p;
         CGPathRelease(p);
 
@@ -2384,10 +2392,14 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
             NSPoint hp = [self handlePoint:handles[i] forRect:_selectionRect];
             _handleLayers[i].position = CGPointMake(hp.x, hp.y);
         }
+    }
+}
 
-        if (!_pinCompletion) {
-            [_dimHudView updateCrop:[self cropPixelRect] forSelection:_selectionRect inBounds:self.bounds];
-        }
+- (void)syncSelectionChrome {
+    [self syncSelectionOutline];
+    _dimHudView.hidden = !_hasSelection || _pinCompletion;
+    if (!_dimHudView.hidden) {
+        [_dimHudView updateCrop:[self cropPixelRect] forSelection:_selectionRect inBounds:self.bounds];
     }
 
     /* Hide toolbar & tooltip while dragging selection for locked 120/144 FPS smoothness */

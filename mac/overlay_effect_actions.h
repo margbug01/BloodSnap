@@ -127,27 +127,42 @@
 
 - (void)refreshEffectsPreview {
     [_pills setActiveSlot:_effects.panel ? bloodsnap_effect_slot(_effects.panel.kind) : 0];
-    if (!_effects.active || !_hasSelection || !_backdropImage || !_effects.panel) {
+    CGImageRef image = _effects.active && _hasSelection && _backdropImage && _effects.panel ? [self newFinishedImage] : NULL;
+    if (!image) {
         [_effectsPreview removeFromSuperlayer];
         _effectsPreview = nil;
+        [self frameEffectsCanvas:NSZeroRect];
         return;
     }
-    CGImageRef image = [self newFinishedImage];
-    if (!image) return;
     if (!_effectsPreview) {
         _effectsPreview = [CALayer layer];
         _effectsPreview.zPosition = 22;
         _effectsPreview.contentsScale = _scale;
-        _effectsPreview.backgroundColor = [NSColor colorWithWhite:0.16 alpha:1].CGColor;
         [self.layer addSublayer:_effectsPreview];
     }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _effectsPreview.frame = _selectionRect;
-    _effectsPreview.contentsGravity = kCAGravityResizeAspect;
+    CGFloat w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    CGFloat fit = MIN(NSWidth(_selectionRect)/w,NSHeight(_selectionRect)/h);
+    NSRect canvas = NSMakeRect(NSMidX(_selectionRect)-w*fit/2,NSMidY(_selectionRect)-h*fit/2,w*fit,h*fit);
+    _effectsPreview.frame = canvas;
     _effectsPreview.contents = (__bridge id)image;
+    [self frameEffectsCanvas:canvas];
     [CATransaction commit];
     CGImageRelease(image);
+}
+
+// The finished image rarely has the selection's proportions. Outline the image
+// and dim everything around it, including the rounded-off corners.
+- (void)frameEffectsCanvas:(NSRect)canvas {
+    if (NSEqualRects(_effectsCanvas,canvas)) return;
+    _effectsCanvas = canvas;
+    _annotationsView.alphaValue = NSIsEmptyRect(canvas) ? 1 : 0; // Already part of the finished image.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self syncVeilLayers];
+    [self syncSelectionOutline];
+    [CATransaction commit];
 }
 
 - (void)showRedactionStatus:(NSString *)message {

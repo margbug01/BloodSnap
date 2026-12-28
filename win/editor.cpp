@@ -956,7 +956,11 @@ struct Editor {
 
     void preview(HWND window, HDC dc, RECT dirty, HRGN update = nullptr) const {
         const bool detecting = phase == Phase::Ready && IsRectEmpty(&selection);
-        const RECT visible = detecting ? suggested : selection;
+        const int panel = window ? effects.panelSlot(window) : -1;
+        const bool finished = panel >= 0 && effects.active() && !IsRectEmpty(&selection);
+        // Outline the finished image and dim everything around it, including
+        // the corners it rounds off. It rarely has the selection's proportions.
+        const RECT visible = detecting ? suggested : finished ? effects.canvas(selection, dpi) : selection;
         int dw = dirty.right - dirty.left;
         int dh = dirty.bottom - dirty.top;
         if (dw <= 0 || dh <= 0) return;
@@ -969,7 +973,7 @@ struct Editor {
         // Blend the frozen image 1:1 over black. Stretching a single black pixel
         // across a multi-monitor DC is much slower even with a small clip region.
         RECT clear{};
-        bool inside = IntersectRect(&clear, &dirty, &visible);
+        bool inside = !finished && IntersectRect(&clear, &dirty, &visible);
         if (!inside || !EqualRect(&clear, &dirty)) {
             int saved = SaveDC(target);
             if (inside) ExcludeClipRect(target, clear.left, clear.top, clear.right, clear.bottom);
@@ -983,7 +987,7 @@ struct Editor {
 
         // 3. Rendered annotations clipped to selection.
         RECT inkArea{};
-        if (IntersectRect(&inkArea, &dirty, &selection)) {
+        if (IntersectRect(&inkArea, &dirty, &selection) && !finished) {
             render(target, 0, 0, true);
         }
 
@@ -997,9 +1001,8 @@ struct Editor {
             else g.SetClip(ui::toRectF(dirty));
 
             if (!IsRectEmpty(&visible)) {
-                const int panel = window ? effects.panelSlot(window) : -1;
-                if (panel >= 0 && effects.active() && !IsRectEmpty(&inkArea)) {
-                    if (auto output = flatten()) captureEffects::drawPreview(g, output->bitmap, selection);
+                if (finished && !IsRectEmpty(&inkArea)) {
+                    if (auto output = flatten()) captureEffects::drawPreview(g, output->bitmap, visible);
                 }
                 // A stroked GDI+ path rasterizes its entire bounding box even for a
                 // thin outline. Four pixel-aligned strips cost only the perimeter.
@@ -1016,7 +1019,7 @@ struct Editor {
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
                 // Blue handles with a white outer rim, matching the AppKit selection.
-                if (phase != Phase::Drawing &&
+                if (phase != Phase::Drawing && !finished &&
                     (selection.right - selection.left) >= px(10) &&
                     (selection.bottom - selection.top) >= px(10)) {
                     float hr = pxf(5.25f);
@@ -1037,7 +1040,7 @@ struct Editor {
                                           Gdiplus::Color(185, 51, 136, 255), pxf(1));
                 }
 
-                drawSizePill(g, window, visible);
+                drawSizePill(g, window, detecting ? visible : selection);
                 if (!detecting && phase == Phase::Ready) {
                     drawToolbar(g);
                     pills.draw(g, barMonitor, effects, panel);

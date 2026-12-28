@@ -411,8 +411,13 @@ int main(int argc,const char **argv) { @autoreleasepool {
     pills.performSlot(3,0,0);
     finished=[view newFinishedImage];
     assert(finished && CGImageGetWidth(finished)>640);
+    // The preview keeps the image's own proportions, with nothing painted beside it.
+    NSRect canvas=[[view valueForKey:@"effectsCanvas"] rectValue];
+    assert(NSHeight(canvas)==400 && NSWidth(canvas)<640 && fabs(NSWidth(canvas)/400-(double)CGImageGetWidth(finished)/CGImageGetHeight(finished))<.01);
+    assert(!((CALayer *)[view valueForKey:@"effectsPreview"]).backgroundColor);
     CGImageRelease(finished);
     [fx reset];
+    assert(NSIsEmptyRect([[view valueForKey:@"effectsCanvas"] rectValue]) && ((NSView *)[view valueForKey:@"annotationsView"]).alphaValue==1);
     assert(!fx.active && !fx.panel);
     puts("Selection and effects passed");
     NSEvent *(^mouse)(NSEventType,CGFloat,CGFloat)=^NSEvent *(NSEventType type, CGFloat x, CGFloat y) {

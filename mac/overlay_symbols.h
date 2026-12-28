@@ -13,6 +13,16 @@ static CGImageRef bloodsnap_ink_mask(NSString *name, CGFloat size, NSFontWeight 
             }];
             return YES;
         }];
+    } else if ([name isEqual:@"bloodsnap.formula"]) {
+        image = [NSImage imageWithSize:NSMakeSize(size*2,size*1.6) flipped:YES drawingHandler:^BOOL(__unused NSRect rect) {
+            NSFontDescriptor *serif = [[NSFont systemFontOfSize:size*1.12 weight:NSFontWeightSemibold].fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignSerif];
+            serif = [serif fontDescriptorWithSymbolicTraits:serif.symbolicTraits|NSFontDescriptorTraitItalic];
+            [@"fx" drawAtPoint:NSMakePoint(size*.3,0) withAttributes:@{
+                NSFontAttributeName: [NSFont fontWithDescriptor:serif size:size*1.12],
+                NSForegroundColorAttributeName: NSColor.blackColor
+            }];
+            return YES;
+        }];
     } else if ([name isEqual:@"bloodsnap.longshot"]) {
         image = [NSImage imageWithSize:NSMakeSize(size,size) flipped:YES drawingHandler:^BOOL(NSRect rect) {
             CGContextRef c=NSGraphicsContext.currentContext.CGContext;

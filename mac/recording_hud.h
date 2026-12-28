@@ -101,7 +101,7 @@ static NSPoint rec_bar_origin(NSRect region, NSSize size, NSRect visible) {
     if (!self.enabled && _symbol) color=[color colorWithAlphaComponent:.3];
     NSPoint center=NSMakePoint(NSMidX(b),NSMidY(b));
     if (_symbol) {
-        CGFloat pt=[_symbol isEqual:@"chevron.down"] ? 10 : [_symbol isEqual:@"xmark"] ? 15 : 18;
+        CGFloat pt=[_symbol isEqual:@"chevron.down"] ? 10 : [_symbol isEqual:@"xmark"] ? 14.5 : 17;
         bloodsnap_draw_ink(NSGraphicsContext.currentContext.CGContext,_symbol,pt,NSFontWeightMedium,center,color);
     } else {
         NSDictionary *attrs=@{NSForegroundColorAttributeName:color,NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightMedium]};

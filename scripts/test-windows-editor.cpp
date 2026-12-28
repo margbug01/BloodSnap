@@ -594,6 +594,14 @@ static void detectWindows(HWND w, Editor& e, UINT dpi) {
         assert(e.effects.panelSlot(w) == i);
         if (i == 0) send(WM_MOUSEWHEEL, pt.x, pt.y, MAKEWPARAM(0, WHEEL_DELTA));
         assert(e.effects.enabled(i));
+        if (i == 3) {
+            // No matte beside the preview. Its surroundings match the dimmed desktop.
+            const RECT canvas = e.effects.canvas(e.selection, e.dpi);
+            const int x = e.selection.left + 6, y = (e.selection.top + e.selection.bottom) / 2;
+            assert(canvas.left > x + 4 && canvas.top == e.selection.top && canvas.bottom == e.selection.bottom);
+            assert(e.dimmed && GetPixel(output, x, y) == GetPixel(e.dimmed->dc, x, y));
+            checkFrame(w, e);
+        }
         if (i == 0) {
             auto rounded = e.flatten();
             assert(rounded);

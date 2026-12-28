@@ -27,23 +27,20 @@ struct Effects {
     bool dismiss(HWND owner);
     // source must be deselected. The caller owns the returned bitmap.
     HBITMAP compose(HBITMAP source, int dpi) const;
+    // Where compose() previews inside the selection, at its own proportions.
+    RECT canvas(RECT selection, int dpi) const;
 };
 
-inline bool drawPreview(Gdiplus::Graphics& g, HBITMAP composed, RECT selection) {
+inline bool drawPreview(Gdiplus::Graphics& g, HBITMAP composed, RECT canvas) {
     using namespace Gdiplus;
     auto image = imageView(composed);
-    if (!image || IsRectEmpty(&selection)) return false;
-    const auto rect = bloodsnap::ui::toRectF(selection);
+    if (!image || IsRectEmpty(&canvas)) return false;
+    const auto dest = bloodsnap::ui::toRectF(canvas);
     const float w = float(image->GetWidth()), h = float(image->GetHeight());
-    const float scale = std::min(rect.Width / w, rect.Height / h);
-    const RectF dest(rect.X + (rect.Width - w * scale) / 2, rect.Y + (rect.Height - h * scale) / 2,
-                     w * scale, h * scale);
     auto state = g.Save();
     g.SetCompositingMode(CompositingModeSourceOver);
-    g.SetInterpolationMode(scale == 1 ? InterpolationModeNearestNeighbor : InterpolationModeHighQualityBicubic);
+    g.SetInterpolationMode(dest.Width == w && dest.Height == h ? InterpolationModeNearestNeighbor : InterpolationModeHighQualityBicubic);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    SolidBrush matte(Color(255, 41, 41, 41));
-    g.FillRectangle(&matte, rect);
     ImageAttributes attrs;
     attrs.SetWrapMode(WrapModeTileFlipXY);
     const bool ok = g.DrawImage(image.get(), dest, 0.f, 0.f, w, h, UnitPixel, &attrs) == Ok;
@@ -177,6 +174,16 @@ inline bool drawCaption(Pixel* pixels, const Effects& fx, const Layout& l) {
 }
 
 } // namespace detail
+
+inline RECT Effects::canvas(RECT selection, int dpi) const {
+    const int w = selection.right - selection.left, h = selection.bottom - selection.top;
+    const auto l = detail::layout(w, h, dpi, radiusRatio, backdrop, aspect);
+    if (!l.width) return selection;
+    const double fit = std::min(double(w) / l.width, double(h) / l.height);
+    const int cw = std::max(1L, std::lround(l.width * fit)), ch = std::max(1L, std::lround(l.height * fit));
+    const int x = selection.left + (w - cw) / 2, y = selection.top + (h - ch) / 2;
+    return {x, y, x + cw, y + ch};
+}
 
 inline HBITMAP Effects::compose(HBITMAP source, int dpi) const {
     BITMAP b{};
