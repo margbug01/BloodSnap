@@ -7,6 +7,9 @@ sources=(scripts/check-overlay.m)
 if [[ ${1:-} == --memory ]]; then
   shift
   sources=(scripts/overlay-memory.m mac/mac_windows.m)
+elif [[ ${1:-} == --demo ]]; then
+  shift
+  sources=(scripts/render-demo.m)
 elif [[ ${1:-} == --edit ]]; then
   shift
   sources=(scripts/check-overlay-edit.m mac/mac_windows.m)

@@ -50,7 +50,7 @@
 
 ## 复现
 
-先按 [README](README.md) 构建应用。所有图像与音频压力用例使用生成的素材。
+先按 [README](README.zh-CN.md) 构建应用。所有图像与音频压力用例使用生成的素材。
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test

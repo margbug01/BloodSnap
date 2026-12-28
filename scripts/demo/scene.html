@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- Fictional desktop for scripts/render-demo.m. All names and numbers are made up. -->
+<style>
+*{box-sizing:border-box;margin:0}
+body{width:1200px;height:750px;overflow:hidden;position:relative;font:14px -apple-system,system-ui,sans-serif;color:#1c1f2a;
+ background:radial-gradient(900px 620px at 100% 100%,#e2244b 0,#ff6a55 34%,transparent 70%),radial-gradient(700px 520px at 0 100%,#ffc2ab 0,transparent 70%),linear-gradient(135deg,#fff8f2,#ffe0d6)}
+.win{position:absolute;background:#fff;border-radius:14px;box-shadow:0 24px 60px #56061e38,0 0 0 1px #0000000f;overflow:hidden}
+.bar{height:44px;display:flex;align-items:center;gap:8px;padding:0 16px;background:#fafafb;border-bottom:1px solid #ececf0;font-weight:600;font-size:13px;color:#555b6b}
+.bar i{width:12px;height:12px;border-radius:50%;background:#dcdde3}.bar b{margin-left:12px}
+section{display:none}
+#dash:target,#order:target,#poster:target{display:block}
+.card{position:absolute;background:#e3eaf6;border-radius:12px;padding:18px}
+.k{font-size:12px;color:#6b7284;font-weight:600}.v{font-size:27px;font-weight:700;margin-top:7px;letter-spacing:-.4px}
+.up{color:#128a5c;font-size:12px;font-weight:600;margin-top:5px}.down{color:#d02b45;font-size:12px;font-weight:600;margin-top:5px}
+h1{font-size:22px;letter-spacing:-.3px}
+.row{display:flex;justify-content:space-between;align-items:center;height:57px;border-bottom:1px solid #edeef2;font-size:17px}
+.row span:first-child{color:#6b7284;font-size:15px}.mono{font-family:Menlo,monospace;font-size:16px}
+</style>
+
+<section id="dash">
+ <div class="win" style="left:130px;top:82px;width:860px;height:520px">
+  <div class="bar"><i></i><i></i><i></i><b>Harbor · Weekly report</b></div>
+  <div class="card" style="left:24px;top:68px;width:256px;height:112px"><div class="k">Revenue</div><div class="v">$48,210</div><div class="up">▲ 12.4% this week</div></div>
+  <div class="card" style="left:302px;top:68px;width:256px;height:112px"><div class="k">Active teams</div><div class="v">1,284</div><div class="up">▲ 3.1% this week</div></div>
+  <div class="card" style="left:580px;top:68px;width:256px;height:112px"><div class="k">Checkout conversion</div><div class="v">2.9%</div><div class="down">▼ 1.8 pts since Thursday</div></div>
+  <div class="card" style="left:24px;top:202px;width:812px;height:294px">
+   <div class="k">Completed checkouts</div>
+   <svg style="position:absolute;left:18px;top:46px" width="776" height="232" viewBox="0 0 776 232">
+    <g stroke="#cfd8e8"><path d="M0 40H776M0 95H776M0 150H776M0 205H776"/></g>
+    <path d="M20 128 C70 118 95 96 140 92 S215 104 262 82 335 52 384 56 440 60 470 72 505 172 532 180 590 150 630 122 700 74 756 60 V205 H20Z" fill="#2f6bff26"/>
+    <path d="M20 128 C70 118 95 96 140 92 S215 104 262 82 335 52 384 56 440 60 470 72 505 172 532 180 590 150 630 122 700 74 756 60" fill="none" stroke="#2f6bff" stroke-width="3.5" stroke-linecap="round"/>
+    <g fill="#8a91a3" font-size="12" text-anchor="middle"><text x="24" y="226">Mon</text><text x="146" y="226">Tue</text><text x="268" y="226">Wed</text><text x="390" y="226">Thu</text><text x="512" y="226">Fri</text><text x="634" y="226">Sat</text><text x="752" y="226">Sun</text></g>
+   </svg>
+  </div>
+ </div>
+</section>
+
+<section id="order">
+ <div class="win" style="left:250px;top:82px;width:700px;height:500px">
+  <div class="bar"><i></i><i></i><i></i><b>Harbor · Customer record</b></div>
+  <div style="padding:28px 34px"><h1>Order 4821</h1>
+   <div style="margin-top:14px">
+    <div class="row"><span>Plan</span><span>Team, billed yearly</span></div>
+    <div class="row"><span>Email</span><span>maya.lindqvist@example.com</span></div>
+    <div class="row"><span>Card</span><span>4242 4242 4242 4242</span></div>
+    <div class="row"><span>Last sign-in</span><span class="mono">203.0.113.42</span></div>
+    <div class="row"><span>Status</span><span style="color:#128a5c;font-weight:600">Paid</span></div>
+    <div class="row"><span>Notes</span><span>Asked for an invoice copy</span></div>
+   </div></div>
+ </div>
+</section>
+
+<section id="poster">
+ <div class="win" style="left:330px;top:70px;width:540px;height:560px;border-radius:10px;background:linear-gradient(160deg,#1d2b3a,#23465a 60%,#2f6a6b);color:#fdf3e3;padding:52px 48px">
+  <div style="font-size:15px;font-weight:700;letter-spacing:3px;color:#ffb48a">TIDEWATER LIBRARY</div>
+  <div style="font:700 50px/1.08 Georgia,serif;margin-top:22px">An evening of<br>small stories</div>
+  <div style="width:64px;height:4px;background:#ff6a55;margin:30px 0"></div>
+  <div style="font-size:21px;line-height:1.75">Friday, October 16 at 7:30 pm<br>Reading room, second floor<br>Free entry, tea provided</div>
+  <div style="font-size:16px;line-height:1.6;margin-top:46px;color:#c9dcdb">Bring a page you love.<br>Reserve a seat at the front desk.</div>
+ </div>
+</section>

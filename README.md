@@ -1,69 +1,125 @@
 <p align="center">
-  <img src="Resources/Banner.png" width="100%" alt="BloodSnap · 截图、识字与录屏。右侧是 macOS 菜单栏的快捷操作面板。">
+  <img src="docs/media/banner.png" width="100%" alt="BloodSnap. Capture, mark up, read, record. On the right, the Quick Actions panel from the macOS menu bar.">
 </p>
 
 <p align="center">
-  <a href="#快速开始"><b>快速开始</b></a>　·　
-  <a href="#常用快捷键">常用快捷键</a>
+  <a href="https://github.com/margbug01/BloodSnap/releases/latest"><img src="https://img.shields.io/github/v/release/margbug01/BloodSnap?color=d70d37&label=download" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/macOS-14.4%2B-1b1f26" alt="macOS 14.4 or later">
+  <img src="https://img.shields.io/badge/Windows-preview-1b1f26" alt="Windows preview">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-1b1f26" alt="PolyForm Noncommercial license"></a>
 </p>
 
-**BloodSnap** 是一款截图、识字和录屏工具。macOS 和 Windows 共用 [Blood](https://github.com/anomalyco/blood) 编写的截图标注规则，窗口分别使用 AppKit 和 Win32。按 <kbd>⌥</kbd> <kbd>A</kbd> 框选屏幕，标出重点、打码或把选区贴在屏幕上。遇到复制不了的文字，用 <kbd>⌥</kbd> <kbd>E</kbd> 在原图旁校对、翻译。
+<p align="center">
+  <a href="#install"><b>Install</b></a> &nbsp;·&nbsp;
+  <a href="#shortcuts">Shortcuts</a> &nbsp;·&nbsp;
+  <a href="#what-leaves-your-computer">Privacy</a> &nbsp;·&nbsp;
+  <a href="#build-from-source">Build</a> &nbsp;·&nbsp;
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-## 快速开始
+**BloodSnap** is a small native screenshot tool for macOS and Windows. Press <kbd>⌥</kbd> <kbd>A</kbd>, point at a card or a window, click, and start drawing. It also stitches long pages, reads text out of images and records the screen. The drawing geometry is written in [Blood](https://github.com/anomalyco/blood) and shared by both apps, with AppKit and Win32 windows on top.
 
-| 平台 | 系统要求 |
-| --- | --- |
-| **macOS** | macOS 14.4 起，已在 Apple Silicon 上测试 |
-| **Windows 预览版** | Windows 10 22H2 或 Windows 11，x64 |
+## Point, click, mark up
 
-Windows 版解压后启动 `BloodSnap.exe`，关闭主窗口会保留托盘图标。已运行旧版时，请先从旧版托盘菜单退出，再打开新版。退出会清空临时贴图和暂存架。
+Cards, panels and windows light up as you move. Click to take one, or drag your own area. Every tool has a single-key shortcut, and finished marks stay editable.
 
-首次打开 macOS 版后，点击菜单栏的取景框图标，选择 **权限引导**，按提示允许屏幕录制并重启应用。自动滚动和划词操作还需要辅助功能权限。
+<p align="center">
+  <img src="docs/media/annotate.gif" width="860" alt="Cards highlight under the pointer. A click selects the window, then a rectangle, an arrow, a text label and two numbered steps are added.">
+</p>
 
-## 常用快捷键
+## Hide private data in one click
 
-在 **设置 → 快捷键** 里点击操作，直接按下想用的组合键。可以换主键和修饰键、单独清除绑定或恢复默认。普通键需要搭配至少一个修饰键，`Ctrl`、`Alt`、`Shift`、`Win` 均可，功能键可以单独使用。按 `Esc` 取消录入。GIF 录制、拼图、历史和设置默认不占用全局快捷键。
+On macOS, choose the mosaic tool and click **Auto redact**. It looks for email addresses, card numbers, IP addresses, API keys, and Chinese phone and ID numbers. The search runs on your Mac. It can miss things, so check the image before you share it.
 
-macOS 提供 15 项，修改后点保存。Windows 提供 18 项，分为「常用操作」和「更多操作」，逐项点应用生效。以下是 macOS 的部分默认组合。
+<p align="center">
+  <img src="docs/media/redact.gif" width="860" alt="Auto redact finds an email address, a card number and an IP address in a customer record and covers them with a mosaic.">
+</p>
 
-| 操作 | 默认快捷键 | 适合用来 |
+## Make it ready to share
+
+Round the corners, add a watermark, or put the capture on a gradient. The buttons sit beside the selection, and the preview updates as you go.
+
+<p align="center">
+  <img src="docs/media/beautify.gif" width="860" alt="The selection gets rounded corners, then a purple, orange and green backdrop.">
+</p>
+
+## Copy text that can't be copied
+
+Press <kbd>O</kbd> on a selection, or <kbd>⌥</kbd> <kbd>E</kbd> from anywhere. The original stays on the left and editable text appears on the right. Drag across the image to select the matching lines.
+
+<p align="center">
+  <img src="docs/media/ocr.gif" width="860" alt="Text is recognized from a poster. Dragging over three lines in the image selects the same lines in the text.">
+</p>
+
+<p align="center"><sub>All four demos show the real macOS interface working on a made-up desktop. The key captions were added for the recording.</sub></p>
+
+## And also
+
+- **Scrolling capture.** Stitch a long page or a wide table, with a live preview and undo. Take over the scrolling by hand at any point.
+- **Screen recording.** Save an area as MP4 or GIF and draw while you record. On macOS you can trim the clip and change its speed afterwards.
+- **Pinned images.** Keep a reference on top of other windows.
+- **Translation.** Translate captured text, or see the translation in place on macOS.
+- **Shelf and collage.** Collect recent captures and combine up to 16 into one image.
+
+## Install
+
+Download the latest build from [Releases](https://github.com/margbug01/BloodSnap/releases/latest).
+
+| | Requires | First launch |
 | --- | --- | --- |
-| 区域截图 | <kbd>⌥</kbd> <kbd>A</kbd> | 用箭头和文字标注界面，模糊敏感区域 |
-| 全屏截图 | <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>A</kbd> | 截取当前屏幕，保留窗口布局 |
-| 滚动长截图 | <kbd>⌥</kbd> <kbd>F</kbd> | 拼接长网页或横向表格，必要时手动接管滚动 |
-| 剪贴板贴图 | <kbd>⌥</kbd> <kbd>P</kbd> | 将参考图置顶，边看边操作其他窗口 |
-| 截图识字 | <kbd>⌥</kbd> <kbd>E</kbd> | 提取图片中的文字，校对代码或表格 |
-| 截图翻译 | <kbd>⌥</kbd> <kbd>D</kbd> | 在原图上看译文，按住查看原文 |
-| 录制 MP4 | <kbd>⌥</kbd> <kbd>R</kbd> | 录制操作过程，裁剪片段、调整速度或导出 GIF |
-| 暂存架 | <kbd>⌥</kbd> <kbd>Q</kbd> | 点击复制，或按住 ⌘ 多选后加入拼图 |
+| **macOS** | macOS 14.4 or later, Apple Silicon | Move BloodSnap to Applications and open it. The app is signed but not notarized, so macOS may block it. If so, go to **System Settings → Privacy & Security** and choose **Open Anyway**. Then allow Screen Recording and restart the app. |
+| **Windows preview** | Windows 10 22H2 or Windows 11, x64 | Unzip and run `BloodSnap.exe`. The build is unsigned, so SmartScreen may show a warning. |
 
-### Windows 快捷操作
+Automatic scrolling and selected-text actions on macOS also need Accessibility permission.
 
-在 [Windows 预览版](win/README.txt)中，按 `Alt+A` 截图，`Alt+Shift+A` 全屏标注，`Alt+W` 延时截图，`Alt+P` 贴图，`Alt+Q` 打开暂存架。
+The macOS app is available in English, Simplified Chinese and Traditional Chinese. **The Windows preview is still mostly in Chinese** and has fewer features. It does not yet have auto redact, in-place translation, clip trimming or saved capture history.
 
-- 悬停优先高亮卡片、面板或整个窗口，不会停在按钮和图标上。滚轮向下可缩到控件，向上扩大，单击选取或拖动框选。右侧可调整圆角、水印、窗口对齐和背景。
-- 两端都可以点选区外侧扩到点击处，拖动边角越过对边后可继续拉伸。选择模式下拖动内部可平移选区。
-- `Alt+F` 框选长图，选择向下或向右拼接。浮窗实时预览，可撤销上一次拼接，再按一次快捷键保存 PNG。
-- 截图、长图和录屏默认存到「下载」。Windows 在「设置 → 截图」、macOS 在「设置 → 外观与交互」修改目录。保存时按住 `Shift` 可另选位置。
-- `R` 矩形工具可切换描边和填充，填充支持调色板或自定义颜色，`K` 快速选择黑色填充矩形。
-- `Alt+R` 框选 MP4 录制区域。在悬浮栏选择帧率、麦克风和系统声音，点红色按钮开始，停止后存入默认目录。录制时可标注，按空格暂停或继续，再按 `Alt+R` 停止并保存。GIF 可从主窗口或托盘启动，不录音。
-- `Alt+E` 通过 Windows OCR 本地识字。`Alt+D` 将本地识字结果带到翻译窗口。翻译需要配置 OpenAI 兼容服务，确认后才会向该地址发送文字。
+## Shortcuts
 
-快捷键被占用时，在首页右上角或 **设置 → 快捷键** 重试或更换组合。框选后，按 `D` 画笔、`Shift+D` 荧光笔、`W` 写字、`N` 添加步骤序号。
+| Action | macOS | Windows |
+| --- | --- | --- |
+| Capture area | <kbd>⌥</kbd> <kbd>A</kbd> | <kbd>Alt</kbd> <kbd>A</kbd> |
+| Capture full screen | <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>A</kbd> | <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>A</kbd> |
+| Capture after a delay | <kbd>⌥</kbd> <kbd>W</kbd> | <kbd>Alt</kbd> <kbd>W</kbd> |
+| Scrolling capture | <kbd>⌥</kbd> <kbd>F</kbd> | <kbd>Alt</kbd> <kbd>F</kbd> |
+| Recognize text | <kbd>⌥</kbd> <kbd>E</kbd> | <kbd>Alt</kbd> <kbd>E</kbd> |
+| Translate a capture | <kbd>⌥</kbd> <kbd>D</kbd> | <kbd>Alt</kbd> <kbd>D</kbd> |
+| Pin the clipboard | <kbd>⌥</kbd> <kbd>P</kbd> | <kbd>Alt</kbd> <kbd>P</kbd> |
+| Record MP4 | <kbd>⌥</kbd> <kbd>R</kbd> | <kbd>Alt</kbd> <kbd>R</kbd> |
+| Open the shelf | <kbd>⌥</kbd> <kbd>Q</kbd> | <kbd>Alt</kbd> <kbd>Q</kbd> |
 
-Windows 功能范围和实测结果见 [Windows 验收记录](CHECKS-WINDOWS.md)。以下工作区说明对应 macOS 版。
+Change any of these in **Settings → Shortcuts**.
 
-## 对照原图，校对和翻译
+While editing a capture:
 
-按 <kbd>⌥</kbd> <kbd>E</kbd> 框选一段文字。左侧可以放大原图，右侧可以直接修正识别结果。选好目标语言后按 <kbd>⌘</kbd> <kbd>↩</kbd> 开始翻译。想比较两种译法时，选择 **双引擎对照**，分别复制或朗读译文。
+| Key | Tool | Key | Tool |
+| --- | --- | --- | --- |
+| <kbd>R</kbd> | Rectangle | <kbd>M</kbd> | Mosaic |
+| <kbd>A</kbd> | Arrow | <kbd>O</kbd> | Extract text |
+| <kbd>W</kbd> | Text | <kbd>P</kbd> | Pin to screen |
+| <kbd>D</kbd> | Pen | <kbd>S</kbd> | Save |
+| <kbd>N</kbd> | Numbered steps | <kbd>Enter</kbd> | Copy |
 
-<p align="center">
-  <a href="Resources/Workspace.png"><img src="Resources/Workspace.png" width="760" alt="识字与翻译窗口。左侧显示选中的原图文字，右侧上方可编辑识别结果，下方并排显示 Apple 和模型的译文。"></a><br>
-  <sub>macOS 识字与翻译工作区 · 合成示例，点击查看原图</sub>
-</p>
+## What leaves your computer
 
-### 哪些内容会离开本机？
+- **Text recognition stays local.** macOS uses Vision and Windows uses Windows OCR.
+- **Translation depends on the service you choose.** On macOS, the default is Apple Translation. It runs on your Mac, needs macOS 15 or later, and may download a language pack first. If you set up an OpenAI-compatible service, the text goes to the address you entered. On macOS, formula recognition can also send the selected image to your model, and it asks first.
+- **History and audio are off by default.** On macOS, saved captures are stored on your disk and are not encrypted. Microphone and system audio are separate switches.
 
-- **识字与翻译**　macOS 使用 Vision 在本机识字。默认的 Apple 翻译需要 macOS 15 或更高版本，首次使用可能需要下载语言包。
-- **自定义服务**　选择自定义服务或双引擎后，待译文字会发到你配置的地址。需要将选区图片发送给模型时，应用会先请求确认。
-- **历史与声音**　截图历史默认不写入磁盘。开启后，历史文件保存在本机，未加密。录屏默认关闭麦克风和系统声音，两者可单独开启。
+## Build from source
+
+For macOS, install [Blood](https://github.com/anomalyco/blood) 0.0.25 and Xcode with the macOS 26 SDK. This builds the app and installs it to `/Applications`:
+
+```bash
+git clone https://github.com/margbug01/BloodSnap.git
+cd BloodSnap
+bash scripts/install.sh --rebuild
+```
+
+For Windows, `scripts/bundle-windows.sh` builds the x64 package with MinGW-w64, on macOS or in MSYS2.
+
+[docs/architecture.md](docs/architecture.md) explains how the code is organized. Test results and known gaps are recorded in [CHECKS.md](CHECKS.md) and [CHECKS-WINDOWS.md](CHECKS-WINDOWS.md), both in Chinese.
+
+## License
+
+BloodSnap is a Blood rewrite based on [MSnip](https://github.com/xy-tuoren/MSnip) and keeps its license, [PolyForm Noncommercial 1.0.0](LICENSE). The source is public, and you may use, change and share it for noncommercial purposes. Keep the license and its `Required Notice` line when you pass it on. Commercial use is not covered.
