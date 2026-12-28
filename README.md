@@ -94,9 +94,3 @@ bash scripts/check-windows.sh
 </details>
 
 [源码架构与 BloodUI 布局](docs/architecture.md) · [macOS 验收记录](CHECKS.md) · [Windows 验收记录](CHECKS-WINDOWS.md) · [早期功能核对](ALIGNMENT.md)
-
-## 致谢与许可
-
-BloodSnap 基于 [xy-tuoren/MSnip](https://github.com/xy-tuoren/MSnip) 重写，采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，仅供非商业用途。
-
-Required Notice: Copyright (c) 2026 xy-tuoren (https://github.com/xy-tuoren/MSnip)
