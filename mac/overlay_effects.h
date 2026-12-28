@@ -6,6 +6,15 @@ void bloodsnap_detect_sensitive(CGImageRef crop, CGFloat scale, void (^completio
 
 typedef NS_ENUM(NSInteger, BloodSnapEffectKind) { BloodSnapEffectWatermark, BloodSnapEffectCorner, BloodSnapEffectBackdrop };
 typedef NS_ENUM(NSInteger, BloodSnapMarkStyle) { BloodSnapMarkOff, BloodSnapMarkCorner, BloodSnapMarkTiled };
+static const CGFloat kSideDiameter = 36, kSidePitch = 40;
+static NSRect bloodsnap_side_button(NSRect frame, NSInteger slot) {
+    // Backdrop is always last. Pin editing omits window snapping.
+    CGFloat y = slot==3 ? NSMaxY(frame)-kSideDiameter : NSMinY(frame)+slot*kSidePitch;
+    return NSMakeRect(NSMinX(frame),y,kSideDiameter,kSideDiameter);
+}
+static NSInteger bloodsnap_effect_slot(BloodSnapEffectKind kind) {
+    return kind==BloodSnapEffectCorner ? 0 : kind==BloodSnapEffectWatermark ? 1 : 3;
+}
 @class BloodSnapEffectPanel;
 @interface BloodSnapOverlayEffects : NSObject
 @property(nonatomic, copy) void (^changed)(void);
@@ -195,7 +204,7 @@ static void bloodsnap_fx_watermark(CGContextRef ctx, BloodSnapOverlayEffects *fx
         if (!NSIsEmptyRect(_pillFrame)) {
             x = NSMaxX(_pillFrame) + 8;
             if (x + size.width > NSWidth(view.bounds)-6) x = NSMinX(_pillFrame)-size.width-8;
-            y = NSMinY(_pillFrame) + (kind == BloodSnapEffectCorner ? 15 : 41) - size.height/2;
+            y = NSMidY(bloodsnap_side_button(_pillFrame,bloodsnap_effect_slot(kind))) - size.height/2;
         } else if (x + size.width > NSWidth(view.bounds)-6) {
             x = NSMinX(selection)-size.width-46;
         }

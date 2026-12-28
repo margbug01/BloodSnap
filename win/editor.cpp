@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cwchar>
 #include <wtsapi32.h>
@@ -15,19 +16,21 @@ enum class Command { Select, Box, Arrow, Brush, Mosaic, Undo, Text, Pin, Save, C
 struct Button {
     Command command;
     const wchar_t* title;
+    const wchar_t* glyph;
     int key;
     bool ctrl;
 };
+// Segoe MDL2 Assets ships with both supported Windows versions.
 constexpr Button buttons[] = {
-    {Command::Select,L"框选 V",'V',false}, {Command::Box,L"矩形 R",'R',false},
-    {Command::Arrow,L"箭头 A",'A',false}, {Command::Brush,L"画笔 B",'B',false},
-    {Command::Mosaic,L"马赛克 M",'M',false}, {Command::Undo,L"撤销",'Z',true},
-    {Command::Text,L"识字 O",'O',false}, {Command::Pin,L"贴图 P",'P',false},
-    {Command::Save,L"保存",'S',true}, {Command::Copy,L"复制",'C',true},
-    {Command::Cancel,L"取消",VK_ESCAPE,false}
+    {Command::Select,L"框选 V",L"\uE8B0",'V',false}, {Command::Box,L"矩形 R",L"\uE739",'R',false},
+    {Command::Brush,L"画笔 B",L"\uE70F",'B',false}, {Command::Arrow,L"箭头 A",L"↗",'A',false},
+    {Command::Mosaic,L"马赛克 M",L"\uE80A",'M',false}, {Command::Undo,L"撤销 Ctrl+Z",L"\uE7A7",'Z',true},
+    {Command::Text,L"识字 O",L"A",'O',false}, {Command::Pin,L"贴图 P",L"\uE718",'P',false},
+    {Command::Save,L"保存 Ctrl+S",L"\uE896",'S',true}, {Command::Cancel,L"取消 Esc",L"\uE711",VK_ESCAPE,false},
+    {Command::Copy,L"复制 Ctrl+C",L"\uE8C8",'C',true}
 };
 constexpr int count = sizeof buttons / sizeof *buttons;
-constexpr COLORREF accent = RGB(40,204,183);
+constexpr COLORREF accent = RGB(51,136,255);
 constexpr COLORREF ink = RGB(255,70,63);
 
 RECT span(POINT a, POINT b) {
@@ -104,11 +107,43 @@ struct Editor {
     std::vector<Mark> marks;
     int hover = -1;
     int action = 0;
-    int cell = 68;
-    int height = 38;
-    HFONT font = nullptr;
+    int cell = 34, dpi = 96;
+    HFONT font = nullptr, icons = nullptr;
+    int handleIndex = -1;
+    RECT original{};
     Editor(HDC dc, RECT area) : source(dc), bounds(area) {}
-    ~Editor() { if (font) DeleteObject(font); }
+    ~Editor() {
+        if (font) DeleteObject(font);
+        if (icons) DeleteObject(icons);
+    }
+    int px(int n) const { return MulDiv(n,dpi,96); }
+    void metrics(HWND window) {
+        int next = GetDpiForWindow(window);
+        if (font && icons && dpi == next) return;
+        dpi = next ? next : 96;
+        if (font) DeleteObject(font);
+        if (icons) DeleteObject(icons);
+        font = CreateFontW(-px(13),0,0,0,FW_MEDIUM,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
+        icons = CreateFontW(-px(16),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe MDL2 Assets");
+    }
+    std::array<POINT,8> handles() const {
+        auto [l,t,r,b] = selection;
+        LONG x=(l+r)/2, y=(t+b)/2;
+        return {{{l,t},{x,t},{r,t},{r,y},{r,b},{x,b},{l,b},{l,y}}};
+    }
+    int handleAt(POINT p) const {
+        if (IsRectEmpty(&selection)) return -1;
+        int best=-1;
+        double distance=px(9);
+        auto points=handles();
+        for (int i=0;i<8;++i) {
+            double d=std::hypot(p.x-points[i].x,p.y-points[i].y);
+            if (d<distance) { best=i; distance=d; }
+        }
+        return best;
+    }
 
     void position(HWND window, POINT p) {
         ClientToScreen(window,&p);
@@ -117,18 +152,12 @@ struct Editor {
         if (!GetMonitorInfoW(MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST),&info)) return;
         RECT m = info.rcMonitor;
         MapWindowPoints(nullptr,window,reinterpret_cast<POINT*>(&m),2);
-        HDC dc = GetDC(window);
-        int dpi = GetDeviceCaps(dc,LOGPIXELSX);
-        ReleaseDC(window,dc);
-        cell = std::min<int>(MulDiv(70,dpi,96),(m.right-m.left-24)/count);
-        height = cell*4/7;
-        if (font) DeleteObject(font);
-        font = CreateFontW(-cell/5,0,0,0,FW_MEDIUM,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
-                           CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
-        int w = count*cell+8, h = height+8;
+        metrics(window);
+        cell = std::min<int>(px(34),(m.right-m.left-24)/count);
+        int w = count*cell+8, h = px(40);
         int x = std::clamp<int>(selection.right-w,m.left+8,m.right-w-8);
-        int y = selection.bottom+10;
-        if (y+h+8 > m.bottom) y = selection.top-h-10;
+        int y = selection.bottom+px(12);
+        if (y+h+8 > m.bottom) y = selection.top-h-px(12);
         if (y < m.top+8) y = std::min(selection.bottom,m.bottom)-h-12;
         y = std::clamp<int>(y,m.top+8,m.bottom-h-8);
         toolbar = {x,y,x+w,y+h};
@@ -137,7 +166,9 @@ struct Editor {
     int hit(POINT p) const {
         RECT inside = toolbar;
         InflateRect(&inside,-4,-4);
-        return PtInRect(&inside,p) ? (p.x-inside.left)/cell : -1;
+        if (!PtInRect(&inside,p)) return -1;
+        int i=(p.x-inside.left)/cell;
+        return buttons[i].command==Command::Undo && marks.empty() ? -1 : i;
     }
 
     bool render(HDC dc) const {
@@ -163,7 +194,7 @@ struct Editor {
         if (shade.previous) {
             PatBlt(shade.dc,0,0,1,1,BLACKNESS);
             AlphaBlend(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,
-                       shade.dc,0,0,1,1,{AC_SRC_OVER,0,108,0});
+                       shade.dc,0,0,1,1,{AC_SRC_OVER,0,120,0});
         }
         RestoreDC(dc,saved);
         if (IsRectEmpty(&selection)) return;
@@ -174,26 +205,59 @@ struct Editor {
         SetBkMode(dc,TRANSPARENT);
         SetDCBrushColor(dc,accent);
         RECT frame = selection;
-        InflateRect(&frame,1,1);
-        FrameRect(dc,&frame,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        const auto dark = RGB(29,34,43);
-        if (phase == Phase::Selecting) {
-            wchar_t size[48];
-            swprintf(size,48,L"%ld × %ld",selection.right-selection.left,selection.bottom-selection.top);
-            int y = selection.top > 34 ? selection.top-32 : selection.top+4;
-            int x = std::min<int>(selection.left,bounds.right-120);
-            panel(dc,{x,y,x+120,y+28},dark,size);
-        } else if (phase == Phase::Ready) {
-            panel(dc,toolbar,dark);
-            for (int i=0; i<count; ++i) {
-                int left = toolbar.left+4+i*cell;
-                RECT button{left+1,toolbar.top+4,left+cell-1,toolbar.bottom-4};
-                auto cmd = buttons[i].command;
-                COLORREF bg = cmd == tool ? RGB(21,99,95) : i == hover ? RGB(66,75,90) : dark;
-                COLORREF fg = cmd == Command::Undo && marks.empty() ? RGB(130,139,151) : RGB(245,248,251);
-                if (cmd == Command::Copy) { bg = i == hover ? RGB(84,227,201) : accent; fg = dark; }
-                panel(dc,button,bg,buttons[i].title,fg);
-            }
+        auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        int stroke=px(2);
+        InflateRect(&frame,stroke/2,stroke/2);
+        for (int i=0;i<stroke;++i) {
+            FrameRect(dc,&frame,brush);
+            InflateRect(&frame,-1,-1);
+        }
+        if (phase==Phase::Drawing) return;
+        for (auto pt : handles()) {
+            int r=px(6);
+            SetDCBrushColor(dc,RGB(255,255,255));
+            Ellipse(dc,pt.x-r,pt.y-r,pt.x+r+1,pt.y+r+1);
+            r=px(4);
+            SetDCBrushColor(dc,accent);
+            Ellipse(dc,pt.x-r,pt.y-r,pt.x+r+1,pt.y+r+1);
+        }
+        const auto dark = RGB(25,25,28);
+        wchar_t size[80];
+        swprintf(size,80,L"%ld,%ld  %ld × %ld  px",selection.left,selection.top,
+                 selection.right-selection.left,selection.bottom-selection.top);
+        SIZE measured{};
+        GetTextExtentPoint32W(dc,size,static_cast<int>(wcslen(size)),&measured);
+        int w=measured.cx+px(22), h=px(28);
+        int x=std::max<int>(0,std::min<int>(selection.left,bounds.right-w));
+        int y=selection.top-h-px(7);
+        if (y<0) y=selection.top+px(8);
+        RECT badge{x,y,x+w,y+h}, overlap{};
+        if (phase==Phase::Ready && IntersectRect(&overlap,&badge,&toolbar)) {
+            int top=toolbar.top-h-px(6);
+            OffsetRect(&badge,0,(top>=0 ? top : toolbar.bottom+px(6))-y);
+        }
+        SetDCBrushColor(dc,RGB(52,52,56));
+        RoundRect(dc,badge.left,badge.top,badge.right,badge.bottom,h,h);
+        SetTextColor(dc,RGB(248,248,250));
+        DrawTextW(dc,size,-1,&badge,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        if (phase!=Phase::Ready) return;
+        panel(dc,toolbar,dark);
+        for (int i=0;i<count;++i) {
+            int left=toolbar.left+4+i*cell;
+            RECT button{left+1,toolbar.top+4,left+cell-1,toolbar.bottom-4};
+            auto cmd=buttons[i].command;
+            COLORREF bg=cmd==tool ? RGB(22,121,236) : i==hover ? RGB(57,57,63) : dark;
+            COLORREF fg=cmd==Command::Undo && marks.empty() ? RGB(86,86,92) : RGB(246,246,248);
+            bool symbol=cmd!=Command::Arrow && cmd!=Command::Text;
+            SelectObject(dc,symbol && icons ? icons : font);
+            panel(dc,button,bg,buttons[i].glyph,fg);
+        }
+        if (hover>=0) {
+            SelectObject(dc,font);
+            int center=toolbar.left+4+hover*cell+cell/2;
+            int left=std::clamp<int>(center-px(56),toolbar.left,toolbar.right-px(112));
+            int top=toolbar.top>px(36) ? toolbar.top-px(34) : toolbar.bottom+px(6);
+            panel(dc,{left,top,left+px(112),top+h},dark,buttons[hover].title);
         }
     }
 
@@ -215,7 +279,15 @@ struct Editor {
     void drag(POINT p) {
         p.x = std::clamp(p.x,0L,bounds.right-1);
         p.y = std::clamp(p.y,0L,bounds.bottom-1);
-        if (phase == Phase::Selecting) selection = span(origin,p);
+        if (phase==Phase::Selecting && handleIndex>=0) {
+            // Use the mouse delta so grabbing a handle off-center doesn't shift the edge.
+            LONG dx=p.x-origin.x, dy=p.y-origin.y;
+            selection=original;
+            if (handleIndex==0 || handleIndex>=6) selection.left=std::clamp(original.left+dx,0L,original.right-1);
+            if (handleIndex>=2 && handleIndex<=4) selection.right=std::clamp(original.right+dx,original.left+1,bounds.right);
+            if (handleIndex<=2) selection.top=std::clamp(original.top+dy,0L,original.bottom-1);
+            if (handleIndex>=4 && handleIndex<=6) selection.bottom=std::clamp(original.bottom+dy,original.top+1,bounds.bottom);
+        } else if (phase == Phase::Selecting) selection = span(origin,p);
         else {
             auto& points = marks.back().points;
             if (tool == Command::Brush) points.push_back(p);
@@ -257,7 +329,13 @@ struct Editor {
                 if (i >= 0) command(window,buttons[i].command);
                 return 0;
             }
-            if (tool == Command::Select || IsRectEmpty(&selection)) {
+            metrics(window);
+            handleIndex=handleAt(p);
+            if (handleIndex>=0) {
+                original=selection;
+                origin=p;
+                phase=Phase::Selecting;
+            } else if (tool == Command::Select || IsRectEmpty(&selection)) {
                 marks.clear();
                 origin = p;
                 selection = span(p,p);
@@ -274,8 +352,15 @@ struct Editor {
         case WM_MOUSEMOVE: case WM_LBUTTONUP:
             if (phase == Phase::Ready) {
                 int i = hit(p);
-                SetCursor(LoadCursorW(nullptr,i >= 0 ? IDC_HAND : IDC_CROSS));
-                if (i != hover) { hover = i; InvalidateRect(window,&toolbar,FALSE); }
+                int edge=handleAt(p);
+                const LPCWSTR cursors[]={IDC_SIZENWSE,IDC_SIZENS,IDC_SIZENESW,IDC_SIZEWE};
+                SetCursor(LoadCursorW(nullptr,i>=0 ? IDC_HAND : edge>=0 ? cursors[edge%4] : IDC_CROSS));
+                if (i!=hover) {
+                    hover=i;
+                    RECT dirty=toolbar;
+                    InflateRect(&dirty,0,px(36));
+                    InvalidateRect(window,&dirty,FALSE);
+                }
             } else if (phase == Phase::Selecting || phase == Phase::Drawing) {
                 RECT dirty = selection;
                 if (phase == Phase::Drawing) {
@@ -290,10 +375,16 @@ struct Editor {
                 drag(p);
                 if (phase == Phase::Selecting) {
                     UnionRect(&dirty,&dirty,&selection);
-                    InflateRect(&dirty,124,36);
+                    InflateRect(&dirty,px(320),px(44));
                 }
                 if (msg == WM_LBUTTONUP) {
                     if (phase == Phase::Selecting) position(window,p);
+                    // Restore controls outside the last stroke's dirty rectangle.
+                    RECT chrome=selection;
+                    InflateRect(&chrome,px(8),px(8));
+                    InvalidateRect(window,&chrome,FALSE);
+                    chrome={selection.left-px(320),selection.top-px(100),selection.left+px(320),selection.top+px(44)};
+                    InvalidateRect(window,&chrome,FALSE);
                     phase = Phase::Ready;
                     hover = -1;
                     ReleaseCapture();

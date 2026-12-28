@@ -117,7 +117,12 @@ static void checkSnap(BloodSnapOverlayView *view) {
 
 static void checkToolbar(void) {
     BloodSnapOverlayToolbarView *bar=[[BloodSnapOverlayToolbarView alloc] initWithLang:BloodSnapLangZhHans scale:2];
+    NSRect idle=bar.frame, undo=[bar buttonRectForAction:BLOODSNAP_BAR_UNDO];
+    assert(!NSIsEmptyRect(undo));
+    assert([bar hitTestActionAtLocalPoint:NSMakePoint(NSMidX(undo),NSMidY(undo)) outButtonRect:NULL]==BLOODSNAP_BAR_NONE);
     [bar setCanUndo:YES];
+    bar.canRedo=YES;
+    assert(NSEqualRects(idle,bar.frame) && NSEqualRects(undo,[bar buttonRectForAction:BLOODSNAP_BAR_UNDO]));
     [bar setActiveTool:BloodSnapOverlayToolText];
     assert(bar.layer.contentsScale==2);
     NSUInteger width=NSWidth(bar.bounds)*2, height=NSHeight(bar.bounds)*2;
@@ -142,6 +147,64 @@ static void checkToolbar(void) {
         assert(high-low>15);
     }
     CGContextRelease(ctx);
+    NSRect narrow=NSMakeRect(0,0,600,480);
+    [bar positionForSelection:NSMakeRect(500,400,90,70) inBounds:narrow];
+    assert(NSContainsRect(narrow,bar.frame));
+    for (int i=0;i<BLOODSNAP_TOOLBAR_ITEM_COUNT;i++) {
+        int action=kBloodSnapToolbarSpecs[i].action_id;
+        NSRect b=[bar buttonRectForAction:action];
+        assert(NSContainsRect(bar.bounds,b));
+        assert([bar hitTestActionAtLocalPoint:NSMakePoint(NSMidX(b),NSMidY(b)) outButtonRect:NULL]==action);
+    }
+    [bar configureForPin];
+    assert(NSIsEmptyRect([bar buttonRectForAction:BLOODSNAP_BAR_LONGSHOT]));
+    assert(!NSIsEmptyRect([bar buttonRectForAction:BLOODSNAP_BAR_COPY]));
+}
+
+// Render the real selection layers against a local fixture without capturing the desktop.
+static void previewSelection(NSString *directory, int scale) {
+    NSRect area=NSMakeRect(0,0,1000,510);
+    NSImage *banner=[[NSImage alloc] initWithContentsOfFile:@"Resources/Banner.png"];
+    CGContextRef ctx=bitmap(NSWidth(area)*scale,NSHeight(area)*scale);
+    CGContextScaleCTM(ctx,scale,scale);
+    CGContextSetInterpolationQuality(ctx,kCGInterpolationHigh);
+    CGContextDrawImage(ctx,CGRectMake(0,35,1000,440),[banner CGImageForProposedRect:NULL context:nil hints:nil]);
+    CGImageRef image=CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    BloodSnapOverlayView *view=[[BloodSnapOverlayView alloc] initWithFrame:area cgImage:image scale:scale colorSpace:BLOODSNAP_CS_SRGB lang:BloodSnapLangZhHans snapRects:@[]];
+    CGImageRelease(image);
+    NSWindow *window=[[NSWindow alloc] initWithContentRect:area styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView=view;
+    [view setValue:@YES forKey:@"hasSelection"];
+    [view setValue:[NSValue valueWithRect:NSMakeRect(42,96,888,328)] forKey:@"selectionRect"];
+    [view syncVeilLayers];
+    [view syncSelectionChrome];
+    [view layoutSubtreeIfNeeded];
+    // Offscreen windows can defer AppKit backing stores. Draw their views once
+    // into the target context after rendering the selection's GPU layers.
+    for (NSView *child in view.subviews) child.layer.hidden=YES;
+    ctx=bitmap(NSWidth(area)*scale,NSHeight(area)*scale);
+    CGContextScaleCTM(ctx,scale,scale);
+    CGContextTranslateCTM(ctx,0,NSHeight(area));
+    CGContextScaleCTM(ctx,1,-1);
+    [view.layer renderInContext:ctx];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+    for (NSString *key in @[@"dimHudView",@"toolbarView",@"pills"]) {
+        NSView *child=[view valueForKey:key];
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx,NSMinX(child.frame),NSMinY(child.frame));
+        [child drawRect:child.bounds];
+        CGContextRestoreGState(ctx);
+    }
+    [NSGraphicsContext restoreGraphicsState];
+    image=CGBitmapContextCreateImage(ctx);
+    NSString *name=[NSString stringWithFormat:@"selection-%dx.png",scale];
+    NSURL *url=[NSURL fileURLWithPath:[directory stringByAppendingPathComponent:name]];
+    assert(bloodsnap_overlay_write_cgimage_file(image,scale,url,NO));
+    CGImageRelease(image);
+    CGContextRelease(ctx);
+    [view releaseMediaResources];
 }
 
 static void checkEditor(int scale) {
@@ -155,8 +218,25 @@ static void checkEditor(int scale) {
     window.contentView=view;
     checkSnap(view);
     [view setValue:@YES forKey:@"hasSelection"];
+    NSView *hud=[view valueForKey:@"dimHudView"];
+    for (int x=11;x<=12;x++) {
+        NSRect fractional=NSMakeRect(x+.25,19.25,101,57);
+        [view setValue:[NSValue valueWithRect:fractional] forKey:@"selectionRect"];
+        [view syncSelectionChrome];
+        NSString *expected=[NSString stringWithFormat:@"%d,%d  %d × %d  px",x*scale,19*scale,101*scale+1,57*scale+1];
+        assert([[[hud valueForKey:@"attrText"] string] isEqual:expected]);
+        CGImageRef crop=[view newFinishedImage];
+        assert(CGImageGetWidth(crop)==101u*scale+1 && CGImageGetHeight(crop)==57u*scale+1);
+        CGImageRelease(crop);
+    }
     [view setValue:[NSValue valueWithRect:selection] forKey:@"selectionRect"];
     [view syncSelectionChrome];
+    BloodSnapSidePills *side=[view valueForKey:@"pills"];
+    for (NSInteger i=0;i<4;i++) {
+        NSRect r=[side buttonForSlot:i];
+        assert([side slotAtPoint:NSMakePoint(NSMidX(r),NSMidY(r))]==i);
+        assert([side slotAtPoint:r.origin]==-1);
+    }
     [view setActiveToolAndSync:BloodSnapOverlayToolText];
     BloodSnapOverlayAnnotation *text=[BloodSnapOverlayAnnotation new];
     text.tool=BloodSnapOverlayToolText;
@@ -223,9 +303,14 @@ static void checkEditor(int scale) {
         [view setValue:[NSValue valueWithRect:NSMakeRect(x,y,300,550-y)] forKey:@"selectionRect"];
         [view syncSelectionChrome];
         assert(NSContainsRect(area,bar.frame) && NSContainsRect(area,styles.frame) && !NSIntersectsRect(bar.frame,styles.frame));
-        NSView *pills=[view valueForKey:@"pills"];
-        assert(NSContainsRect(area,pills.frame) && !NSIntersectsRect(pills.frame,bar.frame) && !NSIntersectsRect(pills.frame,styles.frame));
+        assert(NSContainsRect(area,side.frame) && !NSIntersectsRect(side.frame,bar.frame) && !NSIntersectsRect(side.frame,styles.frame));
+        assert(NSContainsRect(area,hud.frame) && !NSIntersectsRect(hud.frame,side.frame));
+        assert(!NSIntersectsRect(hud.frame,bar.frame) && !NSIntersectsRect(hud.frame,styles.frame));
     }
+    [side configureForPin];
+    assert(NSIsEmptyRect([side buttonForSlot:2]));
+    NSRect last=[side buttonForSlot:3];
+    assert([side slotAtPoint:NSMakePoint(NSMidX(last),NSMidY(last))]==3);
     [view releaseMediaResources];
 }
 
@@ -233,6 +318,11 @@ int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     if (getenv("BLOODSNAP_TEST_8K")) { checkLargeEffects(); return 0; }
+    NSString *directory=NSProcessInfo.processInfo.environment[@"BLOODSNAP_OVERLAY_PREVIEW"];
+    if (directory) {
+        previewSelection(directory,1);
+        previewSelection(directory,2);
+    }
     checkToolbar();
     checkBlur();
     checkSensitive();
