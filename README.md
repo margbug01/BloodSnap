@@ -3,24 +3,21 @@
 </p>
 
 <p align="center">
-  <a href="#安装与升级"><b>安装与升级</b></a>　·　
+  <a href="#快速开始"><b>快速开始</b></a>　·　
   <a href="#常用快捷键">常用快捷键</a>　·　
-  <a href="#从源码构建">从源码构建</a>　·　
-  <a href="https://github.com/margbug01/BloodSnap/releases">版本记录</a>
+  <a href="#从源码构建">从源码构建</a>
 </p>
 
 **BloodSnap** 是用 [Blood](https://github.com/anomalyco/blood) 编写的 macOS 菜单栏截图工具。按 <kbd>⌥</kbd> <kbd>A</kbd> 框选屏幕，标出重点、打码或把选区贴在屏幕上。遇到复制不了的文字，用 <kbd>⌥</kbd> <kbd>E</kbd> 在原图旁校对、翻译。
 
-## 安装与升级
+## 快速开始
 
 | 平台 | 系统要求 | 获取方式 |
 | --- | --- | --- |
-| **macOS** | macOS 14.4 起，已在 Apple Silicon 上测试 | [下载已发布版本](https://github.com/margbug01/BloodSnap/releases/latest) · [构建当前源码](#从源码构建) |
+| **macOS** | macOS 14.4 起，已在 Apple Silicon 上测试 | [从源码构建](#从源码构建) |
 | **Windows 预览版** | Windows 10 22H2 或 Windows 11，x64 | [使用说明](win/README.txt) · [功能进度](CHECKS-WINDOWS.md) |
 
-> **关于旧版下载**　`v0.1.0` 发布时项目名为 **MySs**，所以该版本的压缩包和应用仍用旧名。要体验 BloodSnap 的新名称和图标，请先从源码构建。旧版 macOS 安装包使用开发证书签名，未经公证。
-
-首次打开后，点击菜单栏的取景框图标，选择 **权限引导**，按提示允许屏幕录制并重新启动应用。自动滚动和划词操作还需要辅助功能权限。已有 MySs 的用户请先退出旧版，BloodSnap 会读取原有设置和历史记录。
+首次打开 BloodSnap 后，点击 macOS 菜单栏的取景框图标，选择 **权限引导**，按提示允许屏幕录制并重启应用。自动滚动和划词操作还需要辅助功能权限。
 
 ## 常用快捷键
 
@@ -65,7 +62,7 @@ bash scripts/bundle.sh
 open dist/BloodSnap.app
 ```
 
-构建脚本会生成图标、签名并运行自检。确认能启动后，退出应用，运行 `bash scripts/install.sh` 安装到 `/Applications/BloodSnap.app`。升级时尽量沿用原签名证书，避免 macOS 要求重新授权。
+构建脚本会生成图标、签名并运行自检。确认能启动后，退出应用，运行 `bash scripts/install.sh` 安装到 `/Applications/BloodSnap.app`。
 
 <details>
 <summary><b>测试、命令行工具与 Windows 交叉编译</b></summary>
