@@ -2,7 +2,7 @@
 /// Compiles ARC Objective-C (.m) shims directly via Clang and links macOS system frameworks.
 Package {
     name: "bloodsnap_mac"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "."
     caps: []
     test_caps: [.Env, .Fs]

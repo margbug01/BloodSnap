@@ -15,7 +15,7 @@ grep -q 'asInvoker' win/BloodSnap.manifest || fail 'requested execution level mi
 grep -RniE 'AKIA[0-9A-Z]{16}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY|sk-[A-Za-z0-9]{20,}|Authorization:[[:space:]]*Bearer' win scripts/bundle-windows.sh && fail 'possible credential material in Windows sources'
 
 bash scripts/bundle-windows.sh
-name=BloodSnap-0.1.1-windows-x64-preview
+name=BloodSnap-0.1.2-windows-x64-preview
 archive="dist/$name.zip"
 [ -s "$archive" ] || fail 'ZIP was not created'
 unzip -t "$archive" >/dev/null || fail 'ZIP integrity check failed'

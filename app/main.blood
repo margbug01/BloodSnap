@@ -11,7 +11,7 @@
 namespace bloodsnap
 
 priv const APP_NAME: str = "BloodSnap"
-priv const APP_VERSION: str = "0.1.1"
+priv const APP_VERSION: str = "0.1.2"
 priv const KEYCHAIN_SERVICE: str = "myss"
 
 priv const HOTKEY_AREA_CAPTURE: u32 = 1u32
