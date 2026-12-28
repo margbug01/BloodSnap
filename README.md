@@ -21,7 +21,7 @@
 
 ## Point, click, mark up
 
-Cards, panels and windows light up as you move. Click to take one, or drag your own area. Every tool has a single-key shortcut, and finished marks stay editable.
+Cards, panels and windows light up as you move. Click to take one, or drag your own area. Most tools have a single-key shortcut, and finished marks stay editable.
 
 <p align="center">
   <img src="docs/media/annotate.gif" width="860" alt="Cards highlight under the pointer. A click selects the window, then a rectangle, an arrow, a text label and two numbered steps are added.">
