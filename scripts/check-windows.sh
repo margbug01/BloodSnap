@@ -19,10 +19,22 @@ name=BloodSnap-0.1.0-windows-x64-preview
 archive="dist/$name.zip"
 [ -s "$archive" ] || fail 'ZIP was not created'
 unzip -t "$archive" >/dev/null || fail 'ZIP integrity check failed'
-x86_64-w64-mingw32-objdump -p "dist/$name/BloodSnap.exe" > /tmp/bloodsnap-windows-pe.txt
- grep -q 'pei-x86-64' /tmp/bloodsnap-windows-pe.txt || fail 'PE is not x64'
-grep -qi 'DLL Name: gdiplus.dll' /tmp/bloodsnap-windows-pe.txt || fail 'GDI+ dependency missing'
-grep -qi 'DLL Name: user32.dll' /tmp/bloodsnap-windows-pe.txt || fail 'user32 dependency missing'
+dump=x86_64-w64-mingw32-objdump
+if [[ $OSTYPE == msys* ]]; then dump=objdump; fi
+pe=$("$dump" -p "dist/$name/BloodSnap.exe")
+grep -q 'pei-x86-64' <<<"$pe" || fail 'PE is not x64'
+grep -qi 'DLL Name: gdiplus.dll' <<<"$pe" || fail 'GDI+ dependency missing'
+grep -qi 'DLL Name: user32.dll' <<<"$pe" || fail 'user32 dependency missing'
 
 printf 'PASS build, x64 PE, manifest, system DLLs, ZIP, and source-sensitive-content checks\n'
-printf 'INCONCLUSIVE Windows runtime features require a Windows x64 host\n'
+if [[ $OSTYPE == msys* ]]; then
+    "dist/$name/BloodSnap.exe" --self-test
+    bash scripts/check-windows-capture.sh
+    work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-service.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
+        scripts/test-windows-service.cpp win/service.cpp -lruntimeobject -lwinhttp -ladvapi32 -lole32 -o "$work/test.exe"
+    python3 scripts/check-windows-service.py "$work/test.exe"
+else
+    printf 'INCONCLUSIVE Windows runtime features require a Windows x64 host\n'
+fi

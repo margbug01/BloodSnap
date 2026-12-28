@@ -7,7 +7,7 @@
   <a href="#常用快捷键">常用快捷键</a>
 </p>
 
-**BloodSnap** 是用 [Blood](https://github.com/anomalyco/blood) 编写的 macOS 菜单栏截图工具。按 <kbd>⌥</kbd> <kbd>A</kbd> 框选屏幕，标出重点、打码或把选区贴在屏幕上。遇到复制不了的文字，用 <kbd>⌥</kbd> <kbd>E</kbd> 在原图旁校对、翻译。
+**BloodSnap** 是一款截图、识字和录屏工具。macOS 版使用 [Blood](https://github.com/anomalyco/blood)，Windows 版使用原生 Win32。按 <kbd>⌥</kbd> <kbd>A</kbd> 框选屏幕，标出重点、打码或把选区贴在屏幕上。遇到复制不了的文字，用 <kbd>⌥</kbd> <kbd>E</kbd> 在原图旁校对、翻译。
 
 ## 快速开始
 
@@ -16,7 +16,9 @@
 | **macOS** | macOS 14.4 起，已在 Apple Silicon 上测试 |
 | **Windows 预览版** | Windows 10 22H2 或 Windows 11，x64 |
 
-首次打开 BloodSnap 后，点击 macOS 菜单栏的取景框图标，选择 **权限引导**，按提示允许屏幕录制并重启应用。自动滚动和划词操作还需要辅助功能权限。
+Windows 版解压后启动 `BloodSnap.exe`，关闭主窗口会保留托盘图标。已运行旧版时，请先从旧版托盘菜单退出，再打开新版。退出会清空临时贴图和暂存架。
+
+首次打开 macOS 版后，点击菜单栏的取景框图标，选择 **权限引导**，按提示允许屏幕录制并重启应用。自动滚动和划词操作还需要辅助功能权限。
 
 ## 常用快捷键
 
@@ -33,7 +35,15 @@ macOS 上从菜单栏打开 **快捷操作**，也可以在 **设置 → 快捷�
 | 录制 MP4 | <kbd>⌥</kbd> <kbd>R</kbd> | 录制操作过程，裁剪片段、调整速度或导出 GIF |
 | 暂存架 | <kbd>⌥</kbd> <kbd>Q</kbd> | 点击复制，或按住 ⌘ 多选后加入拼图 |
 
-在 [Windows 预览版](win/README.txt)中，用 <kbd>Alt</kbd> <kbd>A</kbd> 截图，<kbd>Alt</kbd> <kbd>P</kbd> 贴图。长截图和 MP4 录制尚未接入主菜单的连续采集流程，暂不支持 GIF 录制。
+### Windows 快捷操作
+
+在 [Windows 预览版](win/README.txt)中，按 `Alt+A` 截图，`Alt+Shift+A` 全屏标注，`Alt+W` 延时截图，`Alt+P` 贴图，`Alt+Q` 打开暂存架。
+
+- `Alt+F` 框选长图，选择向下或向右拼接。手动滚动或点击自动滚动，再按一次快捷键保存 PNG。
+- `Alt+R` 框选录制 MP4，选定路径后开始，再按一次结束。GIF 可从主窗口或托盘启动。MP4 的麦克风和系统声音在设置中分别开启，默认关闭。
+- `Alt+E` 通过 Windows OCR 本地识字。`Alt+D` 将本地识字结果带到翻译窗口。翻译需要配置 OpenAI 兼容服务，确认后才会向该地址发送文字。
+
+Windows 功能范围和实测结果见 [Windows 验收记录](CHECKS-WINDOWS.md)。以下工作区说明对应 macOS 版。
 
 ## 对照原图，校对和翻译
 

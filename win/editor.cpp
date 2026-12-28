@@ -6,12 +6,13 @@
 #include <cwchar>
 #include <wtsapi32.h>
 #include <vector>
+#include <string>
 
 bool deliver(HWND owner, HBITMAP cropped, int action);
 
 namespace {
 enum class Phase { Ready, Selecting, Drawing, Done };
-enum class Command { Select, Box, Arrow, Brush, Mosaic, Undo, Text, Pin, Save, Copy, Cancel };
+enum class Command { Select, Box, Oval, Line, Arrow, Brush, Mosaic, Cover, Label, Undo, Text, Translate, Pin, Save, Copy, Cancel };
 struct Button {
     Command command;
     const wchar_t* title;
@@ -20,9 +21,12 @@ struct Button {
 };
 constexpr Button buttons[] = {
     {Command::Select,L"框选 V",'V',false}, {Command::Box,L"矩形 R",'R',false},
+    {Command::Oval,L"椭圆 E",'E',false}, {Command::Line,L"直线 L",'L',false},
     {Command::Arrow,L"箭头 A",'A',false}, {Command::Brush,L"画笔 B",'B',false},
+    {Command::Label,L"文字 T",'T',false}, {Command::Cover,L"遮挡 K",'K',false},
     {Command::Mosaic,L"马赛克 M",'M',false}, {Command::Undo,L"撤销",'Z',true},
-    {Command::Text,L"识字 O",'O',false}, {Command::Pin,L"贴图 P",'P',false},
+    {Command::Text,L"识字 O",'O',false}, {Command::Translate,L"翻译 Y",'Y',false},
+    {Command::Pin,L"贴图 P",'P',false},
     {Command::Save,L"保存",'S',true}, {Command::Copy,L"复制",'C',true},
     {Command::Cancel,L"取消",VK_ESCAPE,false}
 };
@@ -58,6 +62,8 @@ struct Surface {
 struct Mark {
     Command tool;
     std::vector<POINT> points;
+    std::wstring label{};
+    int thickness=3;
 
     bool paint(HDC out, HDC source) const {
         POINT a = points.front(), b = points.back();
@@ -72,8 +78,17 @@ struct Mark {
             return StretchBlt(pixels.dc,0,0,sw,sh,source,r.left,r.top,w,h,SRCCOPY) &&
                    StretchBlt(out,r.left,r.top,w,h,pixels.dc,0,0,sw,sh,SRCCOPY);
         }
+        if (tool == Command::Label) {
+            HFONT font=CreateFontW(-thickness*4-12,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,ANTIALIASED_QUALITY,0,L"Microsoft YaHei UI");
+            auto previous=SelectObject(out,font);
+            SetBkMode(out,TRANSPARENT); SetTextColor(out,ink);
+            bool ok=TextOutW(out,a.x,a.y,label.c_str(),int(label.size()));
+            SelectObject(out,previous); DeleteObject(font); return ok;
+        }
+        if (tool == Command::Cover) return FillRect(out,&r,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        if (tool == Command::Oval) return Ellipse(out,r.left,r.top,r.right,r.bottom);
         if (tool == Command::Box) return Rectangle(out,r.left,r.top,r.right,r.bottom);
-        if (tool == Command::Brush) return Polyline(out,points.data(),static_cast<int>(points.size()));
+        if (tool == Command::Brush || tool == Command::Line) return Polyline(out,points.data(),static_cast<int>(points.size()));
         double angle = std::atan2(b.y-a.y,b.x-a.x);
         double size = std::min(18.0, std::hypot(b.x-a.x,b.y-a.y)*0.6);
         auto wing = [&](double offset) -> POINT {
@@ -104,6 +119,17 @@ struct Editor {
     std::vector<Mark> marks;
     int hover = -1;
     int action = 0;
+    int onSelect = 0;
+    int thickness = 3;
+    HWND input = nullptr;
+    void endLabel(HWND window,bool accept) {
+        if(!input) return;
+        std::wstring value(GetWindowTextLengthW(input)+1,0);
+        value.resize(GetWindowTextW(input,value.data(),int(value.size())));
+        if(accept && !value.empty()) marks.push_back({Command::Label,{origin},value,thickness});
+        DestroyWindow(input); input=nullptr;
+        SetFocus(window); InvalidateRect(window,nullptr,FALSE);
+    }
     int cell = 68;
     int height = 38;
     HFONT font = nullptr;
@@ -145,11 +171,22 @@ struct Editor {
         int saved = SaveDC(dc);
         if (!saved) return false;
         IntersectClipRect(dc,selection.left,selection.top,selection.right,selection.bottom);
-        HPEN pen = CreatePen(PS_SOLID,3,ink);
-        SelectObject(dc,pen);
+        HPEN pen=nullptr;
+        int width=0;
         SelectObject(dc,GetStockObject(NULL_BRUSH));
         SetStretchBltMode(dc,COLORONCOLOR);
-        bool ok = pen && std::all_of(marks.begin(),marks.end(),[&](const Mark& mark){return mark.paint(dc,source);});
+        bool ok=true;
+        for(const auto& mark:marks) {
+            if(width!=mark.thickness) {
+                width=mark.thickness;
+                HPEN next=CreatePen(PS_SOLID,width,ink);
+                if(!next) { ok=false; break; }
+                SelectObject(dc,next);
+                if(pen) DeleteObject(pen);
+                pen=next;
+            }
+            if(!mark.paint(dc,source)) { ok=false; break; }
+        }
         RestoreDC(dc,saved);
         if (pen) DeleteObject(pen);
         return ok;
@@ -205,6 +242,7 @@ struct Editor {
         case Command::Save: action = 2; break;
         case Command::Pin: action = 3; break;
         case Command::Text: action = 4; break;
+        case Command::Translate: action = 5; break;
         case Command::Undo: if (!marks.empty()) marks.pop_back(); break;
         default: tool = cmd; break;
         }
@@ -250,8 +288,12 @@ struct Editor {
                     command(window,button.command);
             }
             return 0;
+        case WM_MOUSEWHEEL:
+            if(!input) thickness=std::clamp(thickness+(GET_WHEEL_DELTA_WPARAM(key)>0?1:-1),1,12);
+            return 0;
         case WM_LBUTTONDOWN:
             if (phase != Phase::Ready) return 0;
+            endLabel(window,true);
             if (PtInRect(&toolbar,p)) {
                 int i = hit(p);
                 if (i >= 0) command(window,buttons[i].command);
@@ -264,8 +306,14 @@ struct Editor {
                 phase = Phase::Selecting;
             } else if (!PtInRect(&selection,p)) {
                 return 0;
+            } else if(tool==Command::Label) {
+                origin=p;
+                input=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",nullptr,WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,p.x,p.y,
+                    std::min<LONG>(360,bounds.right-p.x),32,window,nullptr,GetModuleHandleW(nullptr),nullptr);
+                if(input) { SendMessageW(input,EM_SETLIMITTEXT,512,0); SetFocus(input); }
+                return 0;
             } else {
-                marks.push_back({tool,{p,p}});
+                marks.push_back({tool,{p,p},{},thickness});
                 phase = Phase::Drawing;
             }
             SetCapture(window);
@@ -293,8 +341,11 @@ struct Editor {
                     InflateRect(&dirty,124,36);
                 }
                 if (msg == WM_LBUTTONUP) {
-                    if (phase == Phase::Selecting) position(window,p);
-                    phase = Phase::Ready;
+                    if (phase == Phase::Selecting) {
+                        if (onSelect) action = onSelect;
+                        else position(window,p);
+                    }
+                    phase = action ? Phase::Done : Phase::Ready;
                     hover = -1;
                     ReleaseCapture();
                     InvalidateRect(window,&toolbar,FALSE);
@@ -326,7 +377,7 @@ bool failure() {
 }
 } // namespace
 
-bool editCapture(HINSTANCE instance, HBITMAP desktop, RECT virtualBounds, bool fullScreen) {
+bool editCapture(HINSTANCE instance, HBITMAP desktop, RECT virtualBounds, bool fullScreen, int onSelect, RECT& region) {
     int w = virtualBounds.right-virtualBounds.left, h = virtualBounds.bottom-virtualBounds.top;
     if (!desktop || w <= 0 || h <= 0) return failure();
     Surface source(nullptr,w,h,desktop);
@@ -338,6 +389,7 @@ bool editCapture(HINSTANCE instance, HBITMAP desktop, RECT virtualBounds, bool f
     cls.lpszClassName = L"BloodSnap.CaptureEditor";
     if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return failure();
     Editor editor(source.dc,{0,0,w,h});
+    editor.onSelect = onSelect;
     HWND window = CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,cls.lpszClassName,L"BloodSnap 截图",WS_POPUP,
                                   virtualBounds.left,virtualBounds.top,w,h,nullptr,nullptr,instance,&editor);
     if (!window) return failure();
@@ -366,6 +418,10 @@ bool editCapture(HINSTANCE instance, HBITMAP desktop, RECT virtualBounds, bool f
             else failed = true;
             break;
         }
+        if(editor.input && message.hwnd==editor.input && message.message==WM_KEYDOWN &&
+           (message.wParam==VK_RETURN || message.wParam==VK_ESCAPE)) {
+            editor.endLabel(window,message.wParam==VK_RETURN); continue;
+        }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -378,7 +434,11 @@ bool editCapture(HINSTANCE instance, HBITMAP desktop, RECT virtualBounds, bool f
         FreeLibrary(wts);
     }
     bool ok = false;
-    if (editor.action) {
+    if (editor.action == -1) {
+        region = editor.selection;
+        OffsetRect(&region,virtualBounds.left,virtualBounds.top);
+        ok = true;
+    } else if (editor.action) {
         RECT r = editor.selection;
         int width = r.right-r.left, height = r.bottom-r.top;
         Surface crop(source.dc,width,height);

@@ -1,16 +1,26 @@
 #!/bin/bash
-# Cross-compile and verify a portable Windows x64 build with Homebrew mingw-w64.
+# Build a portable x64 binary with MinGW on Windows or macOS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-command -v x86_64-w64-mingw32-g++ >/dev/null || { echo 'missing x86_64-w64-mingw32-g++' >&2; exit 2; }
-command -v x86_64-w64-mingw32-windres >/dev/null || { echo 'missing x86_64-w64-mingw32-windres' >&2; exit 2; }
-command -v clang >/dev/null || { echo 'missing clang for icon generation' >&2; exit 2; }
+prefix=x86_64-w64-mingw32-
+if [[ $OSTYPE == msys* ]]; then prefix=; fi
+[[ $("${prefix}g++" -dumpmachine) == x86_64-w64-mingw32 ]] || exit 2
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-win.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-prefix=x86_64-w64-mingw32
 name=BloodSnap-0.1.0-windows-x64-preview
 mkdir -p dist "$work/$name"
-bash scripts/generate-icon.sh --windows "$work"
+if [[ $OSTYPE == msys* ]]; then
+    python3 - "$work" <<'PY'
+from PIL import Image
+from pathlib import Path
+import sys
+icon = Image.open('Resources/Icon.png').convert('RGBA')
+for n in (16, 24, 32, 48, 64, 128, 256):
+    icon.resize((n,n), Image.Resampling.LANCZOS).save(Path(sys.argv[1])/f'{n}.png')
+PY
+else
+    bash scripts/generate-icon.sh --windows "$work"
+fi
 python3 - "$work" <<'PY'
 import sys,struct,pathlib
 work=pathlib.Path(sys.argv[1])
@@ -25,13 +35,14 @@ for path in images:
     body+=png
 (work/'BloodSnap.ico').write_bytes(header+body)
 PY
-"$prefix-windres" -I win -I "$work" win/BloodSnap.rc -O coff -o "$work/resource.o"
+cp win/BloodSnap.{rc,manifest} "$work/"
+(cd "$work" && "${prefix}windres" BloodSnap.rc -O coff -o resource.o)
 exe="$work/$name/BloodSnap.exe"
-"$prefix-g++" -std=c++17 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -municode -mwindows -s \
+"${prefix}g++" -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -municode -mwindows -s \
     -Wl,--dynamicbase,--nxcompat,--high-entropy-va,--no-insert-timestamp \
-    win/main.cpp win/editor.cpp win/ocr.cpp win/capture.cpp win/longshot.cpp win/recording.cpp win/history.cpp win/workspace.cpp win/collage.cpp win/settings.cpp win/translation.cpp "$work/resource.o" \
-    -lgdiplus -lruntimeobject -ldwmapi -lgdi32 -lmsimg32 -lcomdlg32 -lole32 -lwinmm -lmfplat -lmfreadwrite -lmfuuid -o "$exe"
-"$prefix-objdump" -p "$exe" > "$work/pe.txt"
+    win/main.cpp win/live.cpp win/editor.cpp win/ocr.cpp win/capture.cpp win/longshot.cpp win/recording.cpp win/history.cpp win/workspace.cpp win/collage.cpp win/settings.cpp win/translation.cpp win/service.cpp "$work/resource.o" \
+    -lwtsapi32 -lwinhttp -ladvapi32 -lgdiplus -lruntimeobject -ldwmapi -lgdi32 -lmsimg32 -lcomdlg32 -lole32 -lwinmm -lmfplat -lmfreadwrite -lmfuuid -o "$exe"
+"${prefix}objdump" -p "$exe" > "$work/pe.txt"
 python3 - "$work" "$name" <<'PY'
 import pathlib,re,sys,zipfile,hashlib
 work=pathlib.Path(sys.argv[1]); name=sys.argv[2]; folder=work/name
@@ -40,7 +51,7 @@ assert 'pei-x86-64' in pe and '(Windows GUI)' in pe
 libs=set(re.findall(r'DLL Name: (\S+)',pe.lower(),re.I))
 assert {'user32.dll','gdiplus.dll','gdi32.dll','shell32.dll'}<=libs
 for lib in libs:
-    if not lib.startswith('api-ms-win-') and lib not in {'comdlg32.dll','dwmapi.dll','gdi32.dll','gdiplus.dll','kernel32.dll','msimg32.dll','shell32.dll','user32.dll','ole32.dll','mfplat.dll','mfreadwrite.dll','mf.dll','mfplat.dll','mfreadwrite.dll','msvcrt.dll','ucrtbase.dll'}:
+    if not lib.startswith('api-ms-win-') and lib not in {'wtsapi32.dll','winhttp.dll','advapi32.dll','comdlg32.dll','dwmapi.dll','gdi32.dll','gdiplus.dll','kernel32.dll','msimg32.dll','shell32.dll','user32.dll','ole32.dll','mfplat.dll','mfreadwrite.dll','mf.dll','mfplat.dll','mfreadwrite.dll','msvcrt.dll','ucrtbase.dll'}:
         raise SystemExit('Unexpected dependency '+lib)
 exe=(folder/'BloodSnap.exe').read_bytes()
 manifest=pathlib.Path('win/BloodSnap.manifest').read_bytes()
@@ -49,7 +60,7 @@ assert manifest in exe
 for icon in work.glob('*.png'):
     assert icon.read_bytes() in exe
 for src,dest in [('win/README.txt','README.txt'),('CHECKS-WINDOWS.md','CHECKS-WINDOWS.txt'),('LICENSE','LICENSE.txt')]:
-    (folder/dest).write_bytes(pathlib.Path(src).read_text().replace('\n','\r\n').encode('utf-8-sig'))
+    (folder/dest).write_bytes(pathlib.Path(src).read_text(encoding='utf-8').replace('\n','\r\n').encode('utf-8-sig'))
 archive=work/(name+'.zip')
 with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
     for f in sorted(folder.iterdir()):
@@ -65,5 +76,6 @@ mkdir -p "dist/$name"
 cp "$work/$name/"* "dist/$name/"
 mv "$work/$name.zip" dist/
 cd dist
-shasum -a 256 "$name.zip" > "$name.zip.sha256"
-shasum -a 256 -c "$name.zip.sha256"
+if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
+"${hash[@]}" "$name.zip" > "$name.zip.sha256"
+"${hash[@]}" -c "$name.zip.sha256"

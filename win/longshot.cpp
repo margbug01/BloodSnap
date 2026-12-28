@@ -1,38 +1,73 @@
-#define NOMINMAX
 #include "media.h"
 #include <algorithm>
-#include <string>
 
 namespace bloodsnap::win {
-class LongshotSession {
-public:
-    enum class State { Ready, Capturing, Paused, Finished, Failed };
-    bool begin(const RECT& region) { reset(); if(region.right-region.left<16||region.bottom-region.top<16) return false; bounds_=region; state_=State::Capturing; return true; }
-    // Adds a frame and returns a user-facing state hint. Duplicate/unchanged frames are ignored.
-    bool add_frame(HBITMAP frame, std::wstring* hint=nullptr) {
-        if(state_!=State::Capturing && state_!=State::Paused) return false;
-        if(!frame) return false;
-        BITMAP b{}; if(!GetObjectW(frame,sizeof b,&b)||b.bmWidth<16||b.bmHeight<16) return false;
-        if(!stitched_) { stitched_=duplicate(frame); height_=b.bmHeight; return stitched_!=nullptr; }
-        // Conservative overlap estimate. A dynamic page can be continued manually without losing data.
-        int overlap=std::min<int>(static_cast<int>(b.bmHeight/3),240);
-        if(overlap<1) overlap=1;
-        HDC dc=GetDC(nullptr), src=CreateCompatibleDC(dc), dst=CreateCompatibleDC(dc);
-        if(!dc||!src||!dst){cleanup(dc,src,dst);return false;}
-        HBITMAP out=CreateCompatibleBitmap(dc,b.bmWidth,height_+b.bmHeight-overlap); if(!out){cleanup(dc,src,dst);return false;}
-        auto a=SelectObject(src,stitched_), c=SelectObject(dst,out); BitBlt(dst,0,0,b.bmWidth,height_,src,0,0,SRCCOPY); SelectObject(src,frame); BitBlt(dst,0,height_-overlap,b.bmWidth,b.bmHeight,src,0,0,SRCCOPY); SelectObject(src,a); SelectObject(dst,c); DeleteDC(src); DeleteDC(dst); ReleaseDC(nullptr,dc); DeleteObject(stitched_); stitched_=out; height_+=b.bmHeight-overlap;
-        if(hint) *hint=L"已拼接 " + std::to_wstring(b.bmWidth) + L" × " + std::to_wstring(height_) + L" px · 可手动接管";
-        return true;
+int LongshotSession::add_frame(HBITMAP frame) {
+    BITMAP bm{};
+    if (!GetObjectW(frame,sizeof bm,&bm)) return -1;
+    int w=horizontal_ ? bm.bmHeight : bm.bmWidth;
+    int h=horizontal_ ? bm.bmWidth : bm.bmHeight;
+    if (w<16 || h<16 || (width_ && (w!=width_ || h!=height_))) return -1;
+    if (1LL*w*h>32000000) return -2;
+    BITMAPINFO info{};
+    info.bmiHeader={sizeof(BITMAPINFOHEADER),bm.bmWidth,-bm.bmHeight,1,32,BI_RGB,0,0,0,0,0};
+    std::vector<DWORD> next(w*h);
+    HDC dc=GetDC(nullptr);
+    int rows=GetDIBits(dc,frame,0,bm.bmHeight,next.data(),&info,DIB_RGB_COLORS);
+    ReleaseDC(nullptr,dc);
+    if (rows!=bm.bmHeight) return -1;
+    if (horizontal_) {
+        auto src=next;
+        for(int y=0;y<h;++y) for(int x=0;x<w;++x) next[y*w+x]=src[x*h+y];
     }
-    void set_manual(bool manual) { if(state_==State::Capturing||state_==State::Paused) state_=manual?State::Paused:State::Capturing; }
-    void finish() { if(state_==State::Capturing||state_==State::Paused) state_=State::Finished; }
-    HBITMAP take() { HBITMAP p=stitched_; stitched_=nullptr; return p; }
-    State state() const { return state_; }
-    ~LongshotSession(){reset();}
-private:
-    RECT bounds_{}; HBITMAP stitched_=nullptr; int height_=0; State state_=State::Ready;
-    static HBITMAP duplicate(HBITMAP b){return static_cast<HBITMAP>(CopyImage(b,IMAGE_BITMAP,0,0,LR_CREATEDIBSECTION));}
-    static void cleanup(HDC d,HDC a,HDC c){if(a)DeleteDC(a);if(c)DeleteDC(c);if(d)ReleaseDC(nullptr,d);}
-    void reset(){if(stitched_)DeleteObject(stitched_);stitched_=nullptr;height_=0;state_=State::Ready;}
-};
-} // namespace bloodsnap::win
+    if (!width_) {
+        width_=w; height_=h; pixels_.swap(next); return h;
+    }
+    const int base=length()-h;
+    const DWORD* prev=pixels_.data()+base*w;
+    // Ignore the edges (scrollbars) and the unused alpha byte in GDI captures.
+    auto same=[&](int a,int b) {
+        int misses=0;
+        for(int x=w/20;x<w-w/20;x+=std::max(1,w/96))
+            if (((prev[a*w+x]^next[b*w+x])&0xffffff) && ++misses>1) return false;
+        return true;
+    };
+    std::vector<int> changed;
+    const int step=std::max(1,h/240);
+    for(int i=0;i<h;i+=step) if(!same(i,i)) changed.push_back(i);
+    if(int(changed.size())<=h/step/100) return 0;
+    // Score only rows that changed, so blank space and sticky bars cannot win alone.
+    int best=0, shift=0, seam=0;
+    for(int d=1;d<=h-h/5;++d) {
+        int hits=0, misses=0, middle=0;
+        for(int i:changed) {
+            if(i>=h-d) break;
+            if(same(i+d,i)) {
+                ++hits;
+                if(!middle || abs(2*i-h+d)<abs(2*middle-h+d)) middle=i;
+            } else ++misses;
+        }
+        if(hits>best && hits>=4 && hits>=misses*3) { best=hits; shift=d; seam=middle; }
+    }
+    if(!shift) return -1;
+    if(length()+shift>32768 || pixels_.size()+size_t(shift)*w>32000000) return -2;
+    pixels_.resize(pixels_.size()+shift*w);
+    std::copy(next.begin()+seam*w,next.end(),pixels_.begin()+(base+shift+seam)*w);
+    return shift;
+}
+
+HBITMAP LongshotSession::image() const {
+    if(!width_) return nullptr;
+    int w=horizontal_ ? length() : width_, h=horizontal_ ? width_ : length();
+    BITMAPINFO info{};
+    info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB,0,0,0,0,0};
+    void* bits=nullptr;
+    HBITMAP out=CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+    if(!out) return nullptr;
+    auto dst=static_cast<DWORD*>(bits);
+    if(horizontal_) {
+        for(int y=0;y<h;++y) for(int x=0;x<w;++x) dst[y*w+x]=pixels_[x*h+y];
+    } else std::copy(pixels_.begin(),pixels_.end(),dst);
+    return out;
+}
+}

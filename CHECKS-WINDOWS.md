@@ -1,35 +1,29 @@
-# BloodSnap Windows x64 移植验收
+# BloodSnap Windows x64 验收
 
-## 已完成
+## 构建与回归
 
-- Win32 菜单栏托盘、单实例、Per-Monitor V2 DPI
-- 区域截图、全屏截图、延时截图、跨虚拟桌面选区
-- 矩形、箭头、画笔、马赛克、撤销、PNG 保存、剪贴板复制
-- 置顶贴图、拖动、滚轮缩放、右键复制与保存
-- Windows.Media.Ocr 本地识字窗口，支持编辑和复制
-- 翻译工作区、历史窗口、拼图工作室和三语设置窗口
-- Win32 长截图状态机和 Media Foundation H.264 录制模块
-- GIF 录制明确报告不支持，避免伪装成已完成
-- 统一异常捕获、锁屏与窗口失活取消、DPI 清单和单实例互斥
+Windows 使用 Git Bash、MinGW-w64 x64 POSIX 线程版、Python 3 和 Pillow。运行 `bash scripts/check-windows.sh` 生成 `dist` 下的便携版、ZIP 和 SHA-256 文件。若安装了 FFmpeg，测试还会解码检查音视频。应用本身无需 FFmpeg。macOS 仍可用 Homebrew MinGW 进行交叉构建，运行时测试仅在 Windows 执行。
 
-## 已验证
+- `scripts/bundle-windows.sh` 检查 x64 GUI、PerMonitorV2、图标、系统 DLL 依赖和 ZIP 内容。
+- `BloodSnap.exe --self-test` 检查合成位图复制、PNG 写入与读回。
+- `scripts/check-windows-capture.sh` 对纵横拼接逐像素比对，验证重复帧与失配，生成 MP4 和 GIF，检查帧方向、颜色变化与合成 AAC 音轨。
+- `scripts/check-windows-service.py` 配合 C++ 测试客户端，使用回环模拟服务验证中英文、引号、换行、错误 JSON 和拒绝重定向。
 
-在 macOS 上使用 Homebrew mingw-w64 交叉编译。
+## 2026-12-28 本机验证
 
-```text
-x86_64-w64-mingw32-g++ C++17 -Wall -Wextra -Werror
-PASS GUI x64, manifest, icons, system DLLs and ZIP contents
-PASS source-sensitive-content checks
-ZIP integrity PASS
-```
+Windows 11 x64，单屏 2560 × 1600，缩放 125%，MinGW GCC 13.2。旧版正在运行，窗口测试使用仅改动单实例互斥量名称的测试副本。各项测试在开发过程中分别执行。
 
-Windows x64 可执行文件与 ZIP 已生成。当前环境没有 Windows 运行时，因此以下项目标为未验证。
+| 路径 | 观测结果 |
+| --- | --- |
+| 窗口 | 主窗口、设置、拼图、翻译、历史、暂存架均可打开和关闭。文字标注输出到贴图，测试区域有 324 个红色像素。 |
+| OCR | 框选合成文字，Windows OCR 返回多行正文，存在字母与数字混淆。 |
+| 长图 | 640 × 320 选区手动滚动 103 像素后保存 640 × 423 PNG。自动滚动测试窗口接收 3 次滚轮消息，拼至 419 像素后返回手动。 |
+| 拼图 | 通过文件选择器导入 PNG、JPEG 各一张，导出 320 × 110 PNG，左右采样分别为红色和蓝色。 |
+| 录制 | 实际选区 640 × 320，H.264 输出 38 帧、1.267 秒，GIF 输出 12 帧、1.290 秒。另以合成 PCM 验证 AAC 编码与解码。 |
+| 翻译 | 本机模拟接口通过，未向外部服务发送文字或图片。 |
 
-- 屏幕捕获权限、锁屏恢复、托盘重启
-- 混合 DPI 和多显示器坐标
-- Windows OCR 语言包和 WinRT 异步结果
-- Media Foundation H.264 编码器
-- 真实拖放 PNG/JPEG、剪贴板格式和文件保存
-- 长截图连续页面滚动与动态内容拼接
+## 范围与限制
 
-滚动长截图和录屏模块已编译进包，但主菜单连续采集流程仍需在 Windows 上完成接线验收。翻译工作区会在当前没有可用 Windows 翻译提供方时显示明确错误。
+- 未实测 Windows 10、混合 DPI 多屏、锁屏与会话切换、Explorer 重启、旧版退出后的全局热键注册、真实剪贴板写入与拖放、真实音频设备、长时同步、凭据持久化与真实云端翻译。未复跑 macOS 构建。
+- 长图依靠像素重叠，复杂动画、重复纹理和固定栏可能误拼。录制帧率随屏幕采集和编码耗时变化。系统录音设备必须接受共享模式转换。
+- Windows 版提供截图、标注、贴图、OCR、服务翻译、长图、录制、暂存和拼图。macOS 的录屏剪辑与实时标注、划词替换、二维码和公式工作区、原位翻译、磁盘截图历史、自定义热键及完整界面本地化尚未移植。便携版未签名。

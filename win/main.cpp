@@ -13,8 +13,11 @@
 #include <cstring>
 #include <exception>
 
-bool editCapture(HINSTANCE, HBITMAP, RECT, bool);
-void showOcr(HWND, HBITMAP);
+bool editCapture(HINSTANCE, HBITMAP, RECT, bool, int, RECT&);
+void showOcr(HWND, HBITMAP, bool);
+void runCapture(HWND, RECT, bool, bool);
+void showShelf(HWND);
+void rememberImage(HBITMAP);
 void showHistory(HWND);
 void showTranslation(HWND, const wchar_t*);
 void showCollage(HWND);
@@ -26,7 +29,7 @@ using Image = std::unique_ptr<HBITMAP__, ReleaseBitmap>;
 constexpr wchar_t mainClass[]=L"BloodSnap.Windows.Preview";
 constexpr wchar_t pinClass[]=L"BloodSnap.Image.Pin";
 constexpr UINT trayMessage=WM_APP+1;
-enum Action { Region=10, Screen, Delayed, PinClipboard, QuickCopy, ClosePins, Open, Quit, History=20, Translation, Diagnostics, Collage, Settings };
+enum Action { Region=10, Screen, Delayed, PinClipboard, QuickCopy, ClosePins, Ocr, TranslateImage, Longshot, Record, Gif, Shelf, Open, Quit, History, Translation, Diagnostics, Collage, Settings };
 enum class Phase { Ready, Waiting, Capturing };
 Phase phase=Phase::Ready;
 HWND home;
@@ -37,15 +40,18 @@ std::vector<HWND> pins;
 struct Command { Action action; const wchar_t *label; const wchar_t *note; UINT key; bool registered=false; };
 Command commands[]={
     {Region,L"区域截图",L"Alt + A",'A'}, {Screen,L"全屏标注",L"Alt + Shift + A",'A'},
-    {Delayed,L"延时截图",L"3 秒后框选",0}, {QuickCopy,L"全屏复制",L"直接复制到剪贴板",0},
-    {PinClipboard,L"剪贴板贴图",L"Alt + P",'P'}, {ClosePins,L"收起全部贴图",L"双击单张也可关闭",0}
+    {Delayed,L"延时截图",L"Alt + W · 3 秒",'W'}, {QuickCopy,L"全屏复制",L"直接复制到剪贴板",0},
+    {PinClipboard,L"剪贴板贴图",L"Alt + P",'P'}, {ClosePins,L"收起全部贴图",L"双击单张也可关闭",0},
+    {Ocr,L"截图识字",L"Alt + E",'E'}, {TranslateImage,L"截图翻译",L"Alt + D",'D'},
+    {Longshot,L"滚动长截图",L"Alt + F",'F'}, {Record,L"录制 MP4",L"Alt + R",'R'},
+    {Gif,L"录制 GIF",L"框选录制区域",0}, {Shelf,L"暂存架",L"Alt + Q",'Q'}
 };
 void error(const wchar_t *message) { MessageBoxW(home,message,L"BloodSnap",MB_ICONWARNING|MB_OK); }
 void diagnostics() {
     wchar_t version[256]; OSVERSIONINFOEXW os{}; os.dwOSVersionInfoSize=sizeof os;
     GetVersionExW(reinterpret_cast<OSVERSIONINFOW*>(&os));
     UINT dpi=home ? GetDpiForWindow(home) : GetDpiForSystem();
-    swprintf_s(version,L"Windows %lu.%lu（构建 %lu）\\nDPI %u\\n托盘 %s\\n截图编辑器 已连接\\nWindows OCR 已连接\\n翻译工作区 已连接\\n历史记录 默认关闭",
+    swprintf_s(version,L"Windows %lu.%lu（构建 %lu）\nDPI %u\n托盘 %ls\n截图编辑器 已连接\nWindows OCR 已连接\n翻译工作区 已连接\n历史记录 默认关闭",
                os.dwMajorVersion,os.dwMinorVersion,os.dwBuildNumber,dpi,tray.hWnd?L"可用":L"不可用");
     MessageBoxW(home,version,L"BloodSnap 诊断",MB_ICONINFORMATION|MB_OK);
 }
@@ -107,10 +113,13 @@ LRESULT CALLBACK pinProc(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     case WM_CONTEXTMENU: {
         HMENU menu=CreatePopupMenu();
-        AppendMenuW(menu,MF_STRING,1,L"复制"); AppendMenuW(menu,MF_STRING,2,L"保存 PNG…"); AppendMenuW(menu,MF_STRING,3,L"关闭");
+        AppendMenuW(menu,MF_STRING,1,L"复制"); AppendMenuW(menu,MF_STRING,2,L"保存 PNG…"); AppendMenuW(menu,MF_STRING,4,L"本地识字");
+        AppendMenuW(menu,MF_STRING,5,L"识字并翻译"); AppendMenuW(menu,MF_STRING,3,L"关闭");
         POINT pt; GetCursorPos(&pt);
         int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,window,nullptr); DestroyMenu(menu);
+        if(!IsWindow(window)) return 0;
         if(choice==3) DestroyWindow(window);
+        else if(choice==4 || choice==5) showOcr(home,bitmap,choice==5);
         else if(choice==1 && !copyToClipboard(bitmap)) error(L"复制失败，请稍后重试。");
         else if(choice==2) {
             // A modal file picker also dispatches tray messages that can close this pin.
@@ -168,11 +177,17 @@ bool pin(HBITMAP bitmap) {
 void closePins() { while(!pins.empty()) DestroyWindow(pins.back()); }
 void showHome() { ShowWindow(home,SW_SHOWNORMAL); SetForegroundWindow(home); }
 void invoke(int action) {
-    if(phase==Phase::Capturing) return;
+    if(phase==Phase::Capturing) {
+        HWND live=FindWindowW(L"BloodSnap.Live",nullptr);
+        if(live && GetWindow(live,GW_OWNER)==home && action==GetWindowLongPtrW(home,GWLP_USERDATA))
+            PostMessageW(live,WM_COMMAND,1,0);
+        return;
+    }
     KillTimer(home,1); phase=Phase::Ready;
     if(action==Quit) { DestroyWindow(home); return; }
     if(action==Open) { showHome(); return; }
     if(action==ClosePins) { closePins(); return; }
+    if(action==Shelf) { showShelf(home); return; }
     if(action==History) { showHistory(home); return; }
     if(action==Translation) { showTranslation(home,nullptr); return; }
     if(action==Diagnostics) { diagnostics(); return; }
@@ -203,8 +218,18 @@ void startCapture() {
     DwmFlush();
     Image desktop=capture(bounds);
     if(!desktop) error(L"无法截取当前桌面，请解锁后重试。");
-    else if(action==QuickCopy) { if(!copyToClipboard(desktop.get())) error(L"无法写入剪贴板。"); }
-    else editCapture(instance,desktop.get(),bounds,action==Screen);
+    else if(action==QuickCopy) {
+        if(copyToClipboard(desktop.get())) rememberImage(desktop.get());
+        else error(L"无法写入剪贴板。");
+    } else {
+        RECT region{};
+        bool live=action==Longshot || action==Record || action==Gif;
+        int select=live ? -1 : action==Ocr ? 4 : action==TranslateImage ? 5 : 0;
+        if(editCapture(instance,desktop.get(),bounds,action==Screen,select,region) && live) {
+            desktop.reset();
+            runCapture(home,region,action==Longshot,action==Gif);
+        }
+    }
     phase=Phase::Ready;
     if(!tray.hWnd) showHome();
 }
@@ -213,7 +238,7 @@ void trayMenu() {
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     for(auto &c:commands) AppendMenuW(menu,MF_STRING,c.action,c.label);
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(menu,MF_STRING,History,L"历史记录（默认关闭）");
+    AppendMenuW(menu,MF_STRING,History,L"识字历史");
     AppendMenuW(menu,MF_STRING,Translation,L"翻译工作区");
     AppendMenuW(menu,MF_STRING,Diagnostics,L"诊断信息");
     AppendMenuW(menu,MF_STRING,Collage,L"拼图工作室");
@@ -232,9 +257,11 @@ void installTray() {
 }
 void layout(HWND window) {
     UINT dpi=GetDpiForWindow(window);
+    MoveWindow(GetDlgItem(window,Collage),px(260,dpi),px(22,dpi),px(80,dpi),px(32,dpi),TRUE);
+    MoveWindow(GetDlgItem(window,Settings),px(350,dpi),px(22,dpi),px(80,dpi),px(32,dpi),TRUE);
     for(auto &c:commands) {
         int n=c.action-Region;
-        MoveWindow(GetDlgItem(window,c.action),px(20+n%2*211,dpi),px(81+n/2*88,dpi),px(199,dpi),px(76,dpi),TRUE);
+        MoveWindow(GetDlgItem(window,c.action),px(20+n%2*211,dpi),px(76+n/2*72,dpi),px(199,dpi),px(66,dpi),TRUE);
     }
     InvalidateRect(window,nullptr,TRUE);
 }
@@ -248,6 +275,10 @@ LRESULT CALLBACK homeProc(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
     switch(msg) {
     case WM_CREATE:
         home=window;
+        for(auto id:{Collage,Settings}) {
+            HWND button=CreateWindowW(L"BUTTON",id==Collage?L"拼图":L"设置",WS_CHILD|WS_VISIBLE|WS_TABSTOP,0,0,0,0,window,HMENU(INT_PTR(id)),instance,nullptr);
+            SendMessageW(button,WM_SETFONT,WPARAM(GetStockObject(DEFAULT_GUI_FONT)),TRUE);
+        }
         for(auto &c:commands) {
             if(c.key) c.registered=RegisterHotKey(window,c.action,MOD_NOREPEAT|MOD_ALT|(c.action==Screen?MOD_SHIFT:0),c.key);
             CreateWindowW(L"BUTTON",c.label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,0,0,window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(c.action)),instance,nullptr);
@@ -261,13 +292,13 @@ LRESULT CALLBACK homeProc(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
         HBRUSH bg=CreateSolidBrush(RGB(242,246,251)); FillRect(dc,&ps.rcPaint,bg); DeleteObject(bg);
         DrawIconEx(dc,px(16,dpi),px(12,dpi),tray.hIcon,px(58,dpi),px(58,dpi),0,nullptr,DI_NORMAL);
         text(dc,dpi,82,16,21,700,RGB(26,36,54),L"BloodSnap");
-        text(dc,dpi,82,46,13,400,RGB(80,95,117),L"快捷操作    /    Windows 预览版");
-        text(dc,dpi,22,355,13,400,RGB(73,91,116),tray.hWnd ? L"关闭窗口后仍在托盘运行，右键托盘图标可退出。" : L"托盘不可用，关闭窗口将退出。");
+        text(dc,dpi,82,46,13,400,RGB(80,95,117),L"Windows · 快捷操作");
+        text(dc,dpi,22,515,13,400,RGB(73,91,116),tray.hWnd ? L"关闭窗口后仍在托盘运行，右键托盘图标可退出。" : L"托盘不可用，关闭窗口将退出。");
         EndPaint(window,&ps);return 0;
     }
     case WM_DRAWITEM: {
         auto &item=*reinterpret_cast<DRAWITEMSTRUCT*>(lp); HDC dc=item.hDC; RECT r=item.rcItem;
-        if(item.CtlID<Region || item.CtlID>ClosePins) break;
+        if(item.CtlID<Region || item.CtlID>Shelf) break;
         auto &c=commands[item.CtlID-Region]; UINT dpi=GetDpiForWindow(window);
         bool primary=c.action==Region;
         HBRUSH fill=CreateSolidBrush(primary?RGB(15,106,223):RGB(255,255,255));
@@ -281,7 +312,7 @@ LRESULT CALLBACK homeProc(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
         return TRUE;
     }
     case WM_HOTKEY: invoke(int(wp));return 0;
-    case WM_COMMAND: if(LOWORD(wp)==IDCANCEL) SendMessageW(window,WM_CLOSE,0,0); else if(LOWORD(wp)>=Region && LOWORD(wp)<=Quit) invoke(LOWORD(wp)); return 0;
+    case WM_COMMAND: if(LOWORD(wp)==IDCANCEL) SendMessageW(window,WM_CLOSE,0,0); else if(LOWORD(wp)>=Region && LOWORD(wp)<=Settings) invoke(LOWORD(wp)); return 0;
     case WM_TIMER: if(wp==1) startCapture();return 0;
     case trayMessage:
         if(lp==WM_LBUTTONUP) invoke(Open);
@@ -300,14 +331,17 @@ LRESULT CALLBACK homeProc(HWND window,UINT msg,WPARAM wp,LPARAM lp) {
 bool deliver(HWND owner,HBITMAP cropped,int action) {
     if(!cropped) return false;
     switch(action) {
-    case 1:return copyToClipboard(cropped);
+    case 1:if(!copyToClipboard(cropped)) return false;
+        rememberImage(cropped); return true;
     case 2:return save(owner,cropped);
     case 3:return pin(cropped);
-    case 4:showOcr(home,cropped);return true;
+    case 4:case 5:showOcr(home,cropped,action==5);return true;
     default:return false;
     }
 }
 
+bool saveImage(HWND owner,HBITMAP bitmap) { return save(owner,bitmap); }
+bool restoreImage(HBITMAP bitmap,bool asPin) { return asPin ? pin(bitmap) : copyToClipboard(bitmap); }
 static int selfTest() {
     wchar_t dir[MAX_PATH],file[MAX_PATH];
     DWORD len=GetTempPathW(MAX_PATH,dir);
@@ -343,7 +377,7 @@ static int runApp(HINSTANCE app,LPWSTR args) {
     if(!RegisterClassW(&wc)) return 5;
     taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
     UINT dpi=GetDpiForSystem(); DWORD style=WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN;
-    RECT r{0,0,px(450,dpi),px(395,dpi)}; AdjustWindowRectExForDpi(&r,style,FALSE,0,dpi);
+    RECT r{0,0,px(450,dpi),px(550,dpi)}; AdjustWindowRectExForDpi(&r,style,FALSE,0,dpi);
     if(!CreateWindowW(mainClass,L"BloodSnap",style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,app,nullptr)) return 6;
     installTray(); showHome();
     MSG message{};
@@ -367,7 +401,10 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,LPWSTR args,int) {
         static_assert(sizeof(setDpi)==sizeof(raw));
         std::memcpy(&setDpi,&raw,sizeof setDpi);
         if (setDpi) setDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        return runApp(app,args);
+        HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        int result=runApp(app,args);
+        if(SUCCEEDED(hr)) CoUninitialize();
+        return result;
     } catch (const std::exception& e) {
         wchar_t message[512]; swprintf_s(message,L"BloodSnap 启动失败：%hs",e.what());
         MessageBoxW(nullptr,message,L"BloodSnap",MB_ICONERROR|MB_OK); return 1;

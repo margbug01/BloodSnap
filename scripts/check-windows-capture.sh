@@ -1,24 +1,31 @@
-#!/bin/sh
-set -eu
+#!/bin/bash
+set -euo pipefail
 cd "$(dirname "$0")/.."
-: "${CXX:=x86_64-w64-mingw32-g++}"
-if ! command -v "$CXX" >/dev/null 2>&1; then echo "BLOCKED: $CXX is not installed" >&2; exit 2; fi
-work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-win-capture.XXXXXX")
+if [[ $OSTYPE == msys* ]]; then : "${CXX:=g++}"; else : "${CXX:=x86_64-w64-mingw32-g++}"; fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-media.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-for source in win/capture.cpp win/longshot.cpp win/recording.cpp; do
-  object="$work/$(basename "$source" .cpp).o"
-  "$CXX" -std=c++17 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -c "$source" -Iwin -o "$object"
-done
-if command -v x86_64-w64-mingw32-windres >/dev/null 2>&1; then
-  python3 - "$work/BloodSnap.ico" <<'PY'
-import struct,sys
-png=open('Resources/Icon.png','rb').read()
-open(sys.argv[1],'wb').write(struct.pack('<HHH',0,1,1)+struct.pack('<BBBBHHII',0,0,0,0,1,32,len(png),22)+png)
+"$CXX" -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
+  scripts/test-windows-media.cpp win/capture.cpp win/longshot.cpp win/recording.cpp \
+  -lgdiplus -lgdi32 -lole32 -lmfplat -lmfreadwrite -lmfuuid -o "$work/test.exe"
+if [[ $OSTYPE == msys* ]]; then
+    cd "$work"
+    ./test.exe
+    if command -v ffmpeg >/dev/null; then
+        python3 - <<'PY'
+import subprocess
+for path in ['test.gif','test.mp4']:
+    pixels=subprocess.check_output(['ffmpeg','-loglevel','error','-i',path,'-fps_mode','passthrough','-pix_fmt','rgb24','-f','rawvideo','-'])
+    stride=320*192*3
+    assert len(pixels)==10*stride, (path,len(pixels)/stride)
+    assert pixels[0]>200 and pixels[stride-1]>200, (path,pixels[:3],pixels[stride-3:stride])
+    assert pixels[9*stride+1]>120
+    print('PASS',path,'10 frames, upright, changing colors')
+from array import array
+pcm=array('h',subprocess.check_output(['ffmpeg','-loglevel','error','-i','test.mp4','-map','0:a','-f','s16le','-']))
+assert 90000<len(pcm)<108000 and max(pcm)>2000 and min(pcm)<-2000
+print('PASS AAC stereo synthetic audio',len(pcm)//2,'frames')
 PY
-  x86_64-w64-mingw32-windres -Iwin -I"$work" win/BloodSnap.rc -O coff -o "$work/resource.o"
-  "$CXX" -std=c++17 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -municode -mwindows \
-    win/main.cpp win/editor.cpp win/ocr.cpp win/capture.cpp win/longshot.cpp win/recording.cpp \
-    "$work/resource.o" -lgdiplus -lruntimeobject -ldwmapi -lgdi32 -lmsimg32 -lcomdlg32 \
-    -lole32 -lshlwapi -lmfplat -lmfreadwrite -lmfuuid -o "$work/BloodSnap.exe"
+    fi
+else
+    echo 'PASS Windows media test compiled (runtime requires Windows)'
 fi
-echo "PASS: Windows capture, longshot, and Media Foundation modules compile"
