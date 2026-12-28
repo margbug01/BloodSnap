@@ -1,18 +1,48 @@
 // Included in BloodSnapOverlayView. Both save and preview render from the same annotated crop.
 - (void)positionPills {
-    CGFloat x=NSMaxX(_selectionRect)+10, y=NSMinY(_selectionRect)+2;
-    if (x+28>NSWidth(self.bounds)-6) {
-        x=NSMinX(_selectionRect)-38;
-        if (x<8) { x=MIN(NSMaxX(_selectionRect)-40,NSWidth(self.bounds)-36); y+=10; }
+    const CGFloat gap=12;
+    NSSize size=_pills.frame.size;
+    NSRect safe=NSInsetRect(self.bounds,6,6);
+    CGFloat x=NSMaxX(_selectionRect)+gap, y=NSMinY(_selectionRect);
+    if (x+size.width>NSMaxX(safe)) {
+        x=NSMinX(_selectionRect)-gap-size.width;
+        if (x<NSMinX(safe)) {
+            x=NSMaxX(_selectionRect)-gap-size.width;
+            y+=gap;
+        }
     }
-    NSRect r=NSMakeRect(round(MAX(6,x)),round(MAX(6,MIN(y,NSHeight(self.bounds)-88))),28,82);
-    for (NSView *bar in @[_toolbarView,_subbar]) {
-        if (bar.hidden || !NSIntersectsRect(NSInsetRect(bar.frame,-8,-8),r)) continue;
-        CGFloat above=NSMinY(bar.frame)-90, below=NSMaxY(bar.frame)+8;
-        r.origin.y=above>=6 && (below+88>NSHeight(self.bounds) || fabs(above-y)<fabs(below-y)) ? above : below;
+    x=round(MAX(NSMinX(safe),MIN(x,NSMaxX(safe)-size.width)));
+    y=round(MAX(NSMinY(safe),MIN(y,NSMaxY(safe)-size.height)));
+    NSRect r=NSMakeRect(x,y,size.width,size.height);
+    NSRect bars=_toolbarView.frame;
+    if (!_subbar.hidden) bars=NSUnionRect(bars,_subbar.frame);
+    bars=NSInsetRect(bars,-8,-8);
+    if (NSIntersectsRect(bars,r)) {
+        CGFloat above=NSMinY(bars)-size.height, below=NSMaxY(bars);
+        BOOL fitsAbove=above>=NSMinY(safe), fitsBelow=below+size.height<=NSMaxY(safe);
+        if (fitsAbove || fitsBelow) {
+            r.origin.y=fitsAbove && (!fitsBelow || fabs(above-y)<fabs(below-y)) ? above : below;
+        }
     }
     _pills.frame=r;
     _effects.pillFrame=r;
+
+    // The toolbar flips above a selection near the bottom edge. Keep the
+    // coordinates readable there and beside the left-hand button column.
+    if (_dimHudView.hidden || _toolbarView.hidden) return;
+    NSRect badge=_dimHudView.frame;
+    if (NSIntersectsRect(badge,bars)) {
+        CGFloat above=NSMinY(bars)-NSHeight(badge);
+        CGFloat below=NSMaxY(bars);
+        CGFloat inside=NSMinY(_selectionRect)+8;
+        if (inside>=below && inside+NSHeight(badge)<=NSMaxY(safe)) badge.origin.y=inside;
+        else badge.origin.y=above>=NSMinY(safe) ? above : below;
+    }
+    if (NSIntersectsRect(badge,NSInsetRect(r,-4,-4))) {
+        CGFloat left=NSMinX(r)-NSWidth(badge)-8;
+        badge.origin.x=left>=NSMinX(safe) ? left : NSMaxX(r)+8;
+    }
+    [_dimHudView setFrameOrigin:badge.origin];
 }
 
 - (void)captureWindowAt:(NSPoint)point pin:(BOOL)pin {
@@ -47,7 +77,7 @@
 - (void)usePill:(NSInteger)slot delta:(CGFloat)delta modifiers:(NSEventModifierFlags)mods {
     if (!_hasSelection) return;
     [self finishText:YES];
-    if (slot==2 && _pinCompletion) { [self bloodsnapShowBackdrop]; return; }
+    if (slot==2 && _pinCompletion) return;
     if (slot==2) {
         [_effects dismiss];
         NSPoint center=NSMakePoint(NSMidX(_selectionRect),NSMidY(_selectionRect));
@@ -96,6 +126,7 @@
 }
 
 - (void)refreshEffectsPreview {
+    [_pills setActiveSlot:_effects.panel ? bloodsnap_effect_slot(_effects.panel.kind) : 0];
     if (!_effects.active || !_hasSelection || !_backdropImage || !_effects.panel) {
         [_effectsPreview removeFromSuperlayer];
         _effectsPreview = nil;

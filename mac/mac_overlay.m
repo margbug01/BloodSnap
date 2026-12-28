@@ -12,12 +12,10 @@
  *     * _annotationsView: lazy transparent NSView invalidated only via
  *       setNeedsDisplayInRect: on annotation edits (never on mouseMoved:)
  *     * _snapBorderLayer / _selectionBorderLayer (CAShapeLayer) + 8 handle CALayers
- *     * _dimHudView: lightweight pill moved via frame only, text updated on size change
+ *     * _dimHudView: cached display-local crop coordinates and size in pixels
  *     * _magnifierView: 150x156pt GPU loupe (15x7 CGImageCreateWithImageInRect +
  *       pre-baked grid CAShapeLayer + crosshair + 2 CATextLayers + O(1) 1x1 pixel sampler)
- *     * _toolbarView: MSnip-aligned Carbon Dark Porcelain bottom toolbar with crisp
- *       SF Symbols, blue Copy CTA ("复制"/"複製"/"Copy"), and floating dark translucent
- *       hover tooltip pill (zh-Hans / zh-Hant / en).
+ *     * _toolbarView: floating icon strip with localized hover tips
  * - Crops only _selectionRect via CGImageCreateWithImageInRect on confirm, preserves
  *   real Display P3 / sRGB color_space tag, and immediately releases all media + calls
  *   bloodsnap_mac_reclaim_memory().
@@ -29,7 +27,6 @@
  */
 #include "bridge.h"
 #import "overlay_pills.h"
-#import "overlay_confirm.h"
 
 #import <Accelerate/Accelerate.h>
 #import <AppKit/AppKit.h>
@@ -344,43 +341,6 @@ static bool bloodsnap_overlay_cgimage_to_straight_rgba(
 
     *out_buf = buf;
     return true;
-}
-
-/* Cached vector SF Symbol NSImage lookup (zero repeated CoreSVG / CGBitmapContext churn). */
-static NSImage *bloodsnap_cached_sf_symbol(
-    NSString *symbolName,
-    CGFloat pointSize,
-    NSFontWeight weight,
-    NSColor *tintColor
-) {
-    if (symbolName.length == 0) return nil;
-    static NSMutableDictionary<NSString *, NSImage *> *sCache = nil;
-    if (sCache == nil) {
-        sCache = [NSMutableDictionary dictionaryWithCapacity:48];
-    }
-    CGFloat r = 1.0, g = 1.0, b = 1.0, a = 1.0;
-    NSColor *dev = [tintColor colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]];
-    if (dev != nil) {
-        [dev getRed:&r green:&g blue:&b alpha:&a];
-    }
-    NSString *key = [NSString stringWithFormat:@"%@|%.1f|%.2f|%02X%02X%02X%02X",
-                     symbolName, (double)pointSize, (double)weight,
-                     (unsigned)llround(r * 255.0), (unsigned)llround(g * 255.0),
-                     (unsigned)llround(b * 255.0), (unsigned)llround(a * 255.0)];
-    NSImage *cached = sCache[key];
-    if (cached != nil) return cached;
-
-    NSImage *base = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:nil];
-    if (base == nil) return nil;
-    NSImageSymbolConfiguration *sizeCfg = [NSImageSymbolConfiguration configurationWithPointSize:pointSize weight:weight];
-    NSImageSymbolConfiguration *colCfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:(tintColor ?: [NSColor whiteColor])];
-    NSImageSymbolConfiguration *combined = [sizeCfg configurationByApplyingConfiguration:colCfg];
-    NSImage *configured = [base imageWithSymbolConfiguration:combined] ?: base;
-    if (sCache.count > 96) {
-        [sCache removeAllObjects];
-    }
-    sCache[key] = configured;
-    return configured;
 }
 
 static NSAttributedString *bloodsnap_make_attr_str(NSString *text, NSFont *font, NSColor *color) {
@@ -817,11 +777,10 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
     NSAttributedString *_attrText;
     NSSize _textSize;
     CGFloat _scale;
-    long _lastW;
-    long _lastH;
+    CGRect _lastCrop;
 }
 - (instancetype)initWithScale:(CGFloat)scale;
-- (void)updateWidthPx:(long)pw heightPx:(long)ph forSelection:(NSRect)selRect inBounds:(NSRect)bounds;
+- (void)updateCrop:(CGRect)crop forSelection:(NSRect)selRect inBounds:(NSRect)bounds;
 @end
 
 @implementation BloodSnapOverlayDimHudView
@@ -830,9 +789,8 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
     self = [super initWithFrame:NSMakeRect(0, 0, 72, 22)];
     if (self != nil) {
         _scale = (scale >= 1.0) ? scale : 1.0;
-        _lastW = -1;
-        _lastH = -1;
-        _font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+        _lastCrop = CGRectNull;
+        _font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
 
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
@@ -851,14 +809,7 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
     if (ctx == NULL) return;
     NSRect b = self.bounds;
-    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:6.0 yRadius:6.0];
-    [bloodsnap_hex_nscolor(0x14171Cu, 0.90) setFill];
-    [bg fill];
-    CGFloat inset = 0.5 / _scale;
-    NSBezierPath *bd = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, inset, inset) xRadius:5.5 yRadius:5.5];
-    bd.lineWidth = 1.0 / _scale;
-    [bloodsnap_hex_nscolor(0xFFFFFFu, 0.16) setStroke];
-    [bd stroke];
+    bloodsnap_fx_round(ctx,b,NSHeight(b)/2,bloodsnap_hex_nscolor(0x1A1A1D, .72),0);
 
     if (_attrText != nil) {
         CGFloat tx = (b.size.width - _textSize.width) * 0.5;
@@ -867,26 +818,19 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
     }
 }
 
-- (void)updateWidthPx:(long)pw heightPx:(long)ph forSelection:(NSRect)selRect inBounds:(NSRect)bounds {
-    CGFloat hudW = self.frame.size.width;
-    CGFloat hudH = self.frame.size.height;
-    BOOL textChanged = NO;
-    if (pw != _lastW || ph != _lastH) {
-        _lastW = pw;
-        _lastH = ph;
-        NSString *txt = [NSString stringWithFormat:@"%ld × %ld", pw, ph];
+- (void)updateCrop:(CGRect)crop forSelection:(NSRect)selRect inBounds:(NSRect)bounds {
+    BOOL textChanged = !CGRectEqualToRect(crop,_lastCrop);
+    if (textChanged) {
+        _lastCrop = crop;
+        NSString *txt = [NSString stringWithFormat:@"%.0f,%.0f  %.0f × %.0f  px",
+            crop.origin.x,crop.origin.y,crop.size.width,crop.size.height];
         _attrText = bloodsnap_make_attr_str(txt, _font, [NSColor whiteColor]);
         _textSize = [_attrText size];
-        hudW = ceil(_textSize.width) + 14.0;
-        hudH = ceil(_textSize.height) + 6.0;
-        if (hudH < 22.0) hudH = 22.0;
-        textChanged = YES;
     }
-    CGFloat hx = NSMinX(selRect);
-    CGFloat hy = NSMinY(selRect) - hudH - 6.0;
-    if (hy < 6.0) hy = NSMinY(selRect) + 6.0;
-    if (hx + hudW > bounds.size.width - 6.0) hx = bounds.size.width - hudW - 6.0;
-    if (hx < 6.0) hx = 6.0;
+    CGFloat hudW = ceil(_textSize.width)+22, hudH = 28;
+    CGFloat hx = MAX(6,MIN(NSMinX(selRect),NSMaxX(bounds)-hudW-6));
+    CGFloat hy = NSMinY(selRect)-hudH-7;
+    if (hy < 6) hy = NSMinY(selRect)+8;
     self.frame = NSMakeRect(floor(hx), floor(hy), hudW, hudH);
     if (textChanged) {
         [self setNeedsDisplay:YES];
@@ -1317,7 +1261,9 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
 
 @end
 
-/* ---- MSnip-Aligned Carbon Dark Porcelain Screenshot Bottom Toolbar (Crisp @1x & @2x Vector Draw) ---- */
+/* ---- Floating annotation and capture toolbar ---- */
+static const CGFloat kToolbarGripWidth = 20;
+static const CGFloat kToolbarRadius = 8;
 
 typedef struct {
     int action_id;
@@ -1329,8 +1275,6 @@ typedef struct {
 } bloodsnap_toolbar_spec_t;
 
 static const bloodsnap_toolbar_spec_t kBloodSnapToolbarSpecs[] = {
-    { BLOODSNAP_BAR_UNDO,         NO, "arrow.uturn.backward",   "撤销 (⌘Z)",                      "還原 (⌘Z)",                       "Undo (⌘Z)" },
-    { BLOODSNAP_BAR_REDO, YES, "arrow.uturn.forward", "重做 (⌘⇧Z)", "重做 (⌘⇧Z)", "Redo (⌘⇧Z)" },
     { BLOODSNAP_BAR_TOOL_RECT, NO, "rectangle", "矩形 (R) / 椭圆 (⇧R) / 聚光灯", "矩形 (R) / 橢圓 (⇧R) / 聚光燈", "Rectangle (R) / Ellipse (⇧R) / Spotlight" },
     { BLOODSNAP_BAR_TOOL_PEN, NO, "pencil", "画笔 (D) / 荧光笔 (⇧D) / 直线 (4)", "畫筆 (D) / 螢光筆 (⇧D) / 直線 (4)", "Pen (D) / Highlighter (⇧D) / Line (4)" },
     { BLOODSNAP_BAR_TOOL_ARROW,   NO,  "arrow.up.right",         "箭头指示 (3 / A)",               "箭頭指示 (3 / A)",                "Arrow (3 / A)" },
@@ -1338,16 +1282,18 @@ static const bloodsnap_toolbar_spec_t kBloodSnapToolbarSpecs[] = {
     { BLOODSNAP_BAR_TOOL_COUNTER, NO, "1.circle", "步骤序号 (7 / N) · 拖出箭头", "步驟序號 (7 / N) · 拖出箭頭", "Steps (7 / N) · Drag for arrow" },
     { BLOODSNAP_BAR_TOOL_MOSAIC, NO, "checkerboard.rectangle", "马赛克 (M) / 毛玻璃 (⇧M)", "馬賽克 (M) / 毛玻璃 (⇧M)", "Mosaic (M) / Blur (⇧M)" },
     { BloodSnapOverlayToolEraser, YES, "eraser", "橡皮擦 (E)", "橡皮擦 (E)", "Eraser (E)" },
+    { BLOODSNAP_BAR_UNDO,         NO, "arrow.uturn.backward",   "撤销 (⌘Z)",                      "還原 (⌘Z)",                       "Undo (⌘Z)" },
+    { BLOODSNAP_BAR_REDO, YES, "arrow.uturn.forward", "重做 (⌘⇧Z)", "重做 (⌘⇧Z)", "Redo (⌘⇧Z)" },
     { BLOODSNAP_BAR_LONGSHOT, NO, "bloodsnap.longshot", "滚动长截图", "捲動長截圖", "Scrolling capture" },
     { BLOODSNAP_BAR_RECORD, NO, "video", "选区录屏（⌥ 点击录制 GIF）", "選區錄影（⌥ 點擊錄製 GIF）", "Record selection (⌥ click for GIF)" },
     { BLOODSNAP_BAR_OCR, NO, "text.viewfinder", "提取文字 (T)", "擷取文字 (T)", "Extract text (T)" },
     { BLOODSNAP_BAR_FORMULA, NO, "function", "识别公式文本 (⇧T)", "辨識公式文字 (⇧T)", "Read formula text (⇧T)" },
     { BLOODSNAP_BAR_TRANSLATE, YES, "character.bubble", "原位翻译 (Y) · 双栏 (⌥Y)", "原位翻譯 (Y) · 雙欄 (⌥Y)", "Translate in place (Y) · Compare (⌥Y)" },
     { BLOODSNAP_BAR_PIN,          NO,  "pin",                    "贴到桌面 (P)",                   "貼到桌面 (P)",                    "Pin to desktop (P)" },
-    { BLOODSNAP_BAR_SAVE, NO, "square.and.arrow.down", "保存到默认目录 (S)", "儲存至預設目錄 (S)", "Save to default folder (S)" },
-    { BLOODSNAP_BAR_SAVE_AS, NO, "chevron.down", "选择目录或另存为… (⌘S)", "選擇目錄或另存為… (⌘S)", "Choose folder or save as… (⌘S)" },
+    { BLOODSNAP_BAR_SAVE, NO, "arrow.down.to.line", "保存到默认目录 (S)", "儲存至預設目錄 (S)", "Save to default folder (S)" },
     { BLOODSNAP_BAR_CANCEL,       NO,  "xmark",                  "直接退出截图 (Esc / Q)",         "直接退出截圖 (Esc / Q)",          "Exit capture (Esc / Q)" },
-    { BLOODSNAP_BAR_COPY,         NO,  "checkmark",              "复制到剪贴板 (↩ / ⌘C / 双击选区)", "複製到剪貼簿 (↩ / ⌘C / 按兩下選區)", "Copy to clipboard (↩ / ⌘C / double-click)" },
+    { BLOODSNAP_BAR_COPY,         NO,  "square.on.square",              "复制到剪贴板 (↩ / ⌘C / 双击选区)", "複製到剪貼簿 (↩ / ⌘C / 按兩下選區)", "Copy to clipboard (↩ / ⌘C / double-click)" },
+    { BLOODSNAP_BAR_SAVE_AS, NO, "ellipsis", "选择目录或另存为… (⌘S)", "選擇目錄或另存為… (⌘S)", "Choose folder or save as… (⌘S)" },
 };
 
 enum { BLOODSNAP_TOOLBAR_ITEM_COUNT = (int)(sizeof(kBloodSnapToolbarSpecs) / sizeof(kBloodSnapToolbarSpecs[0])) };
@@ -1375,13 +1321,10 @@ static BOOL bloodsnap_grouped(int aid) {
 @end
 
 @implementation BloodSnapOverlayBarSurface
-- (BOOL)darkSurface {
-    return [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
-}
+- (BOOL)darkSurface { return YES; }
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirtyRect {
-    CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
-    bloodsnap_fx_bar_radius(ctx,self.bounds,self.darkSurface,self.bounds.size.height==32 ? 8 : 8.5);
+    bloodsnap_fx_round(NSGraphicsContext.currentContext.CGContext,self.bounds,kToolbarRadius,bloodsnap_fx_color(0x19191C),0);
 }
 @end
 
@@ -1393,8 +1336,7 @@ static BOOL bloodsnap_grouped(int aid) {
     BOOL _canUndo;
     NSInteger _counterBadge;
     BOOL _editingPin;
-    NSAttributedString *_copyAttr;
-    NSSize _copyTextSz;
+    CGFloat _layoutWidth;
     bloodsnap_toolbar_slot_t _slots[BLOODSNAP_TOOLBAR_ITEM_COUNT];
 }
 - (instancetype)initWithLang:(BloodSnapOverlayLang)lang scale:(CGFloat)scale;
@@ -1412,26 +1354,34 @@ static BOOL bloodsnap_grouped(int aid) {
 
 @implementation BloodSnapOverlayToolbarView
 
-- (NSString *)copyButtonLabel {
-    switch (_lang) {
-        case BloodSnapLangZhHant: return @"複製";
-        case BloodSnapLangEn:     return @"Copy";
-        case BloodSnapLangZhHans:
-        default:             return @"复制";
+// Use the same slots for painting, tooltips and clicks. History never moves the other tools.
+- (void)layoutButtonsForWidth:(CGFloat)width {
+    _layoutWidth = width;
+    CGFloat x = kToolbarGripWidth, y = 4, right = 0;
+    for (int i=0; i<BLOODSNAP_TOOLBAR_ITEM_COUNT; i++) {
+        int aid = kBloodSnapToolbarSpecs[i].action_id;
+        _slots[i] = (bloodsnap_toolbar_slot_t){aid,NSZeroRect};
+        if (_editingPin && aid!=BLOODSNAP_BAR_CANCEL && aid!=BLOODSNAP_BAR_COPY &&
+            aid!=BLOODSNAP_BAR_UNDO && aid!=BLOODSNAP_BAR_REDO && aid>BloodSnapOverlayToolEraser) continue;
+        CGFloat w = bloodsnap_grouped(aid) ? 44 : 32;
+        if (x+w+4 > width && x>kToolbarGripWidth) {
+            x = kToolbarGripWidth;
+            y += 34;
+        }
+        _slots[i].frame = NSMakeRect(x,y,w,32);
+        right = MAX(right,x+w);
+        x += w + (kBloodSnapToolbarSpecs[i].divider_after ? 9 : 0);
     }
+    [self setFrameSize:NSMakeSize(right+4,y+36)];
+    CGPathRef shadow = CGPathCreateWithRoundedRect(self.bounds,kToolbarRadius,kToolbarRadius,NULL);
+    self.layer.shadowPath = shadow;
+    CGPathRelease(shadow);
+    self.needsDisplay = YES;
 }
 
 - (void)configureForPin {
-    _editingPin=YES;
-    _copyAttr=bloodsnap_make_attr_str(_lang==BloodSnapLangEn?@"Done":@"完成",[NSFont systemFontOfSize:12 weight:NSFontWeightMedium],NSColor.whiteColor);
-    CGFloat shift=NSMinX([self buttonRectForAction:BLOODSNAP_BAR_CANCEL])-NSMinX([self buttonRectForAction:BLOODSNAP_BAR_LONGSHOT]);
-    for (int i=0;i<BLOODSNAP_TOOLBAR_ITEM_COUNT;i++) {
-        int action=_slots[i].action_id;
-        if (action==BLOODSNAP_BAR_CANCEL || action==BLOODSNAP_BAR_COPY) _slots[i].frame.origin.x-=shift;
-        else if (action==BLOODSNAP_BAR_LONGSHOT || action==BLOODSNAP_BAR_RECORD || action==BLOODSNAP_BAR_OCR || action==BLOODSNAP_BAR_FORMULA || action==BLOODSNAP_BAR_TRANSLATE || action==BLOODSNAP_BAR_PIN || action==BLOODSNAP_BAR_SAVE || action==BLOODSNAP_BAR_SAVE_AS) _slots[i].frame=NSZeroRect;
-    }
-    [self setFrameSize:NSMakeSize(NSWidth(self.frame)-shift,NSHeight(self.frame))];
-    [self updateHistoryButtons];
+    _editingPin = YES;
+    [self layoutButtonsForWidth:_layoutWidth];
 }
 
 - (NSString *)tooltipForAction:(int)actionId {
@@ -1460,40 +1410,6 @@ static BOOL bloodsnap_grouped(int aid) {
         _hoveredAction = BLOODSNAP_BAR_NONE;
         _canUndo = NO;
         _counterBadge = 1;
-        memset(_slots, 0, sizeof(_slots));
-
-        const CGFloat barH = 34.0;
-        const CGFloat btnH = 26.0;
-        const CGFloat iconBtnW = 27.0;
-        const CGFloat padX = 4.0;
-        const CGFloat padY = (barH - btnH) * 0.5;
-        const CGFloat gap = 2.0;
-        const CGFloat divAdvance = 9.0;
-
-        NSFont *copyFont = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
-        _copyAttr = bloodsnap_make_attr_str([self copyButtonLabel], copyFont, [NSColor whiteColor]);
-        _copyTextSz = [_copyAttr size];
-        NSImage *chk = bloodsnap_cached_sf_symbol(@"checkmark", 10.5, NSFontWeightSemibold, [NSColor whiteColor]);
-        CGFloat checkW = (chk != nil && chk.size.width > 1.0) ? fmin(13.0, ceil(chk.size.width)) : 11.0;
-        CGFloat copyContentW = checkW + 4.0 + ceil(_copyTextSz.width);
-        CGFloat copyBtnW = _lang == BloodSnapLangEn ? fmax(62.0, copyContentW + 20.0) : 62;
-
-        CGFloat x = 16;
-        for (int i = 0; i < BLOODSNAP_TOOLBAR_ITEM_COUNT; i++) {
-            BOOL isCopy = (kBloodSnapToolbarSpecs[i].action_id == BLOODSNAP_BAR_COPY);
-            CGFloat w = isCopy ? copyBtnW : bloodsnap_grouped(kBloodSnapToolbarSpecs[i].action_id) ? 36 : iconBtnW;
-            _slots[i].action_id = kBloodSnapToolbarSpecs[i].action_id;
-            if (_slots[i].action_id==BLOODSNAP_BAR_SAVE) w=24;
-            if (_slots[i].action_id==BLOODSNAP_BAR_SAVE_AS) w=13;
-            if (isCopy) x+=2;
-            _slots[i].frame = NSMakeRect(x,padY+(isCopy?.5:0),w,btnH-(isCopy?1:0));
-            x += w;
-            if (i + 1 < BLOODSNAP_TOOLBAR_ITEM_COUNT && _slots[i].action_id!=BLOODSNAP_BAR_SAVE) {
-                x += kBloodSnapToolbarSpecs[i].divider_after ? divAdvance : gap;
-            }
-        }
-        CGFloat totalW = ceil(x + padX);
-        self.frame = NSMakeRect(0.0, 0.0, totalW, barH);
 
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
@@ -1503,10 +1419,10 @@ static BOOL bloodsnap_grouped(int aid) {
         self.layer.masksToBounds = NO;
         self.layer.contentsScale = _scale;
         self.layer.shadowColor = bloodsnap_srgb_cgcolor(0.0, 0.0, 0.0, 1.0);
-        self.layer.shadowOpacity = 0.46f;
+        self.layer.shadowOpacity = 0.28f;
         self.layer.shadowRadius = 11.0;
         self.layer.shadowOffset = CGSizeMake(0.0, 4.0);
-        [self updateHistoryButtons];
+        [self layoutButtonsForWidth:CGFLOAT_MAX];
     }
     return self;
 }
@@ -1524,83 +1440,55 @@ static BOOL bloodsnap_grouped(int aid) {
     NSRect b = self.bounds;
     [super drawRect:dirtyRect];
 
-    BOOL dark=self.darkSurface;
-    CGContextSetFillColorWithColor(ctx,[bloodsnap_fx_color(dark?0x7a8699:0x798395) colorWithAlphaComponent:.55].CGColor);
-    for (int x=8;x<=13;x+=5) for (int y=13;y<=22;y+=(y==13?4:5)) CGContextFillEllipseInRect(ctx,CGRectMake(x-1,y-1,2,2));
-    NSColor *iconNormalColor = bloodsnap_fx_color(dark?0xf2f5fa:0x141923);
-    NSColor *secondary = bloodsnap_fx_color(dark?0xa3afc2:0x515b6d);
-    NSColor *iconActiveColor = bloodsnap_fx_color(dark?0x4a96ff:0x0c6ef3);
-
-    for (int i = 0; i < BLOODSNAP_TOOLBAR_ITEM_COUNT; i++) {
-        if (i<2 && !_canUndo && !_canRedo) continue;
+    CGContextSetFillColorWithColor(ctx,bloodsnap_fx_color(0x505056).CGColor);
+    for (int dx=-2;dx<=2;dx+=4) for (int dy=-5;dy<=5;dy+=5) {
+        CGContextFillEllipseInRect(ctx,CGRectMake(kToolbarGripWidth/2+dx-1,NSMidY(b)+dy-1,2,2));
+    }
+    NSColor *ink = bloodsnap_fx_color(0xF6F6F8);
+    NSColor *secondary = bloodsnap_fx_color(0x929298);
+    for (int i=0;i<BLOODSNAP_TOOLBAR_ITEM_COUNT;i++) {
         int aid = _slots[i].action_id;
-        NSRect bf = _slots[i].frame;
-        if (NSIsEmptyRect(bf)) continue;
-        BOOL isHovered = (_hoveredAction == aid);
-
-        if (aid == BLOODSNAP_BAR_COPY) {
-            bloodsnap_draw_copy_button(ctx,bf,dark,isHovered,_copyAttr,_scale);
-        } else {
-            BOOL isActive = bloodsnap_group(_activeTool)==aid;
-            BOOL disabled = (aid==BLOODSNAP_BAR_UNDO && !_canUndo) || (aid==BLOODSNAP_BAR_REDO && !_canRedo);
-            BOOL showHover = isHovered && !disabled;
-            CGFloat alpha = disabled ? .3 : .96;
-
-            if (isActive) {
-                bloodsnap_fx_round(ctx,bf,5.5,[bloodsnap_fx_color(dark?0x4790ff:0x0c6ef3) colorWithAlphaComponent:(dark?51:33)/255.],0);
-                bloodsnap_fx_round(ctx,NSInsetRect(bf,.5,.5),5,[iconActiveColor colorWithAlphaComponent:.35],1);
-            } else if (showHover) {
-                bloodsnap_fx_round(ctx,bf,5.5,[bloodsnap_fx_color(dark?0xffffff:0x0f1c38) colorWithAlphaComponent:(dark?23:17)/255.],0);
-            }
-
-            NSString *symName = [NSString stringWithUTF8String:kBloodSnapToolbarSpecs[i].symbol_name];
-            if (aid == BLOODSNAP_BAR_TOOL_COUNTER) {
-                NSString *dyn = [NSString stringWithFormat:@"%ld.circle", (long)_counterBadge];
-                if ([NSImage imageWithSystemSymbolName:dyn accessibilityDescription:nil] != nil) {
-                    symName = dyn;
-                }
-            }
-            NSColor *col = isActive ? iconActiveColor : (aid==BLOODSNAP_BAR_CANCEL ? secondary : iconNormalColor);
-            if (_editingPin && aid==BLOODSNAP_BAR_CANCEL) col=bloodsnap_fx_color(dark?0xf65d61:0xdc2626);
-            if (bloodsnap_grouped(aid) || aid==BLOODSNAP_BAR_SAVE_AS) {
-                if (isActive) {
-                    if (_activeTool==BloodSnapOverlayToolEllipse) symName=@"circle";
-                    if (_activeTool==BloodSnapOverlayToolSpotlight) symName=@"light.max";
-                    if (_activeTool==BloodSnapOverlayToolBlur) symName=@"drop.circle";
-                    if (_activeTool==BloodSnapOverlayToolHighlight) symName=@"highlighter";
-                    if (_activeTool==BloodSnapOverlayToolLine) symName=@"line.diagonal";
-                }
-                CGFloat cx=aid==BLOODSNAP_BAR_SAVE_AS ? NSMidX(bf)-1 : NSMaxX(bf)-8, cy=NSMidY(bf)+.5;
-                CGContextSaveGState(ctx);
-                CGContextSetStrokeColorWithColor(ctx,[(isActive?iconActiveColor:secondary) colorWithAlphaComponent:isActive?.85:.65].CGColor);
-                CGContextSetLineWidth(ctx,1.2);
-                CGContextSetLineCap(ctx,kCGLineCapRound);
-                CGContextSetLineJoin(ctx,kCGLineJoinRound);
-                CGContextMoveToPoint(ctx,cx-2,cy-.9);
-                CGContextAddLineToPoint(ctx,cx,cy+1.2);
-                CGContextAddLineToPoint(ctx,cx+2,cy-.9);
-                CGContextStrokePath(ctx);
-                CGContextRestoreGState(ctx);
-                if (aid==BLOODSNAP_BAR_SAVE_AS) continue;
-                bf.size.width-=9;
-            }
-            CGFloat pt=14;
-            NSFontWeight weight=NSFontWeightMedium;
-            if ([symName isEqual:@"pencil"]) { pt=15; weight=NSFontWeightSemibold; }
-            else if (aid==BLOODSNAP_BAR_TOOL_ARROW) weight=NSFontWeightSemibold;
-            else if (aid==BloodSnapOverlayToolText) { pt=14.5; weight=NSFontWeightSemibold; }
-            else if (aid==BLOODSNAP_BAR_CANCEL) { pt=13.5; weight=NSFontWeightSemibold; }
-            else if (aid==BLOODSNAP_BAR_OCR || aid==BLOODSNAP_BAR_TOOL_COUNTER || [symName isEqual:@"function"] || [symName isEqual:@"character.bubble"]) pt=15;
-            else if (aid==BLOODSNAP_BAR_TOOL_MOSAIC || aid==BloodSnapOverlayToolEraser || aid==BLOODSNAP_BAR_PIN || aid==BLOODSNAP_BAR_SAVE) pt=14.5;
-            bloodsnap_draw_ink(ctx,symName,pt,weight,NSMakePoint(NSMidX(bf),NSMidY(bf)),[col colorWithAlphaComponent:alpha]);
+        NSRect button = _slots[i].frame;
+        if (NSIsEmptyRect(button)) continue;
+        BOOL active = bloodsnap_group(_activeTool)==aid;
+        BOOL disabled = [self disabledAction:aid];
+        if (active || (!disabled && _hoveredAction==aid)) {
+            bloodsnap_fx_round(ctx,NSInsetRect(button,1,1),6,bloodsnap_fx_color(active?0x1679EC:0x39393F),0);
         }
-
-        if (kBloodSnapToolbarSpecs[i].divider_after && i + 1 < BLOODSNAP_TOOLBAR_ITEM_COUNT) {
-            CGFloat dx = NSMaxX(bf)+4;
-            [[bloodsnap_fx_color(dark?0xffffff:0x141f33) colorWithAlphaComponent:(dark?26:28)/255.] setFill];
-            NSRectFillUsingOperation(NSMakeRect(dx, floor((b.size.height - 20.0) * 0.5), 1, 20.0), NSCompositingOperationSourceOver);
+        NSString *name = [NSString stringWithUTF8String:kBloodSnapToolbarSpecs[i].symbol_name];
+        if (_editingPin && aid==BLOODSNAP_BAR_COPY) name = @"checkmark";
+        if (aid==BLOODSNAP_BAR_TOOL_COUNTER) {
+            NSString *number = [NSString stringWithFormat:@"%ld.circle",(long)_counterBadge];
+            if ([NSImage imageWithSystemSymbolName:number accessibilityDescription:nil]) name = number;
+        }
+        if (active) {
+            switch (_activeTool) {
+                case BloodSnapOverlayToolEllipse: name = @"circle"; break;
+                case BloodSnapOverlayToolSpotlight: name = @"light.max"; break;
+                case BloodSnapOverlayToolBlur: name = @"drop.circle"; break;
+                case BloodSnapOverlayToolHighlight: name = @"highlighter"; break;
+                case BloodSnapOverlayToolLine: name = @"line.diagonal"; break;
+                default: break;
+            }
+        }
+        NSPoint center = NSMakePoint(NSMidX(button),NSMidY(button));
+        if (bloodsnap_grouped(aid)) {
+            center.x -= 6;
+            bloodsnap_draw_ink(ctx,@"chevron.down",8,NSFontWeightBold,
+                NSMakePoint(NSMaxX(button)-9,center.y),active?ink:secondary);
+        }
+        CGFloat size = aid==BLOODSNAP_BAR_CANCEL || aid==BLOODSNAP_BAR_SAVE_AS ? 14 : 16;
+        NSFontWeight weight = aid==BLOODSNAP_BAR_TOOL_ARROW || aid==BLOODSNAP_BAR_CANCEL ? NSFontWeightSemibold : NSFontWeightMedium;
+        bloodsnap_draw_ink(ctx,name,size,weight,center,disabled ? [ink colorWithAlphaComponent:.27] : ink);
+        if (kBloodSnapToolbarSpecs[i].divider_after && NSMaxX(button)+9<NSWidth(b)) {
+            CGContextSetFillColorWithColor(ctx,bloodsnap_fx_color(0x353539).CGColor);
+            CGContextFillRect(ctx,CGRectMake(NSMaxX(button)+4,center.y-8,1,16));
         }
     }
+}
+
+- (BOOL)disabledAction:(int)aid {
+    return (aid==BLOODSNAP_BAR_UNDO && !_canUndo) || (aid==BLOODSNAP_BAR_REDO && !_canRedo);
 }
 
 - (void)setActiveTool:(BloodSnapOverlayTool)tool {
@@ -1615,32 +1503,16 @@ static BOOL bloodsnap_grouped(int aid) {
     [self setNeedsDisplay:YES];
 }
 
-- (void)updateHistoryButtons {
-    BOOL visible = _canUndo || _canRedo;
-    CGFloat delta = (visible ? 81 : 16) - _slots[2].frame.origin.x;
-    if (delta != 0) {
-        NSRect bar = self.frame;
-        bar.origin.x = fmax(4,bar.origin.x-delta);
-        bar.size.width += delta;
-        self.frame = bar;
-        for (int i=2;i<BLOODSNAP_TOOLBAR_ITEM_COUNT;i++) _slots[i].frame.origin.x += delta;
-    }
-    CGPathRef shadow = CGPathCreateWithRoundedRect(self.bounds,8.5,8.5,NULL);
-    self.layer.shadowPath = shadow;
-    CGPathRelease(shadow);
-    [self setNeedsDisplay:YES];
-}
-
 - (void)setCanUndo:(BOOL)canUndo {
     if (_canUndo == canUndo) return;
     _canUndo = canUndo;
-    [self updateHistoryButtons];
+    self.needsDisplay = YES;
 }
 
 - (void)setCanRedo:(BOOL)canRedo {
     if (_canRedo == canRedo) return;
     _canRedo = canRedo;
-    [self updateHistoryButtons];
+    self.needsDisplay = YES;
 }
 
 - (void)setCounterNumber:(NSInteger)nextCounter {
@@ -1652,7 +1524,7 @@ static BOOL bloodsnap_grouped(int aid) {
 
 - (int)hitTestActionAtLocalPoint:(NSPoint)localPt outButtonRect:(NSRect *)outRect {
     for (int i = 0; i < BLOODSNAP_TOOLBAR_ITEM_COUNT; i++) {
-        if (i<2 && !_canUndo && !_canRedo) continue;
+        if ([self disabledAction:_slots[i].action_id]) continue;
         if (NSPointInRect(localPt, _slots[i].frame)) {
             if (outRect != NULL) *outRect = _slots[i].frame;
             return _slots[i].action_id;
@@ -1669,6 +1541,7 @@ static BOOL bloodsnap_grouped(int aid) {
 }
 
 - (void)positionForSelection:(NSRect)selRect inBounds:(NSRect)bounds {
+    if (_layoutWidth != NSWidth(bounds)-16) [self layoutButtonsForWidth:NSWidth(bounds)-16];
     CGFloat barW = self.frame.size.width;
     CGFloat barH = self.frame.size.height;
     CGFloat barX = NSMaxX(selRect) - barW;
@@ -1678,9 +1551,9 @@ static BOOL bloodsnap_grouped(int aid) {
     }
     if (barX < 8.0) barX = 8.0;
 
-    CGFloat barY = NSMaxY(selRect) + 8.0;
+    CGFloat barY = NSMaxY(selRect) + 12.0;
     if (barY + barH > bounds.size.height - 8.0) {
-        barY = NSMinY(selRect) - barH - 8.0;
+        barY = NSMinY(selRect) - barH - 12.0;
         if (barY < 8.0) {
             barY = bounds.size.height - barH - 8.0;
         }
@@ -1933,7 +1806,7 @@ static void bloodsnap_close_overlay_on_main(void) {
         [self.layer addSublayer:_effectDraftBorderLayer];
 
         /* 2. Four solid dim veil layers */
-        CGColorRef veilColor = bloodsnap_srgb_cgcolor(0, 0, 0, 117.0/255);
+        CGColorRef veilColor = bloodsnap_srgb_cgcolor(0, 0, 0, 0.47);
         CALayer *veils[4];
         for (int i = 0; i < 4; i++) {
             CALayer *vl = [CALayer layer];
@@ -1961,27 +1834,26 @@ static void bloodsnap_close_overlay_on_main(void) {
         _annotationsView.layer.zPosition = 20.0;
         [self addSubview:_annotationsView];
 
-        /* 4. Auto-snap smooth cyan border layer (solid 2pt border avoids dash shimmer during 144Hz glide) */
+        /* 4. Auto-snap smooth blue border layer (solid 2pt border avoids dash shimmer during 144Hz glide) */
         _snapBorderLayer = [CAShapeLayer layer];
         _snapBorderLayer.actions = noAct;
         _snapBorderLayer.frame = self.bounds;
         _snapBorderLayer.fillColor = nil;
-        BOOL darkSnap = [[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua,NSAppearanceNameAqua]] isEqual:NSAppearanceNameDarkAqua];
-        _snapBorderLayer.strokeColor = bloodsnap_hex_cgcolor(darkSnap ? 0x4A96FF : 0x0C6EF3, 0.95);
+        CGColorRef selBlue = bloodsnap_hex_cgcolor(0x3388FF, 1.0);
+        _snapBorderLayer.strokeColor = selBlue;
         _snapBorderLayer.lineWidth = 2.0;
         _snapBorderLayer.contentsScale = s;
         _snapBorderLayer.hidden = YES;
         _snapBorderLayer.zPosition = 30.0;
         [self.layer addSublayer:_snapBorderLayer];
 
-        /* 5. Selection border (#338FFAFF 1.5pt) + 8 handle CALayers */
-        CGColorRef selBlue = bloodsnap_hex_cgcolor(0x338FFAu, 1.0);
+        /* 5. Selection border and eight circular resize handles */
         _selectionBorderLayer = [CAShapeLayer layer];
         _selectionBorderLayer.actions = noAct;
         _selectionBorderLayer.frame = self.bounds;
         _selectionBorderLayer.fillColor = NULL;
         _selectionBorderLayer.strokeColor = selBlue;
-        _selectionBorderLayer.lineWidth = 1.5;
+        _selectionBorderLayer.lineWidth = 2.0;
         _selectionBorderLayer.contentsScale = s;
         _selectionBorderLayer.hidden = YES;
         _selectionBorderLayer.zPosition = 31.0;
@@ -1991,10 +1863,10 @@ static void bloodsnap_close_overlay_on_main(void) {
         for (int i = 0; i < 8; i++) {
             CALayer *hl = [CALayer layer];
             hl.actions = noAct;
-            hl.bounds = CGRectMake(0.0, 0.0, 8.0, 8.0);
-            hl.cornerRadius = 4.0;
-            hl.backgroundColor = whiteCol;
-            hl.borderColor = selBlue;
+            hl.bounds = CGRectMake(0, 0, 12, 12);
+            hl.cornerRadius = 6;
+            hl.backgroundColor = selBlue;
+            hl.borderColor = whiteCol;
             hl.borderWidth = 1.5;
             hl.contentsScale = s;
             hl.hidden = YES;
@@ -2176,10 +2048,7 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
     _backdropLayer.frame=rect;
     _backdropLayer.opaque=NO;
     [_toolbarView configureForPin];
-    [_pills removeAllToolTips];
-    [_pills addToolTipRect:NSMakeRect(2,3,24,24) owner:bloodsnap_ui(@"圆角 (B)",@"圓角 (B)",@"Corners (B)") userData:NULL];
-    [_pills addToolTipRect:NSMakeRect(2,29,24,24) owner:bloodsnap_ui(@"水印 (J)",@"浮水印 (J)",@"Watermark (J)") userData:NULL];
-    [_pills addToolTipRect:NSMakeRect(2,55,24,24) owner:bloodsnap_ui(@"背景美化 (G)",@"背景美化 (G)",@"Backdrop (G)") userData:NULL];
+    [_pills configureForPin];
     [self syncSelectionChrome];
     [self setActiveToolAndSync:BloodSnapOverlayToolPen];
 }
@@ -2510,11 +2379,9 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
             _handleLayers[i].position = CGPointMake(hp.x, hp.y);
         }
 
-        double sx = (self.bounds.size.width > 0.0) ? ((double)_imgW / (double)self.bounds.size.width) : _scale;
-        double sy = (self.bounds.size.height > 0.0) ? ((double)_imgH / (double)self.bounds.size.height) : _scale;
-        long pw = llround((double)_selectionRect.size.width * sx);
-        long ph = llround((double)_selectionRect.size.height * sy);
-        [_dimHudView updateWidthPx:pw heightPx:ph forSelection:_selectionRect inBounds:self.bounds];
+        if (!_pinCompletion) {
+            [_dimHudView updateCrop:[self cropPixelRect] forSelection:_selectionRect inBounds:self.bounds];
+        }
     }
 
     /* Hide toolbar & tooltip while dragging selection for locked 120/144 FPS smoothness */
@@ -2588,7 +2455,9 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
 
 - (void)syncMagnifier {
     if (_pinCompletion) return;
-    BOOL overToolbar = (!_toolbarView.hidden && _hasMouse && NSPointInRect(_mousePt, _toolbarView.frame));
+    BOOL overToolbar = _hasMouse && ((!_toolbarView.hidden && NSPointInRect(_mousePt,_toolbarView.frame)) ||
+                        (!_pills.hidden && NSPointInRect(_mousePt,_pills.frame)) ||
+                        (!_subbar.hidden && NSPointInRect(_mousePt,_subbar.frame)));
     if (_caliper) {
         _caliper.hidden=!_hasMouse || !_backdropImage || overToolbar || _isDraggingSelection;
         if (!_caliper.hidden) _measured=[_caliper measure:_backdropImage point:_mousePt bounds:self.bounds];
@@ -3114,33 +2983,26 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
 }
 
 /* ---- Crop, Render Annotations & Confirm ---- */
+// HUD and export share outward rounding, including fractional selection origins.
+- (CGRect)cropPixelRect {
+    if (_pinCompletion) return CGRectMake(0,0,_imgW,_imgH);
+    CGFloat sx = NSWidth(self.bounds)>0 ? _imgW/NSWidth(self.bounds) : _scale;
+    CGFloat sy = NSHeight(self.bounds)>0 ? _imgH/NSHeight(self.bounds) : _scale;
+    CGFloat x = fmax(0,floor(NSMinX(_selectionRect)*sx));
+    CGFloat y = fmax(0,floor(NSMinY(_selectionRect)*sy));
+    CGFloat right = fmin(_imgW,ceil(NSMaxX(_selectionRect)*sx));
+    CGFloat bottom = fmin(_imgH,ceil(NSMaxY(_selectionRect)*sy));
+    return CGRectMake(x,y,fmax(0,right-x),fmax(0,bottom-y));
+}
 
 - (CGImageRef)copyCroppedAnnotatedCGImage:(uint32_t *)outW height:(uint32_t *)outH {
     if (!_hasSelection || _backdropImage == NULL) return NULL;
-    double sx = (self.bounds.size.width > 0.0) ? ((double)_imgW / (double)self.bounds.size.width) : _scale;
-    double sy = (self.bounds.size.height > 0.0) ? ((double)_imgH / (double)self.bounds.size.height) : _scale;
-    int px0 = (int)floor((double)NSMinX(_selectionRect) * sx);
-    int py0 = (int)floor((double)NSMinY(_selectionRect) * sy);
-    int px1 = (int)ceil((double)NSMaxX(_selectionRect) * sx);
-    int py1 = (int)ceil((double)NSMaxY(_selectionRect) * sy);
-    if (_pinCompletion) {
-        sx=_imgW/NSWidth(_selectionRect);
-        sy=_imgH/NSHeight(_selectionRect);
-        px0=py0=0;
-        px1=_imgW; py1=_imgH;
-    }
-    if (px0 < 0) px0 = 0;
-    if (py0 < 0) py0 = 0;
-    if (px1 > (int)_imgW) px1 = (int)_imgW;
-    if (py1 > (int)_imgH) py1 = (int)_imgH;
-    if (px1 <= px0 || py1 <= py0) return NULL;
-
-    uint32_t cw = (uint32_t)(px1 - px0);
-    uint32_t ch = (uint32_t)(py1 - py0);
+    CGRect cropPxRect = [self cropPixelRect];
+    if (CGRectIsEmpty(cropPxRect)) return NULL;
+    uint32_t cw = (uint32_t)cropPxRect.size.width, ch = (uint32_t)cropPxRect.size.height;
     if (outW != NULL) *outW = cw;
     if (outH != NULL) *outH = ch;
 
-    CGRect cropPxRect = CGRectMake((CGFloat)px0, (CGFloat)py0, (CGFloat)cw, (CGFloat)ch);
     CGImageRef croppedImg = CGImageCreateWithImageInRect(_backdropImage, cropPxRect);
     if (croppedImg == NULL) return NULL;
     if (_annotations.count == 0 && (!_detachCrop || (_imgW==cw && _imgH==ch))) {
@@ -3163,8 +3025,10 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
             return NULL;
         }
     }
+    NSRect imageFrame = _pinCompletion ? _selectionRect : self.bounds;
+    CGFloat sx = _imgW/NSWidth(imageFrame), sy = _imgH/NSHeight(imageFrame);
     if (_pinCompletion) CGContextTranslateCTM(ctx,-NSMinX(_selectionRect)*sx,ch+NSMinY(_selectionRect)*sy);
-    else CGContextTranslateCTM(ctx,-px0,ch+(CGFloat)py0);
+    else CGContextTranslateCTM(ctx,-cropPxRect.origin.x,ch+cropPxRect.origin.y);
     CGContextScaleCTM(ctx,sx,-sy);
     [NSGraphicsContext saveGraphicsState];
     NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
@@ -3419,7 +3283,7 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
     /* 1. Action bar click first */
     if (!_toolbarView.hidden && NSPointInRect(pt, _toolbarView.frame)) {
         NSPoint localPt = NSMakePoint(pt.x - _toolbarView.frame.origin.x, pt.y - _toolbarView.frame.origin.y);
-        if (localPt.x < 16) { _draggingBar=YES; _barOffset=localPt; return; }
+        if (localPt.x < kToolbarGripWidth) { _draggingBar=YES; _barOffset=localPt; return; }
         int aid = [_toolbarView hitTestActionAtLocalPoint:localPt outButtonRect:NULL];
         if (aid != BLOODSNAP_BAR_NONE) {
             [self handleActionBarClick:aid];
