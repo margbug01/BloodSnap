@@ -1,79 +1,102 @@
-# BloodSnap
+<p align="center">
+  <img src="Resources/Banner.png" width="100%" alt="BloodSnap · 截图、识字与录屏。右侧是 macOS 菜单栏的快捷操作面板。">
+</p>
 
-用 Blood 编写的 macOS 截图、识字与录屏工具。另有 [Windows x64 预览版](win/README.txt)。
+<p align="center">
+  <a href="#安装与升级"><b>安装与升级</b></a>　·　
+  <a href="#常用快捷键">常用快捷键</a>　·　
+  <a href="#从源码构建">从源码构建</a>　·　
+  <a href="https://github.com/margbug01/BloodSnap/releases">版本记录</a>
+</p>
 
-<img src="Resources/Icon.png" width="104" alt="BloodSnap">
+**BloodSnap** 是用 [Blood](https://github.com/anomalyco/blood) 编写的 macOS 菜单栏截图工具。按 <kbd>⌥</kbd> <kbd>A</kbd> 框选屏幕，标出重点、打码或把选区贴在屏幕上。遇到复制不了的文字，用 <kbd>⌥</kbd> <kbd>E</kbd> 在原图旁校对、翻译。
 
-[下载与版本记录](https://github.com/margbug01/BloodSnap/releases) · [64 项验收记录](CHECKS.md) · [功能说明](ALIGNMENT.md)
+## 安装与升级
 
-从菜单栏打开「快捷操作」，或按 ⌥A 截图、⌥F 滚动截屏、⌥E 识字。识字后可在同一窗口校对、翻译、交换语言，或按 ⌘↩ 开始翻译。默认使用 Apple 本机翻译，首次使用可能需要在系统界面确认下载语言包。选择自定义服务或双引擎会把待译文字发至你配置的地址。
+| 平台 | 系统要求 | 获取方式 |
+| --- | --- | --- |
+| **macOS** | macOS 14.4 起，已在 Apple Silicon 上测试 | [下载已发布版本](https://github.com/margbug01/BloodSnap/releases/latest) · [构建当前源码](#从源码构建) |
+| **Windows 预览版** | Windows 10 22H2 或 Windows 11，x64 | [使用说明](win/README.txt) · [功能进度](CHECKS-WINDOWS.md) |
 
-<img src="Resources/QuickActions.png" width="510" alt="菜单栏快捷操作">
+> **关于旧版下载**　`v0.1.0` 发布时项目名为 **MySs**，所以该版本的压缩包和应用仍用旧名。要体验 BloodSnap 的新名称和图标，请先从源码构建。旧版 macOS 安装包使用开发证书签名，未经公证。
 
-<details><summary>识字与翻译工作区（合成示例）</summary>
+首次打开后，点击菜单栏的取景框图标，选择 **权限引导**，按提示允许屏幕录制并重新启动应用。自动滚动和划词操作还需要辅助功能权限。已有 MySs 的用户请先退出旧版，BloodSnap 会读取原有设置和历史记录。
 
-![双引擎工作区](Resources/Workspace.png)
+## 常用快捷键
 
-</details>
+macOS 上从菜单栏打开 **快捷操作**，也可以在 **设置 → 快捷键** 中修改以下组合键。
 
-历史落盘、麦克风、系统声音均默认关闭。选择保存历史后，本机文件不加密。偏好管理导出常用设置与快捷键，不包含密钥、服务地址、路径、图像或权限。检查更新会打开 GitHub 发布页，私有仓库需在浏览器登录授权账号。也可在设置中指定 HTTPS JSON 源。
+| 操作 | 默认快捷键 | 适合用来 |
+| --- | --- | --- |
+| 区域截图 | <kbd>⌥</kbd> <kbd>A</kbd> | 用箭头和文字标注界面，模糊敏感区域 |
+| 全屏截图 | <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>A</kbd> | 截取当前屏幕，保留窗口布局 |
+| 滚动长截图 | <kbd>⌥</kbd> <kbd>F</kbd> | 拼接长网页或横向表格，必要时手动接管滚动 |
+| 剪贴板贴图 | <kbd>⌥</kbd> <kbd>P</kbd> | 将参考图置顶，边看边操作其他窗口 |
+| 截图识字 | <kbd>⌥</kbd> <kbd>E</kbd> | 提取图片中的文字，校对代码或表格 |
+| 截图翻译 | <kbd>⌥</kbd> <kbd>D</kbd> | 在原图上看译文，按住查看原文 |
+| 录制 MP4 | <kbd>⌥</kbd> <kbd>R</kbd> | 录制操作过程，裁剪片段、调整速度或导出 GIF |
+| 暂存架 | <kbd>⌥</kbd> <kbd>Q</kbd> | 点击复制，或按住 ⌘ 多选后加入拼图 |
 
-Personal noncommercial macOS screenshot, annotation, long-screenshot, screen recording, pin, OCR, translation, collage, and shelf tool built with Blood (`anomalyco/blood` v0.0.25), based on [xy-tuoren/MSnip](https://github.com/xy-tuoren/MSnip).
+在 Windows 预览版中，用 <kbd>Alt</kbd> <kbd>A</kbd> 截图，<kbd>Alt</kbd> <kbd>P</kbd> 贴图。长截图和 MP4 录制尚未接入主菜单的连续采集流程，暂不支持 GIF 录制。当前已通过交叉编译和打包检查，仍需 Windows 实机验证。
 
-## Architecture
+## 对照原图，校对和翻译
 
-The Blood workspace contains three packages. The app bundle also includes a small Swift helper for Apple Translation. It requires the macOS 26 SDK at build time and macOS 15 or later for system translation. Language packs may need to be downloaded on first use. The helper exits after each batch. See [feature and memory checks](ALIGNMENT.md) for the verified scope.
+按 <kbd>⌥</kbd> <kbd>E</kbd> 框选一段文字。左侧可以放大原图，右侧可以直接修正识别结果。选好目标语言后按 <kbd>⌘</kbd> <kbd>↩</kbd> 开始翻译。想比较两种译法时，选择 **双引擎对照**，分别复制或朗读译文。
 
-- `core/` (`bloodsnap_core`, `caps: []`, zero FFI):
-  - `types.blood`, `geometry.blood`: logical/physical Retina math, 8-handle resize, magnetic snapping, Display P3 to sRGB 3x3 matrix, pixel buffer crop/rotate/flip.
-  - `annotation.blood`, `document.blood`: all 12 annotation tools, segmented stroke eraser, 100-step undo/redo stack, 12-`f64` command serializer.
-  - `policy.blood`: `AutoSnapPolicy` + `AutoSnapStickyTrail`, `AutomaticCopyPolicy`, `ScrollInputActivity`, 60Hz `ScrollAutoPilot`, `OCRDefaultPresentation`, `HotKeyConflict`, `UpdateCheck`.
-  - `scroll_digest.blood`, `scroll_stitcher.blood`, `scroll_advanced.blood`: 16-band SIMD (`std.simd.i16x16`) row digests, static margins/scrollbar masking, bidirectional origin-0 page canvas with strip undo and 2px `ScrollPageBreak` separation, 16-lane `ScrollLandmarks`, fixed sidebar exclusion, floating overlay & idle animated inset rejection, 3-line layout guide matching, `ScrollContextStitcher`, and `ScrollReplayJudge`.
-  - `visual_detect.blood`: 4-edge closed contour `VisualDetector` / `VisualPanelDetector`, `BackdropBeautifier`, `ImageCollageStitcher` (Horizontal/Vertical/Grid/Masonry with 0.25-2x WYSIWYG scaling), watermark layout, and QR payload classifier.
-  - `workspace_models.blood`: `SmartClipboardProjectionManager`, transactional `CredentialStorage` planner, `SettingsDirtyTracker` dirty-field merge, `TranslationPatchLayout`, `SelectionActionBarModels` + `InputReplacementCore`, `ShelfStore`, `VisionModelPrepRecord` (120s cold / 20s warm), cloud translate builders (DeepL / Tencent TC3 / Google / Baidu), OCR table Markdown formatter, and LaTeX HTML preview builder.
-  - `media_codec.blood`: `SparseGIF` 255-color palette table and changed-rect differ, `MediaClipEditPlan`, `CaptureHistoryRing`.
-  - `protocol.blood`: MSnip-compatible `'MSVW'`/`'MSVR'` `VisionWorkerProtocol` binary codec, `OCRStripPlanner`, `OCRTextFormatter`, PII detector, `LiveTextLayout`, multi-protocol LLM SSE chunk parser, `AppConfig` JSON, localization.
-- `mac/` (`bloodsnap_mac`, 7 ARC Objective-C `.m` shims compiled directly by `blood build` via `c_sources`):
-  - `mac_app.m`: `NSStatusItem` accessory menu bar, Carbon global hotkeys, thread-safe event inbox, `ToastHUD`, `NSSavePanel`, TCC CDHash check.
-  - `mac_capture.m`: `ScreenCaptureKit` capture, `CGWindowList` snap rects, `ImageIO` Display P3/sRGB + `@2x` DPI PNG/JPEG, `NSPasteboard`, `CGContext` + `Accelerate/vImage` Gaussian blur and 12-tool renderer.
-  - `mac_overlay.m`: fullscreen `CGShieldingWindowLevel` freeze overlay with 11x11 magnifier and live annotations, plus always-on-top Pin `NSPanel`.
-  - `mac_vision_net.m`: ObjC `Vision` OCR + barcode detection, ephemeral `NSURLSession` HTTPS (zero linkage of Blood's unaudited `pkg/tls` or `std.crypto`), `CommonCrypto` SHA-256/HMAC-SHA256, `Security` Keychain, `DCSCopyTextDefinition`, `AXUIElement`.
-  - Each scrolling selection starts a short-lived `--longshot-worker` from the signed app executable. [The worker](mac/longshot_process.h) owns the ScreenCaptureKit stream, floating preview, automatic scrolling and encoding. [The strip store](mac/longshot_store.h) uses anonymous files for image strips and undo frames. It reads bounded windows with `mmap` and writes PNG rows incrementally. The menu process receives a read-only mapping of the encoded PNG and a small thumbnail. The worker exits after stop, copy or save and watches for parent exit.
-  - `mac_recording.m`: `SCStream` + `AVAssetWriter` H.264/AAC (`60_000` timescale) + `AVCaptureSession` mic recorder, silent MP4 source for editable GIF recordings, `AVMutableComposition`/`AVAssetExportSession` trim/crop/speed and frame-by-frame MP4-to-GIF export, recording HUD, and `RecordingTrimWindow`.
-  - `mac_windows.m`: Dual-pane OCR & custom aspect-fit `LiveTextImageView`, non-persistent LaTeX `WKWebView`, floating `TextTranslateWindow` + `NSURLSessionDataDelegate` streaming SSE, `AVSpeechSynthesizer` TTS + `NLLanguageRecognizer`, `SelectionBubbleController`, extended `AXUIElement` reader (60ms timeout + `AXSecureTextField` guard + `dlsym` `AXTextMarkerRange`), `InputReplacementService`, Collage Studio, Notch-aware Shelf `NSPanel`, six-page Settings window with VoiceOver `NSAccessibility`, HistoryPreview, QuickAccess card, lazy `NSPasteboardItemDataProvider`, `SMAppService` login item, Carbon `CopySymbolicHotKeys` conflict scanner, `malloc_zone_pressure_relief`, and offscreen `--debug-render` UI auditor.
-- `app/` (`bloodsnap`, entry `bloodsnap.main`):
-  - `main.blood`, `vision_host.blood`, `replay.blood`: full GUI runtime, isolated `--vision-worker` host with strip splitting & prep-record caching, `--longshot-replay` oracle, `--debug-render` CLI, `--ocr-file`, and `--self-test`.
+<p align="center">
+  <a href="Resources/Workspace.png"><img src="Resources/Workspace.png" width="760" alt="识字与翻译窗口。左侧显示选中的原图文字，右侧上方可编辑识别结果，下方并排显示 Apple 和模型的译文。"></a><br>
+  <sub>macOS 识字与翻译工作区 · 合成示例，点击查看原图</sub>
+</p>
 
-## CLI Modes
+### 哪些内容会离开本机？
 
-```sh
-BloodSnap                                           # Launch menu-bar app
-BloodSnap --version                                 # Print version, macOS build, ABI info
-BloodSnap --self-test                               # Run full end-to-end verification
-BloodSnap --vision-worker                           # Run isolated MSVW/MSVR stdin/stdout OCR worker
-BloodSnap --ocr-file <image.png>                    # Run isolated Vision OCR on an image file
-BloodSnap --longshot-replay [--self-test|--dir DIR] # Run offline LongShot stitching verifier
-BloodSnap --debug-render <dir> [--lang zh-Hans|zh-Hant|en] # Offscreen UI audit (0/2/3/4/6)
-```
+- **识字与翻译**　macOS 使用 Vision 在本机识字。默认的 Apple 翻译需要 macOS 15 或更高版本，首次使用可能需要下载语言包。
+- **自定义服务**　选择自定义服务或双引擎后，待译文字会发到你配置的地址。需要将选区图片发送给模型时，应用会先请求确认。
+- **历史与声音**　截图历史默认不写入磁盘。开启后，历史文件保存在本机，未加密。录屏默认关闭麦克风和系统声音，两者可单独开启。
 
-## Build, Test, Bundle, and Install
+## 从源码构建
+
+在 macOS 上准备 Blood `0.0.25` 和包含 macOS 26 SDK 的 Xcode。在仓库根目录运行以下命令。
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood check
+bash scripts/bundle.sh
+open dist/BloodSnap.app
+```
+
+构建脚本会生成图标、签名并运行自检。确认能启动后，退出应用，运行 `bash scripts/install.sh` 安装到 `/Applications/BloodSnap.app`。升级时尽量沿用原签名证书，避免 macOS 要求重新授权。
+
+<details>
+<summary><b>测试、命令行工具与 Windows 交叉编译</b></summary>
+
+```sh
 blood lint
 blood test
 blood test --release
-bash scripts/bundle.sh
-bash scripts/install.sh
+
+APP=dist/BloodSnap.app/Contents/MacOS/BloodSnap
+"$APP" --version
+"$APP" --self-test
+"$APP" --ocr-file Resources/QuickActions.png
+"$APP" --longshot-replay --self-test
+"$APP" --debug-render dist/preview --lang zh-Hans
 ```
 
-安装包位于 `dist/BloodSnap.app`。从 MySs 升级前先退出旧版。为兼容已有的 macOS 授权和钥匙串，BloodSnap 沿用 `local.myss.app` 和原有的钥匙串服务名。旧版配置和历史仍可读取。
+`--debug-render` 支持 `zh-Hans`、`zh-Hant` 和 `en`。`--longshot-replay --dir DIR` 可回放指定目录的截图帧。`--vision-worker` 是应用内部通过标准输入输出通信的识字子进程。
 
-### Quick Actions layout
+在 macOS 上安装 Homebrew 的 `mingw-w64` 后，可交叉编译独立的 Win32 预览版。脚本会检查可执行文件、图标、系统依赖和 ZIP 完整性，产物位于 `dist/`。
 
-[BloodUI](https://github.com/Mail-0/BloodUI/tree/7b578a79d1c0926f07a855bf2676998989ed68c4) computes the Quick Actions flex layout at design time. AppKit draws the tiles and handles accessibility, keyboard input and the existing menu actions. The generated [geometry](mac/launcher_layout.h) is checked in, so normal builds need no BloodUI checkout. To modify it, edit [the layout](scripts/launcher.blood) and run `bash scripts/layout.sh`. Use `bash scripts/layout.sh --check` to verify reproducibility. `BLOODUI_DIR` may point to a local checkout containing the pinned revision.
+```sh
+bash scripts/check-windows.sh
+```
 
-## License
+</details>
 
-PolyForm Noncommercial License 1.0.0. Required Notice: Copyright (c) 2026 xy-tuoren (https://github.com/xy-tuoren/MSnip).
+[源码架构与 BloodUI 布局](docs/architecture.md) · [macOS 验收记录](CHECKS.md) · [Windows 验收记录](CHECKS-WINDOWS.md) · [早期功能核对](ALIGNMENT.md)
+
+## 致谢与许可
+
+BloodSnap 基于 [xy-tuoren/MSnip](https://github.com/xy-tuoren/MSnip) 重写，采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，仅供非商业用途。
+
+Required Notice: Copyright (c) 2026 xy-tuoren (https://github.com/xy-tuoren/MSnip)
