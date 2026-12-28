@@ -1,7 +1,7 @@
 /// Pure, allocation-free annotation math. No OS imports or runtime state.
 Package {
     name: "bloodsnap_ink"
-    version: "0.1.3"
+    version: "0.1.4"
     src: "."
     caps: []
     deps: []
