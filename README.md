@@ -122,4 +122,4 @@ For Windows, `scripts/bundle-windows.sh` builds the x64 package with MinGW-w64, 
 
 ## License
 
-BloodSnap is a Blood rewrite based on [MSnip](https://github.com/xy-tuoren/MSnip) and keeps its license, [PolyForm Noncommercial 1.0.0](LICENSE). The source is public, and you may use, change and share it for noncommercial purposes. Keep the license and its `Required Notice` line when you pass it on. Commercial use is not covered.
+BloodSnap is free for noncommercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE). You may read, change and share the source for noncommercial purposes. Commercial use is not covered. If you share a copy, include the [LICENSE](LICENSE) file.

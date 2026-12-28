@@ -75,4 +75,4 @@ Windows 功能范围和实测结果见 [Windows 验收记录](CHECKS-WINDOWS.md)
 
 ## 许可证
 
-BloodSnap 基于 [MSnip](https://github.com/xy-tuoren/MSnip) 用 Blood 语言改写，沿用 [PolyForm Noncommercial 1.0.0](LICENSE)。源码公开，可以用于非商业用途，修改和再分发时需保留许可证与 `Required Notice`。商业用途不在许可范围内。
+BloodSnap 采用 [PolyForm Noncommercial 1.0.0](LICENSE) 许可证，可免费用于非商业用途。你可以出于非商业目的查看、修改和分享源码，商业用途不在许可范围内。分享副本时请附上 [LICENSE](LICENSE) 文件。
