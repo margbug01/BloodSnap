@@ -17,9 +17,18 @@ fi
 cp "$root/scripts/launcher.blood" .
 blood pkg fetch
 blood build bloodui.main -o "$work/layout"
-"$work/layout" > layout.h
+"$work/layout" > layouts.txt
+python3 -I - <<'PY'
+from pathlib import Path
+mac, windows = Path('layouts.txt').read_bytes().split(b'\n---\n')
+Path('launcher_layout.h').write_bytes(mac + b'\n')
+Path('bloodui_layout.h').write_bytes(windows)
+PY
 if [[ ${1:-} == --check ]]; then
-    cmp layout.h "$root/mac/launcher_layout.h"
+    cmp launcher_layout.h "$root/mac/launcher_layout.h"
+    cmp bloodui_layout.h "$root/ui/bloodui_layout.h"
 else
-    cp layout.h "$root/mac/launcher_layout.h"
+    mkdir -p "$root/ui"
+    cp launcher_layout.h "$root/mac/launcher_layout.h"
+    cp bloodui_layout.h "$root/ui/bloodui_layout.h"
 fi

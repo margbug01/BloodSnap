@@ -29,12 +29,25 @@ grep -qi 'DLL Name: user32.dll' <<<"$pe" || fail 'user32 dependency missing'
 printf 'PASS build, x64 PE, manifest, system DLLs, ZIP, and source-sensitive-content checks\n'
 if [[ $OSTYPE == msys* ]]; then
     "dist/$name/BloodSnap.exe" --self-test
+    python3 scripts/check-windows-ui.py "dist/$name/BloodSnap.exe"
     bash scripts/check-windows-capture.sh
     work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-service.XXXXXX")
     trap 'rm -rf "$work"' EXIT
     g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
         scripts/test-windows-service.cpp win/service.cpp -lruntimeobject -lwinhttp -ladvapi32 -lole32 -o "$work/test.exe"
     python3 scripts/check-windows-service.py "$work/test.exe"
+    bash scripts/build-ink.sh windows-x64 "$work"
+    g++ -std=c++17 -Os -static scripts/test-ink.cpp "$work"/ink-*.o -o "$work/test-ink.exe"
+    "$work/test-ink.exe"
+    g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
+        scripts/test-windows-ui.cpp "$work"/ink-*.o -lgdiplus -lgdi32 -o "$work/test-ui.exe"
+    "$work/test-ui.exe"
+    g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
+        scripts/test-windows-editor.cpp "$work"/ink-*.o -lgdiplus -lgdi32 -lmsimg32 -lole32 -loleacc -loleaut32 -luuid -ldwmapi -lcomdlg32 -o "$work/test-editor.exe"
+    "$work/test-editor.exe"
+    if [[ ${BLOODSNAP_BENCHMARK:-0} == 1 ]]; then
+        "$work/test-editor.exe" --benchmark
+    fi
 else
     printf 'INCONCLUSIVE Windows runtime features require a Windows x64 host\n'
 fi

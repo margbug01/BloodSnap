@@ -1,0 +1,541 @@
+// Exercise the production editor with a synthetic desktop. Inspect the back buffer
+// synchronously after each input so a one-event repaint delay fails the test.
+#include "ui_theme.h"
+#include <cassert>
+#include <cstdio>
+#include <chrono>
+#include <cstring>
+
+static HDC output;
+
+// A noninteractive window station discards WM_PAINT. Substitute only the repaint
+// queue, using the editor's own dirty bounds, event procedure and renderer.
+static HWND target;
+static RECT pending{};
+static HRGN updates;
+static BOOL invalidate(HWND w, const RECT* rect, BOOL erase) {
+    if (w != target) return InvalidateRect(w, rect, erase);
+    RECT client{}, clipped{};
+    GetClientRect(w, &client);
+    IntersectRect(&clipped, &client, rect ? rect : &client);
+    if (!updates) updates = CreateRectRgnIndirect(&pending);
+    HRGN add = CreateRectRgnIndirect(&clipped);
+    assert(CombineRgn(updates, updates, add, RGN_OR) != ERROR);
+    DeleteObject(add);
+    UnionRect(&pending, &pending, &clipped);
+    return TRUE;
+}
+static BOOL hasUpdate(HWND w, RECT* r, BOOL erase) {
+    return w == target ? !IsRectEmpty(&pending) : GetUpdateRect(w, r, erase);
+}
+static BOOL present(HWND);
+static int menuChoice = 0;
+static int choose(HMENU menu, UINT flags, int, int, HWND, TPMPARAMS*) {
+    assert(flags & TPM_RETURNCMD);
+    assert(GetMenuState(menu, 11, MF_BYCOMMAND) != UINT(-1));
+    assert(GetMenuState(menu, 12, MF_BYCOMMAND) != UINT(-1));
+    assert(GetMenuState(menu, 20, MF_BYCOMMAND) != UINT(-1));
+    return menuChoice;
+}
+// Drive the hover timer deterministically without sleeping in the paint tests.
+static ULONGLONG testTick = 10000;
+#define GetTickCount64() testTick
+#define TrackPopupMenuEx choose
+#define InvalidateRect invalidate
+#define GetUpdateRect hasUpdate
+#define UpdateWindow present
+#include "editor.cpp"
+#undef InvalidateRect
+#undef GetUpdateRect
+#undef UpdateWindow
+#undef TrackPopupMenuEx
+#undef GetTickCount64
+
+static void advanceHover(HWND w, UINT ms) {
+    testTick += ms;
+    SendMessageW(w, WM_TIMER, windowSnap::queryTimer, 0);
+    SendMessageW(w, WM_TIMER, Editor::edgeTimer, 0);
+    assert(IsRectEmpty(&pending));
+}
+
+static BOOL present(HWND w) {
+    if (w != target) return UpdateWindow(w);
+    auto* editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(w, GWLP_USERDATA));
+    assert(editor && editor->backbuf);
+    bool complex = SelectClipRgn(output, updates) == COMPLEXREGION;
+    editor->preview(w, output, pending, complex ? updates : nullptr);
+    SelectClipRgn(output, nullptr);
+    if (updates) DeleteObject(updates);
+    updates = nullptr;
+    pending = {};
+    return TRUE;
+}
+
+CapturePrefs capturePrefs;
+bool saveCapturePrefs(const CapturePrefs&) { return true; }
+bool saveSelection(HWND, HBITMAP, const std::wstring&, bool) { return false; }
+bool deliver(HWND, HBITMAP, CaptureAction) { return false; }
+
+static POINT center(RECT r) { return {(r.left + r.right) / 2, (r.top + r.bottom) / 2}; }
+
+// Compare the accumulated partial paints against a clean full repaint. Includes
+// old handles, moving badges and the lens flipping at the edges of the monitor.
+static void checkFrame(HWND w, Editor& e) {
+    int width = e.bounds.right, height = e.bounds.bottom;
+    Surface diff(e.source, width, height);
+    auto saved = std::move(e.backbuf);
+    e.preview(w, diff.dc, e.bounds);
+    e.backbuf = std::move(saved);
+    assert(BitBlt(diff.dc, 0, 0, width, height, output, 0, 0, SRCINVERT));
+    diff.detach();
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+    std::vector<DWORD> pixels(width * height);
+    assert(GetDIBits(diff.dc, diff.bitmap, 0, height, pixels.data(), &info, DIB_RGB_COLORS) == height);
+    for (int i = 0; i < width * height; ++i) {
+        if (!(pixels[i] & 0xffffff)) continue;
+        std::fprintf(stderr, "partial repaint mismatch at %d,%d dpi=%u cursor=%ld,%ld xor=%lx\n",
+                     i % width, i / width, e.dpi, e.cursor.x, e.cursor.y, pixels[i]);
+        std::abort();
+    }
+}
+static void exercise(HWND w, Editor& e, UINT dpi) {
+    e.dpi = dpi;
+    e.barMonitor = e.bounds;
+    e.bar.layout(dpi, e.bounds.right - e.px(16));
+    e.bar.move(10, 350, e.bounds);
+    e.selection = {60, 55, 580, 320};
+    e.phase = Phase::Ready;
+    e.action = CaptureAction::None;
+    e.tool = Command::Select;
+    e.layoutStyleBar(e.bounds);
+    auto pointer = [&](UINT msg, POINT p, WPARAM flags = 0) {
+        SendMessageW(w, msg, flags, MAKELPARAM(p.x, p.y));
+        if (e.phase != Phase::Done) assert(IsRectEmpty(&pending));
+    };
+    auto click = [&](POINT p) {
+        pointer(WM_LBUTTONDOWN, p, MK_LBUTTON);
+        if (e.phase != Phase::Done) pointer(WM_LBUTTONUP, p);
+    };
+    auto slot = [&](Command cmd) {
+        for (int i = 0; i < kToolbarCount; ++i) if (kToolbarItems[i].command == cmd) return i;
+        std::abort();
+    };
+    auto hoverColor = [&](int i) {
+        auto r = e.bar.slots[i];
+        return GetPixel(e.backbuf->dc, r.left + e.px(6), center(r).y);
+    };
+    int previous = -1;
+    for (Command cmd : {Command::Box, Command::Record, Command::Longshot, Command::Formula, Command::More}) {
+        int i = slot(cmd);
+        pointer(WM_MOUSEMOVE, center(e.bar.slots[i]));
+        assert(e.hover == i && hoverColor(i) == RGB(57, 57, 63));
+        if (previous >= 0) assert(hoverColor(previous) == RGB(25, 25, 28));
+        previous = i;
+    }
+    SendMessageW(w, WM_MOUSELEAVE, 0, 0);
+    assert(e.hover == -1 && hoverColor(previous) == RGB(25, 25, 28));
+    auto more = center(e.bar.slots[slot(Command::More)]);
+    menuChoice = 0;
+    click(more);
+    assert(e.phase == Phase::Ready && e.action == CaptureAction::None);
+    menuChoice = 20;
+    bool before = capturePrefs.coordinates;
+    click(more);
+    assert(e.phase == Phase::Ready && capturePrefs.coordinates != before);
+    click(more);
+    assert(capturePrefs.coordinates == before);
+    menuChoice = 11;
+    click(more);
+    assert(e.phase == Phase::Ready && e.action == CaptureAction::None);
+    menuChoice = 12;
+    click(more);
+    assert(e.phase == Phase::Done && e.action == CaptureAction::Gif);
+    e.phase = Phase::Ready;
+    e.action = CaptureAction::None;
+    click(center(e.bar.slots[slot(Command::Box)]));
+    pointer(WM_LBUTTONDOWN, {120, 155}, MK_LBUTTON);
+    pointer(WM_MOUSEMOVE, {250, 215}, MK_LBUTTON);
+    auto pixel = [&](int x, int y) { return GetPixel(e.backbuf->dc, x, y); };
+    assert(pixel(250, 190) == kPalette[0]);
+    pointer(WM_MOUSEMOVE, {360, 260}, MK_LBUTTON);
+    assert(pixel(250, 190) == RGB(255, 255, 255) && pixel(360, 190) == kPalette[0]);
+    checkFrame(w, e);
+    pointer(WM_LBUTTONUP, {360, 260});
+    checkFrame(w, e);
+    for (const auto& item : e.styleItems) {
+        if (item.kind == StyleItem::Kind::Color && item.value == 4) click(center(item.rect));
+    }
+    assert(e.marks.size() == 1 && pixel(360, 190) == kPalette[4]);
+    auto historySize = e.undo.size();
+    pointer(WM_LBUTTONDOWN, center(e.slider), MK_LBUTTON);
+    pointer(WM_MOUSEMOVE, {e.slider.right, center(e.slider).y}, MK_LBUTTON);
+    assert(e.marks.back().thickness == 18 && pixel(367, 190) == kPalette[4]);
+    pointer(WM_LBUTTONUP, {e.slider.right, center(e.slider).y});
+    assert(e.undo.size() == historySize + 1);
+    click(center(e.bar.slots[slot(Command::Undo)]));
+    assert(e.marks.back().thickness == 3 && pixel(367, 190) == RGB(255, 255, 255));
+    click(center(e.bar.slots[slot(Command::Undo)]));
+    assert(pixel(360, 190) == kPalette[0]);
+    click(center(e.bar.slots[slot(Command::Redo)]));
+    assert(pixel(360, 190) == kPalette[4]);
+    click(center(e.bar.slots[slot(Command::Redo)]));
+    assert(e.marks.back().thickness == 18);
+    SendMessageW(w, WM_KEYDOWN, 'S', 0); // Synthetic save returns false, as on cancellation.
+    assert(e.phase == Phase::Ready && e.marks.size() == 1);
+    for (int n = 0; n < 3; ++n) click(center(e.bar.slots[slot(Command::Undo)]));
+    assert(e.marks.empty());
+    click(center(e.bar.slots[slot(Command::Brush)]));
+    pointer(WM_LBUTTONDOWN, {124, 162}, MK_LBUTTON);
+    for (int i = 0; i < 26; ++i) pointer(WM_MOUSEMOVE, {125 + i * 8, 162 + (i%6) * 6}, MK_LBUTTON);
+    checkFrame(w, e);
+    pointer(WM_LBUTTONUP, {337, 196});
+    checkFrame(w, e);
+    POINT grip{e.bar.frame.left + 3, e.bar.frame.top + e.px(12)};
+    pointer(WM_LBUTTONDOWN, grip, MK_LBUTTON);
+    assert(e.draggingBar);
+    pointer(WM_MOUSEMOVE, {grip.x + 6, grip.y + 55}, MK_LBUTTON);
+    checkFrame(w, e);
+    pointer(WM_LBUTTONUP, {grip.x + 8, grip.y + 40});
+    checkFrame(w, e);
+    click(center(e.bar.slots[slot(Command::Undo)]));
+    assert(e.marks.empty());
+    for (auto [cmd, out] : {std::pair{Command::Longshot, CaptureAction::Longshot},
+                           std::pair{Command::Record, CaptureAction::Record},
+                           std::pair{Command::Formula, CaptureAction::Formula}}) {
+        e.phase = Phase::Ready;
+        e.action = CaptureAction::None;
+        click(center(e.bar.slots[slot(cmd)]));
+        assert(e.phase == Phase::Done && e.action == out);
+    }
+}
+
+static void detectWindows(HWND w, Editor& e, UINT dpi) {
+    e.dpi = dpi;
+    e.detectorMonitor = e.bounds;
+    auto send = [&](UINT msg, int x, int y, WPARAM key = 0) {
+        SendMessageW(w, msg, key, MAKELPARAM(x,y));
+        if (e.phase != Phase::Done) assert(IsRectEmpty(&pending));
+    };
+    auto click = [&](POINT p) {
+        send(WM_LBUTTONDOWN, p.x, p.y, MK_LBUTTON);
+        send(WM_LBUTTONUP, p.x, p.y);
+    };
+    auto first = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE, 40, 45, 480, 310, nullptr, nullptr, nullptr, nullptr);
+    auto front = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"", WS_POPUP | WS_VISIBLE, 120, 85, 450, 240, nullptr, nullptr, nullptr, nullptr);
+    auto child = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 30, 20, 150, 80, front, nullptr, nullptr, nullptr);
+    auto small = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE, 16, 12, 52, 24, child, nullptr, nullptr, nullptr);
+    auto popup = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP | WS_VISIBLE, 425, 180, 96, 51, nullptr, nullptr, nullptr, nullptr);
+    assert(first && front && child && small && popup);
+    e.targets.scan({-60, -20, 900, 620});
+    auto hit = e.targets.at({245,155});
+    assert(hit.window == front && hit.rect.left == 180 && hit.rect.top == 105);
+    e.targets.scan(e.bounds);
+    RECT back{40,45,520,355}, top{120,85,570,325}, pane{150,105,300,185};
+    send(WM_MOUSEMOVE, 76, 110);
+    assert(EqualRect(&e.suggested, &back) && IsRectEmpty(&e.selection));
+    RECT tiny{166,117,218,141}, floating{425,180,521,231};
+    // Crossing directly into a new window or child takes one input event.
+    send(WM_MOUSEMOVE, 458, 200);
+    assert(EqualRect(&e.suggested, &floating));
+    checkFrame(w, e);
+    send(WM_MOUSEMOVE, 253, 167);
+    assert(EqualRect(&e.suggested, &pane));
+    send(WM_MOUSEMOVE, 185, 135);
+    assert(EqualRect(&e.suggested, &tiny));
+    // Moving back and forth across the last pixel must not flash the parent.
+    for (int i = 0; i < 12; ++i) {
+        send(WM_MOUSEMOVE, 217 + i%2, 130);
+        advanceHover(w, 8);
+        assert(EqualRect(&e.suggested, &tiny));
+    }
+    // Continued motion within the parent cannot keep extending the deadline.
+    send(WM_MOUSEMOVE, 225, 132);
+    advanceHover(w, 8);
+    send(WM_MOUSEMOVE, 230, 132);
+    advanceHover(w, 8);
+    assert(EqualRect(&e.suggested, &pane));
+    send(WM_MOUSEMOVE, 217, 130);
+    assert(EqualRect(&e.suggested, &pane));
+    send(WM_MOUSEMOVE, 185, 135);
+    assert(EqualRect(&e.suggested, &tiny));
+    checkFrame(w, e);
+    send(WM_MOUSEWHEEL, 185, 135, MAKEWPARAM(0, WHEEL_DELTA));
+    assert(EqualRect(&e.suggested, &pane));
+    send(WM_MOUSEMOVE, 188, 134);
+    assert(EqualRect(&e.suggested, &pane));
+    send(WM_MOUSEWHEEL, 188, 134, MAKEWPARAM(0, -WHEEL_DELTA));
+    assert(EqualRect(&e.suggested, &tiny));
+    send(WM_MOUSEWHEEL, 188, 134, MAKEWPARAM(0, WHEEL_DELTA));
+    send(WM_MOUSEWHEEL, 188, 134, MAKEWPARAM(0, WHEEL_DELTA));
+    assert(EqualRect(&e.suggested, &top));
+    // A late reply must neither hijack a different point nor undo a wheel choice.
+    auto result = std::make_shared<windowSnap::Query>();
+    result->target = small;
+    result->point = {188,134};
+    RECT virtualItem{175,125,202,139};
+    result->boxes.push_back(virtualItem);
+    result->done = true;
+    e.detector.pending = result;
+    SendMessageW(w, windowSnap::readyMessage, 0, 0);
+    assert(EqualRect(&e.suggested, &top));
+    result->point = {300,155};
+    e.detector.pending = result;
+    SendMessageW(w, windowSnap::readyMessage, 0, 0);
+    assert(EqualRect(&e.suggested, &top));
+    capturePrefs.smartWindow = false;
+    send(WM_MOUSEMOVE, 190, 142);
+    assert(IsRectEmpty(&e.suggested));
+    capturePrefs.smartWindow = true;
+    send(WM_MOUSEMOVE, 185, 135);
+    advanceHover(w, Editor::probeDelay);
+    result->point = {185,135};
+    result->boxes = {virtualItem};
+    e.detector.pending = result;
+    assert(EqualRect(&e.suggested, &tiny));
+    SendMessageW(w, windowSnap::readyMessage, 0, 0);
+    assert(EqualRect(&e.suggested, &virtualItem));
+    send(WM_MOUSEMOVE, 253, 167);
+    advanceHover(w, Editor::probeDelay);
+    result->point = {253,167};
+    result->target = child;
+    result->boxes = {{242,158,282,179}};
+    result->done = false;
+    e.detector.pending = result;
+    advanceHover(w, 120);
+    assert(!e.hoverDue && EqualRect(&e.suggested, &pane));
+    result->point = {244,170}; // Stale provider reply must not replace the pane.
+    result->done = true;
+    SendMessageW(w, windowSnap::readyMessage, 0, 0);
+    assert(EqualRect(&e.suggested, &pane));
+    send(WM_MOUSEMOVE, 185, 135);
+    send(WM_MOUSELEAVE, 0, 0);
+    advanceHover(w, 200);
+    assert(IsRectEmpty(&e.suggested));
+    send(WM_MOUSEMOVE, 458, 200);
+    send(WM_MOUSEMOVE, 167, 135);
+    assert(EqualRect(&e.suggested, &floating));
+    send(WM_LBUTTONDOWN, 167, 135, MK_LBUTTON);
+    advanceHover(w, 200);
+    assert(!e.hoverDue && EqualRect(&e.selection, &tiny));
+    send(WM_LBUTTONUP, 168, 136);
+    assert(EqualRect(&e.selection, &tiny));
+    click(center(e.pills.slot(2)));
+    assert(EqualRect(&e.selection, &top));
+    for (int i : {0, 1, 3}) {
+        auto pt = center(e.pills.slot(i));
+        send(WM_MOUSEMOVE, pt.x, pt.y);
+        assert(e.pills.hover == i);
+        click(pt);
+        assert(e.effects.panelSlot(w) == i);
+        if (i == 0) send(WM_MOUSEWHEEL, pt.x, pt.y, MAKEWPARAM(0, WHEEL_DELTA));
+        assert(e.effects.enabled(i));
+        if (i == 0) {
+            auto rounded = e.flatten();
+            assert(rounded);
+            auto image = captureEffects::imageView(rounded->bitmap);
+            Gdiplus::Color corner, centerPixel;
+            assert(image && image->GetPixel(0, 0, &corner) == Gdiplus::Ok && corner.GetA() == 0);
+            assert(image->GetPixel(120, 130, &centerPixel) == Gdiplus::Ok && centerPixel.GetA() == 255);
+        }
+        click(pt);
+        assert(e.effects.panelSlot(w) == -1);
+    }
+    auto crop = e.flatten();
+    BITMAP bm{};
+    assert(crop && GetObjectW(crop->bitmap, sizeof bm, &bm) && bm.bmWidth > 450 && bm.bmHeight > 240);
+    e.effects = {};
+    e.selection = {185, 135, 399, 310};
+    click(center(e.pills.slot(2)));
+    assert(EqualRect(&e.selection, &top));
+    e.selection = {}; e.bar = {}; e.pills = {};
+    invalidate(w, nullptr, FALSE);
+    send(WM_LBUTTONDOWN, 185, 135, MK_LBUTTON);
+    for (POINT p : {POINT{520,344}, POINT{524,349}, POINT{920,608}, POINT{180,127}, POINT{23,27}}) {
+        send(WM_MOUSEMOVE, p.x, p.y, MK_LBUTTON);
+        checkFrame(w, e);
+    }
+    send(WM_MOUSEMOVE, 337, 223, MK_LBUTTON);
+    send(WM_LBUTTONUP, 337, 223);
+    checkFrame(w, e);
+    RECT drag{185,135,338,224};
+    assert(EqualRect(&e.selection, &drag));
+    e.selection = {}; e.bar = {}; e.pills = {};
+    e.onSelect = CaptureAction::Record;
+    click({185,135});
+    assert(e.phase == Phase::Done && e.action == CaptureAction::Record && EqualRect(&e.selection, &tiny));
+    DestroyWindow(popup);
+    DestroyWindow(front);
+    DestroyWindow(first);
+    e.onSelect = CaptureAction::None;
+    invalidate(w, nullptr, FALSE);
+}
+
+static void visualPanels(HDC display, UINT dpi) {
+    Surface source(display, 2000, 1200);
+    RECT bounds{0,0,2000,1200};
+    PatBlt(source.dc, 0, 0, 2000, 1200, WHITENESS);
+    Editor e(source.dc, bounds, true);
+    e.dpi = dpi;
+    int x = bounds.right - e.px(8) - e.px(164) - e.px(18);
+    int y = bounds.bottom - e.px(8) - e.px(124) - e.px(20);
+    auto lens = [&](int d) { return e.lensRect(nullptr, {x+d,y+d}, &e.lensSide); };
+    assert(lens(0).left > x && lens(0).top > y);
+    assert(lens(1).right < x && lens(1).bottom < y);
+    assert(lens(-1).right < x && lens(-1).bottom < y);
+    lens(-e.px(25));
+    assert(!e.lensSide.left && !e.lensSide.above);
+    RECT card{120, 87, 344, 217}, tile{1640, 845, 1880, 950};
+    for (auto r : {card, tile}) {
+        SetDCBrushColor(source.dc, RGB(37,49,64));
+        FillRect(source.dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
+    // A single stroke inside a panel must not be mistaken for its boundary.
+    PatBlt(source.dc, 190, 110, 2, 16, WHITENESS);
+    windowSnap::Index index;
+    index.windows.push_back({nullptr, bounds});
+    windowSnap::Detector detector;
+    auto at = [&](POINT p) { return detector.detect(index, p, source.dc, bounds, dpi, 8); };
+    RECT r = at({220,120});
+    assert(EqualRect(&r, &card));
+    r = at({1711,912});
+    assert(EqualRect(&r, &tile));
+    r = at({220,152});
+    assert(EqualRect(&r, &card));
+    for (POINT point : {POINT{0,0}, POINT{1999,1199}, POINT{419,518}}) {
+        r = at(point);
+        assert(EqualRect(&r, &bounds));
+    }
+}
+
+// Optional repeatable latency probe. No screen pixels or external HWNDs are sampled.
+static void benchmark(const WNDCLASSW& cls) {
+    constexpr int width = 5120, height = 1600;
+    HDC display = GetDC(nullptr);
+    Surface source(display, width, height), frame(display, width, height);
+    ReleaseDC(nullptr, display);
+    assert(source.previous && frame.previous);
+    PatBlt(source.dc, 0, 0, width, height, WHITENESS);
+    for (int x = 100; x < 2200; x += 300) PatBlt(source.dc, x, 150, 270, 180, BLACKNESS);
+    Editor e(source.dc, {0,0,width,height});
+    HWND w = CreateWindowExW(WS_EX_TOOLWINDOW, cls.lpszClassName, L"", WS_POPUP,
+                             0, 0, width, height, nullptr, nullptr, cls.hInstance, &e);
+    assert(w && e.backbuf);
+    target = w;
+    output = frame.dc;
+    invalidate(w, nullptr, FALSE);
+    e.dpi = 120;
+    e.detectorMonitor = e.bounds;
+    e.targets.desktop = e.bounds;
+    e.targets.windows.push_back({nullptr, {0,0,2560,1440}});
+    auto event = [&](UINT msg, int x, int y) {
+        SendMessageW(w, msg, msg == WM_LBUTTONUP ? 0 : MK_LBUTTON, MAKELPARAM(x,y));
+        GdiFlush();
+    };
+    auto measure = [&](const char* name, auto move) {
+        using clock = std::chrono::steady_clock;
+        std::vector<double> ms;
+        for (int i = 0; i < 105; ++i) {
+            auto start = clock::now();
+            move(i);
+            double elapsed = std::chrono::duration<double, std::milli>(clock::now()-start).count();
+            if (i >= 5) ms.push_back(elapsed);
+        }
+        std::sort(ms.begin(),ms.end());
+        std::printf("%-16s median %.3f ms   p95 %.3f ms   max %.3f ms\n", name, ms[49], ms[94], ms[99]);
+        std::fflush(stdout);
+    };
+    auto settle = [&] {
+        advanceHover(w, Editor::edgeDelay);
+        GdiFlush();
+    };
+    event(WM_MOUSEMOVE, 180, 220);
+    settle();
+    RECT card = e.suggested;
+    assert(card.left == 100 && card.right == 370);
+    measure("hover", [&](int i){ event(WM_MOUSEMOVE, 180+i, 220); });
+    int switches = 0, parentFlashes = 0;
+    measure("rapid sweep", [&](int i){
+        RECT old = e.suggested;
+        testTick += 8;
+        event(WM_MOUSEMOVE, 180+(i%3)*300, (i%2) ? 355 : 315);
+        if (EqualRect(&e.suggested, &e.targets.windows.front().rect)) ++parentFlashes;
+        if (!EqualRect(&old, &e.suggested)) ++switches;
+        if (!(i%2)) assert(e.suggested.left == 100+(i%3)*300);
+    });
+    assert(!parentFlashes && switches == 52 && e.suggested.left == 700);
+    std::printf("PASS 105 moves, %d direct card changes, %d parent flashes\n", switches, parentFlashes);
+    measure("switch cards", [&](int i){ event(WM_MOUSEMOVE, 180+(i%3)*300, 220); settle(); });
+    measure("card to window", [&](int i){ event(WM_MOUSEMOVE, 180, (i%2) ? 355 : 315); settle(); });
+    event(WM_LBUTTONDOWN, 60, 80);
+    measure("drag region", [&](int i){ event(WM_MOUSEMOVE, 1300+i*7, 700+i*4); });
+    event(WM_LBUTTONUP, 2030, 1120);
+    assert(e.phase == Phase::Ready && e.selection.right == 2031);
+    e.barMonitor = e.bounds;
+    e.dpi = 120;
+    e.bar.layout(e.dpi, 2500);
+    e.bar.move(350, 1190, e.bounds);
+    e.layoutStyleBar(e.bounds);
+    invalidate(w, nullptr, FALSE);
+    event(WM_LBUTTONDOWN, 354, 1210);
+    assert(e.draggingBar);
+    measure("move toolbar", [&](int i){ event(WM_MOUSEMOVE, 360+i*4, 1210+i); });
+    event(WM_LBUTTONUP, 780, 1315);
+    e.tool = Command::Box;
+    event(WM_LBUTTONDOWN, 200, 220);
+    measure("rectangle", [&](int i){ event(WM_MOUSEMOVE, 1100+i*6, 600+i*3); });
+    event(WM_LBUTTONUP, 1750, 930);
+    e.tool = Command::Brush;
+    event(WM_LBUTTONDOWN, 130, 470);
+    measure("brush", [&](int i){ event(WM_MOUSEMOVE, 140+i*6, 470+(i%8)*3); });
+    event(WM_LBUTTONUP, 780, 470);
+    for (int j = 0; j < 20; ++j) {
+        Mark m{Command::Brush, {}};
+        for (int i = 0; i < 180; ++i) m.points.push_back({210+i*6, 240+j*12+(i%7)*3});
+        e.marks.push_back(std::move(m));
+    }
+    event(WM_LBUTTONDOWN, 150, 640);
+    measure("brush over ink", [&](int i){ event(WM_MOUSEMOVE, 160+i*6, 640+(i%8)*3); });
+    event(WM_LBUTTONUP, 810, 640);
+    target = nullptr;
+    DestroyWindow(w);
+}
+
+int main(int argc, char** argv) {
+    ULONG_PTR token{};
+    Gdiplus::GdiplusStartupInput startup;
+    assert(Gdiplus::GdiplusStartup(&token, &startup, nullptr) == Gdiplus::Ok);
+    WNDCLASSW cls{};
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"BloodSnap.EditorTest";
+    cls.lpfnWndProc = procedure;
+    assert(RegisterClassW(&cls));
+    if (argc == 2 && !std::strcmp(argv[1], "--benchmark")) {
+        benchmark(cls);
+        Gdiplus::GdiplusShutdown(token);
+        return 0;
+    }
+    for (UINT dpi : {96, 120, 144, 192}) {
+        HDC display = GetDC(nullptr); // Format only, never sample the desktop.
+        visualPanels(display, dpi);
+        Surface source(display, 960, 640), frame(display, 960, 640);
+        output = frame.dc;
+        ReleaseDC(nullptr, display);
+        assert(source.previous && PatBlt(source.dc, 0, 0, 960, 640, WHITENESS));
+        Editor editor(source.dc, {0, 0, 960, 640});
+        HWND w = CreateWindowExW(WS_EX_TOOLWINDOW, cls.lpszClassName, L"", WS_POPUP,
+                                 0, 0, 960, 640, nullptr, nullptr, cls.hInstance, &editor);
+        assert(w && editor.backbuf);
+        target = w;
+        invalidate(w, nullptr, FALSE);
+        detectWindows(w, editor, dpi);
+        exercise(w, editor, dpi);
+        if (updates) DeleteObject(updates);
+        updates = nullptr;
+        pending = {};
+        target = nullptr;
+        DestroyWindow(w);
+    }
+    Gdiplus::GdiplusShutdown(token);
+    puts("PASS small popups, automatic child/button picking, drawn cards, wheel, stale queries, manual selection, side effects, immediate hover, drag pixels, current style, grouped undo/redo and toolbar routing at four DPIs");
+}

@@ -1,10 +1,11 @@
 #pragma once
 #import "recording_ink.h"
 #import "overlay_symbols.h"
+#import "../ui/bloodui_layout.h"
 
 // The capture filter excludes the frame and the control panel. Ink is a separate
 // window so ScreenCaptureKit can include it without compositing every frame.
-static const CGFloat recBarHeight = 48, recButton = 38, recGrip = 24;
+static const CGFloat recBarHeight = BSUI_BUTTON + 2 * BSUI_PAD, recButton = BSUI_BUTTON, recGrip = BSUI_GRIP;
 static NSColor *recBlue(void) { return [NSColor colorWithSRGBRed:.20 green:.53 blue:1 alpha:1]; }
 static NSColor *recRed(void) { return [NSColor colorWithSRGBRed:1 green:.29 blue:.27 alpha:1]; }
 
@@ -59,7 +60,7 @@ static NSPoint rec_bar_origin(NSRect region, NSSize size, NSRect visible) {
 - (void)resetCursorRects { [self addCursorRect:NSMakeRect(0,0,recGrip,NSHeight(self.bounds)) cursor:NSCursor.openHandCursor]; }
 - (void)drawRect:(NSRect)dirty {
     NSRectFillUsingOperation(dirty,NSCompositingOperationClear);
-    NSBezierPath *body=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5) xRadius:9 yRadius:9];
+    NSBezierPath *body=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5) xRadius:BSUI_RADIUS yRadius:BSUI_RADIUS];
     [[NSColor colorWithSRGBRed:.098 green:.098 blue:.11 alpha:1] setFill]; [body fill];
     [[NSColor colorWithWhite:1 alpha:.12] setStroke]; [body stroke];
     [[NSColor colorWithWhite:1 alpha:.24] setFill];
@@ -219,7 +220,7 @@ static BloodSnapRecHudController *g_rec_hud;
 - (void)layoutControls {
     NSRect visible=NSInsetRect(_screen.visibleFrame,5,5);
     CGFloat limit=NSWidth(visible);
-    CGFloat x=recGrip, y=5, right=0;
+    CGFloat x=recGrip, y=BSUI_PAD, right=0;
     NSMutableArray *lines=[NSMutableArray array];
     for (NSView *view in _bar.subviews) view.hidden=YES;
     // Keep all interactive UI, including text entry and discard confirmation,
@@ -236,7 +237,7 @@ static BloodSnapRecHudController *g_rec_hud;
             if (_gif && (tag==RecMic || tag==RecSystem)) continue;
             NSView *v=tag==-1 ? _timerLabel : _buttons[item];
             CGFloat w=tag==-1 ? 76 : tag==RecFPS ? 68 : tag==RecDevice ? 22 : recButton;
-            if (x+w+5+(separate?11:0)>limit) { x=recGrip; y+=recButton+2; separate=NO; }
+            if (x+w+BSUI_PAD+(separate?11:0)>limit) { x=recGrip; y+=recButton+2; separate=NO; }
             if (separate) {
                 [lines addObject:[NSValue valueWithRect:NSMakeRect(x+5,y+9,1,20)]];
                 separate=NO; x+=11;
@@ -246,7 +247,7 @@ static BloodSnapRecHudController *g_rec_hud;
             x+=w; right=MAX(right,x);
         }
     }
-    CGFloat width=right+5, height=y+recButton+5;
+    CGFloat width=right+BSUI_PAD, height=y+recButton+BSUI_PAD;
     if (_confirming) {
         for (NSView *v in _bar.subviews) v.hidden=YES;
         [lines removeAllObjects];
@@ -254,8 +255,8 @@ static BloodSnapRecHudController *g_rec_hud;
         _question.hidden=NO;
         _question.frame=NSMakeRect(start,14,170,20);
         _buttons[@(RecKeep)].hidden=_buttons[@(RecDiscard)].hidden=NO;
-        _buttons[@(RecKeep)].frame=NSMakeRect(start+170,5,66,recButton);
-        _buttons[@(RecDiscard)].frame=NSMakeRect(start+236,5,84,recButton);
+        _buttons[@(RecKeep)].frame=NSMakeRect(start+170,BSUI_PAD,66,recButton);
+        _buttons[@(RecDiscard)].frame=NSMakeRect(start+236,BSUI_PAD,84,recButton);
         height=recBarHeight;
     } else if (_ink.tool==InkText) {
         _ink.text.hidden=NO;

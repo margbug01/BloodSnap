@@ -26,6 +26,7 @@
  *   demand and frees the temporary buffer immediately.
  */
 #include "bridge.h"
+#include "../ui/annotation_geometry.h"
 #import "overlay_pills.h"
 
 #import <Accelerate/Accelerate.h>
@@ -378,16 +379,18 @@ static NSDictionary<NSString *, id<CAAction>> *bloodsnap_no_actions_dict(void) {
 /* ---- Overlay Types & Action IDs ---- */
 
 typedef NS_ENUM(NSInteger, BloodSnapOverlayTool) {
-    BloodSnapOverlayToolSelect  = 0,
-    BloodSnapOverlayToolRect    = 1,
-    BloodSnapOverlayToolEllipse = 2,
-    BloodSnapOverlayToolArrow   = 3,
-    BloodSnapOverlayToolLine    = 4,
-    BloodSnapOverlayToolPen     = 5,
-    BloodSnapOverlayToolMosaic  = 6,
-    BloodSnapOverlayToolBlur    = 7,
-    BloodSnapOverlayToolCounter = 8,
-    BloodSnapOverlayToolText, BloodSnapOverlayToolHighlight, BloodSnapOverlayToolSpotlight, BloodSnapOverlayToolEraser,
+    BloodSnapOverlayToolSelect = BSInkSelect,
+    BloodSnapOverlayToolRect = BSInkRect,
+    BloodSnapOverlayToolEllipse = BSInkEllipse,
+    BloodSnapOverlayToolArrow = BSInkArrowTool,
+    BloodSnapOverlayToolLine = BSInkLine,
+    BloodSnapOverlayToolPen = BSInkPen,
+    BloodSnapOverlayToolMosaic = BSInkMosaic,
+    BloodSnapOverlayToolBlur = BSInkBlur,
+    BloodSnapOverlayToolCounter = BSInkStep,
+    BloodSnapOverlayToolText = BSInkText,
+    BloodSnapOverlayToolHighlight = BSInkHighlight,
+    BloodSnapOverlayToolSpotlight, BloodSnapOverlayToolEraser,
 };
 
 typedef NS_ENUM(NSInteger, BloodSnapOverlayHandle) {
@@ -425,9 +428,8 @@ enum {
 };
 
 static NSRect bloodsnap_norm_rect(NSPoint a, NSPoint b) {
-    CGFloat x = (a.x < b.x) ? a.x : b.x;
-    CGFloat y = (a.y < b.y) ? a.y : b.y;
-    return NSMakeRect(x, y, fabs(b.x - a.x), fabs(b.y - a.y));
+    BSInkBox box = bs_annotation_rect(a.x, a.y, b.x, b.y);
+    return NSMakeRect(box.x, box.y, box.w, box.h);
 }
 
 /* ---- Overlay Annotation Entry ---- */
@@ -466,9 +468,10 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
         _points = [NSMutableArray array];
         _strokeWidth = 3;
         _text = @"";
-        _r = 1;
-        _g = 59./255;
-        _b = 48./255;
+        uint32_t color = bs_annotation_palette(0);
+        _r = (color >> 16) / 255.;
+        _g = ((color >> 8) & 255) / 255.;
+        _b = (color & 255) / 255.;
         _a = 1.0;
     }
     return self;
@@ -484,11 +487,12 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
     return a;
 }
 
-- (CGFloat)fontSize { return fmin(64, fmax(12, round(10 + _strokeWidth * 3))); }
-- (CGFloat)badgeRadius { return 9 + _strokeWidth * 1.4; }
-- (CGFloat)brushWidth { return _tool == BloodSnapOverlayToolHighlight ? _strokeWidth * 4.2 + 1.4 : _strokeWidth; }
+- (CGFloat)fontSize { return bs_annotation_font_size(_strokeWidth); }
+- (CGFloat)badgeRadius { return bs_annotation_badge_radius(_strokeWidth); }
+- (CGFloat)brushWidth { return _tool == BloodSnapOverlayToolHighlight ? bs_annotation_highlight_width(_strokeWidth) : _strokeWidth; }
 - (NSPoint)midpoint {
-    return NSMakePoint((_startPt.x + _endPt.x)/2 + _bend.x, (_startPt.y + _endPt.y)/2 + _bend.y);
+    return NSMakePoint(bs_annotation_midpoint(_startPt.x, _endPt.x) + _bend.x,
+                       bs_annotation_midpoint(_startPt.y, _endPt.y) + _bend.y);
 }
 - (NSPoint)control {
     return NSMakePoint(self.midpoint.x + _bend.x, self.midpoint.y + _bend.y);
@@ -621,7 +625,7 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
             if (ann.capsule) {
                 [ink setFill];
                 [[NSBezierPath bezierPathWithRoundedRect:box xRadius:12 yRadius:12] fill];
-                ink = ann.r*.3+ann.g*.6+ann.b*.1>.7 ? NSColor.blackColor : NSColor.whiteColor;
+                ink = bs_annotation_dark_text(ann.r, ann.g, ann.b) ? NSColor.blackColor : NSColor.whiteColor;
             }
             [ann.text drawWithRect:NSInsetRect(box,8,4) options:NSStringDrawingUsesLineFragmentOrigin attributes:@{NSFontAttributeName:[NSFont boldSystemFontOfSize:ann.fontSize],NSForegroundColorAttributeName:ink}];
             break;
@@ -658,19 +662,15 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
             CGPathRelease(path);
             if (ann.tool != BloodSnapOverlayToolArrow) break;
             CGContextSetLineDash(ctx,0,NULL,0);
+            NSPoint control = ann.control;
             for (int i=0; i<(ann.arrow==BloodSnapDouble ? 2 : 1); ++i) {
                 NSPoint tip = i ? ann.startPt : ann.endPt;
-                CGFloat dx=tip.x-ann.control.x, dy=tip.y-ann.control.y;
-                CGFloat len=fmin(hypot(dx,dy)*1.5,fmax(12,ann.strokeWidth*4.5));
-                CGContextSaveGState(ctx);
-                CGContextTranslateCTM(ctx,tip.x,tip.y);
-                CGContextRotateCTM(ctx,atan2(dy,dx));
-                CGContextMoveToPoint(ctx,-len,-len*.45);
-                CGContextAddLineToPoint(ctx,0,0);
-                CGContextAddLineToPoint(ctx,-len,len*.45);
-                if (ann.arrow==BloodSnapTapered) CGContextAddLineToPoint(ctx,-len*.65,0);
+                BSInkArrow head = bs_annotation_arrow(control.x, control.y, tip.x, tip.y, ann.strokeWidth);
+                CGContextMoveToPoint(ctx, head.ax, head.ay);
+                CGContextAddLineToPoint(ctx, tip.x, tip.y);
+                CGContextAddLineToPoint(ctx, head.bx, head.by);
+                if (ann.arrow==BloodSnapTapered) CGContextAddLineToPoint(ctx, head.nx, head.ny);
                 if (ann.arrow==BloodSnapOpen) CGContextStrokePath(ctx); else CGContextFillPath(ctx);
-                CGContextRestoreGState(ctx);
             }
             break;
         }
@@ -693,7 +693,7 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
             NSString *numStr = [NSString stringWithFormat:@"%ld", (long)ann.counterIndex];
             NSDictionary *attrs = @{
                 NSFontAttributeName: [NSFont boldSystemFontOfSize:rad],
-                NSForegroundColorAttributeName: [NSColor whiteColor],
+                NSForegroundColorAttributeName: bs_annotation_dark_text(ann.r, ann.g, ann.b) ? NSColor.blackColor : NSColor.whiteColor,
             };
             NSSize sz = [numStr sizeWithAttributes:attrs];
             [numStr drawAtPoint:NSMakePoint(ann.startPt.x - sz.width * 0.5, ann.startPt.y - sz.height * 0.5)
@@ -1262,10 +1262,11 @@ typedef NS_ENUM(NSInteger, BloodSnapArrowStyle) { BloodSnapClassic, BloodSnapTap
 @end
 
 /* ---- Floating annotation and capture toolbar ---- */
-static const CGFloat kToolbarGripWidth = 24;
-static const CGFloat kToolbarButtonSize = 38;
-static const CGFloat kToolbarPadding = 5;
-static const CGFloat kToolbarRadius = 9;
+#import "../ui/bloodui_layout.h"
+static const CGFloat kToolbarGripWidth = BSUI_GRIP;
+static const CGFloat kToolbarButtonSize = BSUI_BUTTON;
+static const CGFloat kToolbarPadding = BSUI_PAD;
+static const CGFloat kToolbarRadius = BSUI_RADIUS;
 
 typedef struct {
     int action_id;
@@ -1578,7 +1579,6 @@ static BOOL bloodsnap_grouped(int aid) {
 
 /* ---- Pure GPU Layer-Backed Overlay View (ZERO full-screen -drawRect:) ---- */
 
-static const uint32_t bloodsnap_palette[] = {0xff3b30,0xff9500,0xffcc00,0x34c759,0x007aff,0xffffff};
 enum { BloodSnapStyleShape=200, BloodSnapStyleArrow=210, BloodSnapStyleDash=220, BloodSnapStyleCapsule, BloodSnapStyleClear, BloodSnapStylePicker, BloodSnapStyleColor=230, BloodSnapStyleSize=250 };
 #import "overlay_style_bar.h"
 
@@ -1755,8 +1755,10 @@ static void bloodsnap_close_overlay_on_main(void) {
             _styles[i].tool=i;
             _variants[i]=i;
         }
-        _styles[BloodSnapOverlayToolHighlight].g=.8;
-        _styles[BloodSnapOverlayToolHighlight].b=0;
+        uint32_t yellow = bs_annotation_palette(2);
+        _styles[BloodSnapOverlayToolHighlight].r=(yellow >> 16) / 255.;
+        _styles[BloodSnapOverlayToolHighlight].g=((yellow >> 8) & 255) / 255.;
+        _styles[BloodSnapOverlayToolHighlight].b=(yellow & 255) / 255.;
         _nextCounter = 1;
         _hoveredBarAction = BLOODSNAP_BAR_NONE;
         _animatedSnapRect = NSZeroRect;
@@ -2606,8 +2608,8 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
         uint32_t rgb=(lround(a.r*255)<<16)|(lround(a.g*255)<<8)|lround(a.b*255);
         BOOL preset=NO;
         for (int i=0;i<6;i++) {
-            item(BloodSnapStyleColor+i,@"",18,rgb==bloodsnap_palette[i]);
-            if (rgb==bloodsnap_palette[i]) preset=YES;
+            item(BloodSnapStyleColor+i,@"",18,rgb==bs_annotation_palette((int)i));
+            if (rgb==bs_annotation_palette((int)i)) preset=YES;
         }
         if (!preset) _subbar.pickedColor=bloodsnap_fx_color(rgb);
         x+=2;
@@ -2786,7 +2788,7 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
         if (_annotationsView.selected) [self checkpointAnnotations];
         BloodSnapOverlayAnnotation *style=_styles[_activeTool];
         if (tag>=BloodSnapStyleColor) {
-            uint32_t color=bloodsnap_palette[tag-BloodSnapStyleColor];
+            uint32_t color=bs_annotation_palette((int)(tag-BloodSnapStyleColor));
             style.r=a.r=(color>>16)/255.; style.g=a.g=((color>>8)&255)/255.; style.b=a.b=(color&255)/255.;
         } else if (tag==BloodSnapStyleCapsule) style.capsule=a.capsule=!a.capsule;
         else if (tag==BloodSnapStyleDash) style.style=a.style=a.style==BloodSnapDashed ? BloodSnapSolid : BloodSnapDashed;
@@ -3452,14 +3454,8 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
     if (_draftAnnotation != nil) {
         NSPoint origin=_draftAnnotation.startPt;
         if (event.modifierFlags & NSEventModifierFlagShift) {
-            CGFloat dx=pt.x-origin.x,dy=pt.y-origin.y;
-            if (_activeTool==BloodSnapOverlayToolRect || _activeTool==BloodSnapOverlayToolEllipse) {
-                CGFloat side=fmax(fabs(dx),fabs(dy));
-                pt=NSMakePoint(origin.x+copysign(side,dx),origin.y+copysign(side,dy));
-            } else if (_activeTool==BloodSnapOverlayToolLine || _activeTool==BloodSnapOverlayToolArrow) {
-                CGFloat angle=round(atan2(dy,dx)/M_PI_4)*M_PI_4;
-                pt=NSMakePoint(origin.x+hypot(dx,dy)*cos(angle),origin.y+hypot(dx,dy)*sin(angle));
-            }
+            BSInkDelta delta = bs_annotation_constrain((int)_draftAnnotation.tool, pt.x-origin.x, pt.y-origin.y);
+            pt = NSMakePoint(origin.x + delta.x, origin.y + delta.y);
         }
         _draftAnnotation.endPt = pt;
         if (_draftAnnotation.tool == BloodSnapOverlayToolMosaic || _draftAnnotation.tool == BloodSnapOverlayToolBlur) {
@@ -3471,9 +3467,12 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
         }
         if (_draftAnnotation.points.count) {
             NSPoint last=_draftAnnotation.points.lastObject.pointValue;
-            CGFloat dx=pt.x-last.x,dy=pt.y-last.y;
-            NSInteger n=MAX(1,ceil(hypot(dx,dy)/3));
-            for (NSInteger i=1;i<=n;i++) [_draftAnnotation.points addObject:[NSValue valueWithPoint:NSMakePoint(last.x+dx*i/n,last.y+dy*i/n)]];
+            int n = bs_annotation_steps(pt.x - last.x, pt.y - last.y);
+            for (int i = 1; i <= n; ++i) {
+                NSPoint sample = NSMakePoint(bs_annotation_sample(last.x, pt.x, i, n),
+                                             bs_annotation_sample(last.y, pt.y, i, n));
+                [_draftAnnotation.points addObject:[NSValue valueWithPoint:sample]];
+            }
         }
         NSRect nowRect = [_draftAnnotation boundingRect];
         NSRect dirty = NSUnionRect(_draftPrevDirtyRect, nowRect);
@@ -3559,7 +3558,7 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
             [self beginText:done];
             return;
         }
-        if (done.tool!=BloodSnapOverlayToolCounter && !done.points.count && NSEqualPoints(done.startPt,done.endPt)) {
+        if (!bs_annotation_keep((int)done.tool, done.endPt.x - done.startPt.x, done.endPt.y - done.startPt.y)) {
             [self refreshAnnotations]; return;
         }
         [self checkpointAnnotations];
@@ -3747,15 +3746,11 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
             return;
         }
         BOOL shift=(mods & NSEventModifierFlagShift)!=0;
-        NSDictionary *shortcuts=@{@"0":@(BloodSnapOverlayToolText), @"w":@(BloodSnapOverlayToolText),
-            @"1":@(BloodSnapOverlayToolRect), @"r":@(shift ? BloodSnapOverlayToolEllipse : BloodSnapOverlayToolRect),
-            @"2":@(BloodSnapOverlayToolEllipse), @"3":@(BloodSnapOverlayToolArrow), @"a":@(BloodSnapOverlayToolArrow),
-            @"4":@(BloodSnapOverlayToolLine), @"5":@(BloodSnapOverlayToolPen), @"d":@(shift ? BloodSnapOverlayToolHighlight : BloodSnapOverlayToolPen),
-            @"6":@(BloodSnapOverlayToolHighlight), @"7":@(BloodSnapOverlayToolCounter), @"n":@(BloodSnapOverlayToolCounter),
-            @"8":@(BloodSnapOverlayToolMosaic), @"m":@(shift ? BloodSnapOverlayToolBlur : BloodSnapOverlayToolMosaic),
-            @"9":@(BloodSnapOverlayToolBlur), @"e":@(BloodSnapOverlayToolEraser), @"v":@(BloodSnapOverlayToolSelect)};
-        NSNumber *tool=shortcuts[chars];
-        if (tool) [self setActiveToolAndSync:tool.integerValue];
+        if (chars.length == 1) {
+            int key = [chars.uppercaseString characterAtIndex:0];
+            NSInteger tool = key == 'E' ? BloodSnapOverlayToolEraser : bs_annotation_tool(key, shift);
+            if (tool >= 0) [self setActiveToolAndSync:(BloodSnapOverlayTool)tool];
+        }
     }
 }
 

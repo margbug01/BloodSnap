@@ -1,5 +1,119 @@
-// Run inside a temporary checkout of BloodUI via layout.sh.
+// Compiled inside the pinned BloodUI checkout by layout.sh. Both hosts use
+// logical units. Flip Y only when exporting the AppKit rectangle array.
 namespace bloodui
+
+priv const BAR_BUTTON: f32 = 38.0
+priv const BAR_GRIP: f32 = 24.0
+priv const BAR_PAD: f32 = 5.0
+priv const BAR_RADIUS: f32 = 9.0
+
+priv fn emit_slots(mut out: std.bytes.Bytes, name: str, tree: LayoutTree,
+                   root: Bounds<Pixels>, slots: Vec<LayoutId>) fails { LayoutError } {
+    let w = root.size().width.value.to_i32()
+    let h = root.size().height.value.to_i32()
+    out.push_str("inline constexpr int ${name}Width = $w, ${name}Height = $h;\n")
+    out.push_str("inline constexpr Rect ${name}Slots[] = {\n")
+    for id in slots {
+        let .Some(b) = tree.bounds(id) else { fail .MissingNode }
+        let x = b.origin().x.value.to_i32()
+        let y = b.origin().y.value.to_i32()
+        let width = b.size().width.value.to_i32()
+        let height = b.size().height.value.to_i32()
+        out.push_str("    {$x, $y, $width, $height},\n")
+    }
+    out.push_str("};\n")
+}
+
+// Negative widths are non-interactive spacers between groups. Let the flex
+// engine measure the intrinsic width, including grip and trailing inset.
+priv fn toolbar(mut out: std.bytes.Bytes, name: str, widths: Vec<f32>) fails { LayoutError } {
+    let tree = LayoutTree.new()
+    let slots = Vec.new<LayoutId>()
+    let children = Vec.new<LayoutId>()
+    for width in widths {
+        let w = if width < 0.0 { -width } else { width }
+        let child = tree.add_leaf(LayoutStyle { box_size: size<Length>(.Px(w), .Px(BAR_BUTTON)) })
+        children.push(child)
+        if width > 0.0 { slots.push(child) }
+    }
+    let root = tree.add_node(LayoutStyle {
+        padding: Edges<Length> { left: .Px(BAR_GRIP), right: .Px(BAR_PAD), top: .Px(BAR_PAD), bottom: .Px(BAR_PAD) },
+    }, move children)?
+    let bounds = tree.compute_layout(root, size<AvailableSpace>(.MaxContent, .MaxContent))?
+    emit_slots(mut out, name, tree, bounds, slots)?
+}
+
+// Window sections: positive = fixed, zero = flexible viewport, negative = gap.
+priv fn sections(mut out: std.bytes.Bytes, name: str, width: f32, height: f32,
+                 inset: f32, top: f32, row: bool, sizes: Vec<f32>) fails { LayoutError } {
+    let tree = LayoutTree.new()
+    let slots = Vec.new<LayoutId>()
+    let children = Vec.new<LayoutId>()
+    for extent in sizes {
+        let n = if extent < 0.0 { -extent } else { extent }
+        let child = tree.add_leaf(LayoutStyle {
+            box_size: if row { size<Length>(.Px(n), .Auto) } else { size<Length>(.Auto, .Px(n)) },
+            flex_grow: if extent == 0.0 { 1.0 } else { 0.0 },
+        })
+        children.push(child)
+        if extent >= 0.0 { slots.push(child) }
+    }
+    let root = tree.add_node(LayoutStyle {
+        flex_direction: if row { .Row } else { .Column },
+        padding: Edges<Length> { left: .Px(inset), right: .Px(inset), top: .Px(top), bottom: .Px(inset) },
+    }, move children)?
+    let bounds = tree.compute_layout(root, size<AvailableSpace>(.Definite(width), .Definite(height)))?
+    emit_slots(mut out, name, tree, bounds, slots)?
+}
+
+priv fn longshot_layout(mut out: std.bytes.Bytes) fails { LayoutError } {
+    let tree = LayoutTree.new()
+    let slots = Vec.new<LayoutId>()
+    let rows = Vec.new<LayoutId>()
+    // Status, hint, stitched image and direction, then two rows of actions.
+    for height in [20.0f32, -3.0, 18.0, -9.0, 310.0, -8.0, 26.0, -6.0] {
+        let h = if height < 0.0 { -height } else { height }
+        let pad = if h == 18.0 { 0.0f32 } else { 2.0f32 }
+        let slot = tree.add_leaf(LayoutStyle { flex_grow: 1.0 })
+        rows.push(tree.add_node(LayoutStyle {
+            box_size: size<Length>(.Auto, .Px(h)),
+            padding: Edges<Length> { left: .Px(pad), right: .Px(pad), top: .Px(0.0), bottom: .Px(0.0) },
+        }, [slot])?)
+        if height > 0.0 { slots.push(slot) }
+    }
+    for row_index in 0..2 {
+        let buttons = Vec.new<LayoutId>()
+        let widths: Vec<f32> = if row_index == 0 { [68.0, 70.0, 68.0, 68.0] } else { [140.0, 140.0] }
+        for width in widths {
+            let button = tree.add_leaf(LayoutStyle { box_size: size<Length>(.Px(width), .Auto) })
+            buttons.push(button)
+            slots.push(button)
+        }
+        rows.push(tree.add_node(LayoutStyle {
+            box_size: size<Length>(.Auto, .Px(if row_index == 0 { 26.0 } else { 28.0 })),
+            padding: Edges<Length> { left: .Px(2.0), right: .Px(2.0), top: .Px(0.0), bottom: .Px(0.0) },
+            gap: size<Length>(.Px(if row_index == 0 { 4.0 } else { 6.0 }), .Px(0.0)),
+        }, move buttons)?)
+        if row_index == 0 { rows.push(tree.add_leaf(LayoutStyle { box_size: size<Length>(.Auto, .Px(4.0)) })) }
+    }
+    let root = tree.add_node(LayoutStyle {
+        flex_direction: .Column,
+        padding: Edges<Length> { left: .Px(10.0), right: .Px(10.0), top: .Px(12.0), bottom: .Px(10.0) },
+    }, move rows)?
+    let bounds = tree.compute_layout(root, size<AvailableSpace>(.Definite(310.0), .Definite(480.0)))?
+    emit_slots(mut out, "longshot", tree, bounds, slots)?
+}
+
+priv fn settings_layout(mut out: std.bytes.Bytes) fails { LayoutError } {
+    let tree = LayoutTree.new()
+    let sidebar = tree.add_leaf(LayoutStyle { box_size: size<Length>(.Px(190.0), .Auto) })
+    let body = tree.add_leaf(LayoutStyle { flex_grow: 1.0 })
+    let footer = tree.add_leaf(LayoutStyle { box_size: size<Length>(.Auto, .Px(60.0)) })
+    let panel = tree.add_node(LayoutStyle { flex_direction: .Column, flex_grow: 1.0 }, [body, footer])?
+    let root = tree.add_node(LayoutStyle {}, [sidebar, panel])?
+    let bounds = tree.compute_layout(root, size<AvailableSpace>(.Definite(740.0), .Definite(492.0)))?
+    emit_slots(mut out, "settings", tree, bounds, [sidebar, body, footer])?
+}
 
 priv fn launcher_grid() -> str fails { LayoutError } {
     let tree = LayoutTree.new()
@@ -23,15 +137,38 @@ priv fn launcher_grid() -> str fails { LayoutError } {
     }, move rows)?
     let bounds = tree.compute_layout(root, size<AvailableSpace>(.Definite(612.0), .Definite(472.0)))?
     let output = std.bytes.Bytes.new()
-    output.push_str("// Generated by scripts/layout.sh using BloodUI.\n#pragma once\n")
+    let header = "// Generated by scripts/layout.sh using BloodUI.\n#pragma once\n"
+    output.push_str(header)
     output.push_str("static const NSSize launcherSize = {${bounds.size().width.value}, ${bounds.size().height.value}};\n")
     output.push_str("static const NSRect launcherTiles[] = {\n")
     for id in actions {
-        let b = tree.bounds(id) ?? bounds
+        let .Some(b) = tree.bounds(id) else { fail .MissingNode }
         let y = bounds.size().height.value - b.origin().y.value - b.size().height.value
         output.push_str("    {{${b.origin().x.value}, $y}, {${b.size().width.value}, ${b.size().height.value}}},\n")
     }
-    output.push_str("};\n")
+    output.push_str("};\n---\n")
+    output.push_str(header)
+    output.push_str("enum { BSUI_GRIP = ${BAR_GRIP.to_i32()}, BSUI_BUTTON = ${BAR_BUTTON.to_i32()}, BSUI_PAD = ${BAR_PAD.to_i32()}, BSUI_RADIUS = ${BAR_RADIUS.to_i32()} };\n")
+    output.push_str("#ifdef __cplusplus\nnamespace bsui {\nstruct Rect { int x, y, w, h; };\n")
+    emit_slots(mut output, "launcher", tree, bounds, actions)?
+    let btn = BAR_BUTTON
+    // Annotation tools | history | scroll, record, OCR, formula, translate | pin, save, close, copy, more
+    let editor: Vec<f32> = [btn, btn, btn, btn, btn, btn, btn, btn, btn, -9.0,
+                            btn, btn, -9.0, btn, btn, btn, btn, btn, -9.0,
+                            btn, btn, btn, btn, btn]
+    let recording: Vec<f32> = [76.0, 68.0, btn, btn, btn, btn, 22.0, -11.0,
+                               btn, btn, btn, btn, btn, btn, btn, btn, btn, btn, btn, -11.0,
+                               btn, btn, btn, btn]
+    sections(mut output, "pills", 42.0, 180.0, 0.0, 0.0, false, [42.0,-4.0,42.0,-4.0,42.0,-4.0,42.0])?
+    longshot_layout(mut output)?
+    toolbar(mut output, "editor", editor)?
+    toolbar(mut output, "recording", recording)?
+    sections(mut output, "workspace", 760.0, 540.0, 24.0, 16.0, false, [40.0,-12.0,180.0,-12.0,40.0,-12.0,160.0,-12.0,32.0])?
+    settings_layout(mut output)?
+    sections(mut output, "history", 700.0, 540.0, 16.0, 12.0, false, [38.0,-10.0,36.0,-14.0,0.0])?
+    sections(mut output, "shelf", 780.0, 520.0, 16.0, 12.0, false, [44.0,-10.0,0.0])?
+    sections(mut output, "collage", 1020.0, 640.0, 16.0, 16.0, true, [324.0,-14.0,0.0])?
+    output.push_str("} // namespace bsui\n#endif\n")
     std.bytes.Bytes.into_str_lossy(move output)
 }
 

@@ -8,6 +8,7 @@ Package {
     test_caps: [.Env, .Fs]
     deps: [
         Dep { name: "bloodsnap_core" }
+        Dep { name: "bloodsnap_ink", allow_ffi: true }
     ]
     ffi: Ffi {
         symbols: ["bloodsnap_mac_*"]

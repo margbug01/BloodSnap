@@ -27,8 +27,9 @@ elif [[ ${1:-} == --codes ]]; then
 else
   sources+=(mac/mac_vision_net.m)
 fi
+bash scripts/build-ink.sh macos "$work"
 clang -Os -fobjc-arc -std=c23 -Wall -Wextra -I mac "${sources[@]}" mac/mac_{app,capture,longshot,recording}.m \
-  -framework Accelerate -framework AppKit -framework ApplicationServices -framework AVFoundation \
+  "$work/ink.a" -framework Accelerate -framework AppKit -framework ApplicationServices -framework AVFoundation \
   -framework Carbon -framework CoreGraphics -framework CoreMedia -framework CoreServices -framework CoreText \
   -framework CoreVideo -framework Foundation -framework ImageIO -framework NaturalLanguage -framework QuartzCore \
   -framework ScreenCaptureKit -framework Security -framework ServiceManagement -framework UniformTypeIdentifiers \

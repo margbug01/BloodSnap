@@ -2,9 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-longshot-check.XXXXXX")
-trap 'rm -f "$work/check"; rmdir "$work"' EXIT
+trap 'rm -f "$work/check" "$work/ink.a"; rmdir "$work"' EXIT
+bash scripts/build-ink.sh macos "$work"
 clang -Os -fobjc-arc -std=c23 -Wall -Wextra -I mac scripts/check-longshot.m mac/mac_{overlay,vision_net,app,capture,longshot,recording}.m \
-  -framework Accelerate -framework AppKit -framework ApplicationServices -framework AVFoundation \
+  "$work/ink.a" -framework Accelerate -framework AppKit -framework ApplicationServices -framework AVFoundation \
   -framework Carbon -framework CoreGraphics -framework CoreMedia -framework CoreServices -framework CoreText \
   -framework CoreVideo -framework Foundation -framework ImageIO -framework NaturalLanguage -framework QuartzCore \
   -framework ScreenCaptureKit -framework Security -framework ServiceManagement -framework UniformTypeIdentifiers \

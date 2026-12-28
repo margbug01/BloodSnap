@@ -141,13 +141,14 @@ bool RecordingSession::start(const RecordingConfig& c,const wchar_t* path,std::w
     } else if((w|h)&1 || FAILED(writer->init(path,c.audio))) return fail(error,L"无法启动 H.264，请检查媒体功能包、文件路径和选区尺寸。");
     writer_=writer.release(); return true;
 }
-bool RecordingSession::push_frame(HBITMAP frame,std::wstring* error) {
+bool RecordingSession::push_frame(HBITMAP frame,std::wstring* error,LONGLONG timestamp) {
     auto writer=static_cast<Writer*>(writer_);
     BITMAP bm{};
     if(!writer || !GetObjectW(frame,sizeof bm,&bm) || bm.bmWidth!=writer->w || bm.bmHeight!=writer->h) return fail(error,L"录制画面尺寸不匹配");
     auto now=GetTickCount64();
     if(writer->last<0) writer->start=now;
-    LONGLONG time=std::max<LONGLONG>(writer->last+1,(now-writer->start)*10000);
+    if(timestamp < 0) timestamp = (now - writer->start) * 10000;
+    LONGLONG time=std::max(writer->last+1, timestamp);
     if(!(writer->gif ? writer->gifFrame(frame,time) : writer->videoFrame(frame,time))) return fail(error,L"写入录制帧失败");
     writer->last=time; return true;
 }

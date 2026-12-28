@@ -1,44 +1,63 @@
-#define NOMINMAX
-#include <windows.h>
+#include "editor_bar.h"
+#include "preferences.h"
+#include "editor_menu.h"
+#include "window_snap.h"
+#include "editor_pills.h"
+#include "capture_effects.h"
+#include "../ui/annotation_geometry.h"
 #include <windowsx.h>
+#include <wtsapi32.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cwchar>
-#include <wtsapi32.h>
-#include <vector>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <variant>
 #include <string>
-
-bool deliver(HWND owner, HBITMAP cropped, int action);
+#include <vector>
 
 namespace {
+
 enum class Phase { Ready, Selecting, Drawing, Done };
-enum class Command { Select, Box, Oval, Line, Arrow, Brush, Mosaic, Cover, Label, Undo, Text, Translate, Pin, Save, Copy, Cancel };
-struct Button {
-    Command command;
-    const wchar_t* title;
-    const wchar_t* glyph;
-    int key;
-    bool ctrl;
-};
-// Segoe MDL2 Assets ships with both supported Windows versions.
-constexpr Button buttons[] = {
-    {Command::Select,L"框选 V",L"\uE8B0",'V',false}, {Command::Box,L"矩形 R",L"\uE739",'R',false},
-    {Command::Oval,L"椭圆 E",L"○",'E',false}, {Command::Line,L"直线 L",L"╱",'L',false},
-    {Command::Label,L"文字 T",L"T",'T',false}, {Command::Cover,L"遮挡 K",L"■",'K',false},
-    {Command::Translate,L"翻译 Y",L"译",'Y',false},
-    {Command::Brush,L"画笔 B",L"\uE70F",'B',false}, {Command::Arrow,L"箭头 A",L"↗",'A',false},
-    {Command::Mosaic,L"马赛克 M",L"\uE80A",'M',false}, {Command::Undo,L"撤销 Ctrl+Z",L"\uE7A7",'Z',true},
-    {Command::Text,L"识字 O",L"A",'O',false}, {Command::Pin,L"贴图 P",L"\uE718",'P',false},
-    {Command::Save,L"保存 Ctrl+S",L"\uE896",'S',true}, {Command::Cancel,L"取消 Esc",L"\uE711",VK_ESCAPE,false},
-    {Command::Copy,L"复制 Ctrl+C",L"\uE8C8",'C',true}
-};
-constexpr int count = sizeof buttons / sizeof *buttons;
-constexpr COLORREF accent = RGB(51,136,255);
-constexpr COLORREF ink = RGB(255,70,63);
+const auto kPalette = [] {
+    std::array<COLORREF, 6> colors{};
+    for (int i = 0; i < static_cast<int>(colors.size()); ++i) {
+        auto rgb = bs_annotation_palette(i);
+        colors[i] = RGB(rgb >> 16, rgb >> 8, rgb);
+    }
+    return colors;
+}();
+
+constexpr int kThicknessPresets[3] = {2, 5, 10};
+
+bool freehand(Command tool) {
+    return tool == Command::Brush || tool == Command::Highlight;
+}
+
+bool toolUsesColor(Command cmd) {
+    switch (cmd) {
+    case Command::Box:
+    case Command::Oval:
+    case Command::Line:
+    case Command::Arrow:
+    case Command::Brush:
+    case Command::Highlight:
+    case Command::Step:
+    case Command::Label:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool toolHasStyleBar(Command cmd) {
+    return toolUsesColor(cmd) || cmd == Command::Mosaic;
+}
 
 RECT span(POINT a, POINT b) {
-    return {std::min(a.x,b.x), std::min(a.y,b.y), std::max(a.x,b.x)+1, std::max(a.y,b.y)+1};
+    return {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x) + 1, std::max(a.y, b.y) + 1};
 }
 
 struct Surface {
@@ -47,12 +66,14 @@ struct Surface {
     HGDIOBJ previous;
     bool owned;
     Surface(HDC reference, int width, int height, HBITMAP source = nullptr)
-        : dc(CreateCompatibleDC(reference)), bitmap(source ? source : CreateCompatibleBitmap(reference,width,height)),
-          previous(dc && bitmap ? SelectObject(dc,bitmap) : nullptr), owned(!source) {}
+        : dc(CreateCompatibleDC(reference)),
+          bitmap(source ? source : CreateCompatibleBitmap(reference, width, height)),
+          previous(dc && bitmap ? SelectObject(dc, bitmap) : nullptr),
+          owned(!source) {}
     Surface(const Surface&) = delete;
     Surface& operator=(const Surface&) = delete;
     void detach() {
-        if (previous) SelectObject(dc,previous);
+        if (previous) SelectObject(dc, previous);
         previous = nullptr;
     }
     ~Surface() {
@@ -62,484 +83,1761 @@ struct Surface {
     }
 };
 
-struct Mark {
-    Command tool;
-    std::vector<POINT> points;
-    std::wstring label{};
-    int thickness=3;
+#include "mark_renderer.h"
 
-    bool paint(HDC out, HDC source) const {
-        POINT a = points.front(), b = points.back();
-        RECT r = span(a,b);
-        if (tool == Command::Mosaic) {
-            int w = r.right-r.left, h = r.bottom-r.top;
-            int sw = (w+13)/14, sh = (h+13)/14;
-            Surface pixels(source,sw,sh);
-            if (!pixels.previous) return false;
-            SetStretchBltMode(pixels.dc,HALFTONE);
-            SetBrushOrgEx(pixels.dc,0,0,nullptr);
-            return StretchBlt(pixels.dc,0,0,sw,sh,source,r.left,r.top,w,h,SRCCOPY) &&
-                   StretchBlt(out,r.left,r.top,w,h,pixels.dc,0,0,sw,sh,SRCCOPY);
-        }
-        if (tool == Command::Label) {
-            HFONT font=CreateFontW(-thickness*4-12,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,ANTIALIASED_QUALITY,0,L"Microsoft YaHei UI");
-            auto previous=SelectObject(out,font);
-            SetBkMode(out,TRANSPARENT); SetTextColor(out,ink);
-            bool ok=TextOutW(out,a.x,a.y,label.c_str(),int(label.size()));
-            SelectObject(out,previous); DeleteObject(font); return ok;
-        }
-        if (tool == Command::Cover) return FillRect(out,&r,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        if (tool == Command::Oval) return Ellipse(out,r.left,r.top,r.right,r.bottom);
-        if (tool == Command::Box) return Rectangle(out,r.left,r.top,r.right,r.bottom);
-        if (tool == Command::Brush || tool == Command::Line) return Polyline(out,points.data(),static_cast<int>(points.size()));
-        double angle = std::atan2(b.y-a.y,b.x-a.x);
-        double size = std::min(18.0, std::hypot(b.x-a.x,b.y-a.y)*0.6);
-        auto wing = [&](double offset) -> POINT {
-            return {b.x-std::lround(size*std::cos(angle+offset)), b.y-std::lround(size*std::sin(angle+offset))};
-        };
-        POINT arrow[] = {a,b,wing(0.46),b,wing(-0.46)};
-        return Polyline(out,arrow,5);
-    }
+struct StyleItem {
+    enum class Kind { Thickness, Slider, Color, Pen, Highlight };
+    Kind kind;
+    int value;
+    RECT rect;
 };
-
-void panel(HDC dc, RECT r, COLORREF background, const wchar_t* title = nullptr, COLORREF text = RGB(244,247,250)) {
-    SetDCBrushColor(dc,background);
-    RoundRect(dc,r.left,r.top,r.right,r.bottom,12,12);
-    if (title) {
-        SetTextColor(dc,text);
-        DrawTextW(dc,title,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
-    }
-}
 
 struct Editor {
     HDC source;
     RECT bounds;
+    std::unique_ptr<Surface> backbuf;
+    std::unique_ptr<Surface> dimmed;
     RECT selection{};
-    RECT toolbar{};
+    EditorBar bar;
+    editorPills::Column pills;
+    captureEffects::Effects effects;
+    windowSnap::Index targets;
+    windowSnap::Detector detector;
+    RECT suggested{}, pendingClick{};
+    RECT detectorMonitor{};
+    // A short grace period bridges gaps between controls. Its deadline belongs
+    // to the candidate, so motion within that candidate cannot postpone it.
+    static constexpr UINT edgeDelay = 24, probeDelay = 16;
+    static constexpr UINT_PTR edgeTimer = 75;
+    RECT deferred{};
+    ULONGLONG hoverDue = 0;
+    bool probeScheduled = false;
+    struct LensSide { bool left = false, above = false; } lensSide;
+    bool draggingBar = false;
+    POINT gripOffset{};
+    RECT barMonitor{};
+    RECT stylebar{};
+    RECT inputBox{};
+    std::vector<StyleItem> styleItems;
+
     Phase phase = Phase::Ready;
     Command tool = Command::Select;
     POINT origin{};
+    POINT cursor{};
+    bool hasCursor = false;
+    bool trackingLeave = false;
     std::vector<Mark> marks;
-    int hover = -1;
-    int action = 0;
-    int onSelect = 0;
-    int thickness = 3;
-    HWND input = nullptr;
-    void endLabel(HWND window,bool accept) {
-        if(!input) return;
-        std::wstring value(GetWindowTextLengthW(input)+1,0);
-        value.resize(GetWindowTextW(input,value.data(),int(value.size())));
-        if(accept && !value.empty()) marks.push_back({Command::Label,{origin},value,thickness});
-        DestroyWindow(input); input=nullptr;
-        SetFocus(window); InvalidateRect(window,nullptr,FALSE);
+    // A completed mark stays selected until the next drawing or tool change.
+    // History stores just the old style for edits, never a copy of a stroke's points.
+    struct Style { int width, font; COLORREF color; };
+    std::vector<std::optional<Style>> undo;
+    std::vector<std::variant<Mark, Style>> redo;
+    bool editingLast = false, sliderCheckpoint = false;
+
+    void committed() {
+        undo.emplace_back(std::nullopt);
+        redo.clear();
+        editingLast = true;
     }
-    int cell = 34, dpi = 96;
-    HFONT font = nullptr, icons = nullptr;
+
+    static Style styleOf(const Mark& m) { return {m.thickness, m.fontSize, m.color}; }
+    void applyStyle(Style style) {
+        Mark& m = marks.back();
+        m.thickness = style.width;
+        m.fontSize = style.font;
+        m.color = style.color;
+        if (m.tool == tool) {
+            if (tool == Command::Label) fontSize = int(std::lround(m.fontSize / m.scale));
+            else thickness = m.thickness;
+            activeColor() = m.color;
+        }
+    }
+    void restore(bool forward) {
+        if (forward) {
+            if (redo.empty()) return;
+            if (auto style = std::get_if<Style>(&redo.back())) {
+                undo.emplace_back(styleOf(marks.back()));
+                applyStyle(*style);
+            } else {
+                undo.emplace_back(std::nullopt);
+                marks.push_back(std::move(std::get<Mark>(redo.back())));
+                applyStyle(styleOf(marks.back()));
+            }
+            redo.pop_back();
+            editingLast = marks.back().tool == tool;
+        } else {
+            if (undo.empty()) return;
+            if (undo.back()) {
+                redo.emplace_back(styleOf(marks.back()));
+                applyStyle(*undo.back());
+                editingLast = marks.back().tool == tool;
+            } else {
+                redo.emplace_back(std::move(marks.back()));
+                marks.pop_back();
+                editingLast = false;
+            }
+            undo.pop_back();
+        }
+    }
+    // Conservative bounds for repainting only. Export always renders every mark,
+    // including redactions. Wrapped text can extend to the bottom of the crop.
+    RECT markBounds(const Mark& mark) const {
+        if (mark.points.empty() || mark.tool == Command::Label) return selection;
+        RECT box = span(mark.points.front(), mark.points.back());
+        if (freehand(mark.tool)) {
+            for (POINT p : mark.points) {
+                box.left = std::min(box.left, p.x);
+                box.top = std::min(box.top, p.y);
+                box.right = std::max(box.right, p.x + 1);
+                box.bottom = std::max(box.bottom, p.y + 1);
+            }
+        }
+        int pad = int(std::ceil(mark.scale * (mark.thickness * 6 + 16)));
+        InflateRect(&box, pad, pad);
+        RECT result{};
+        IntersectRect(&result, &box, &selection);
+        return result;
+    }
+    void invalidateLast(HWND window) const {
+        if (marks.empty()) return;
+        RECT r = markBounds(marks.back());
+        InvalidateRect(window, &r, FALSE);
+    }
+    void updateStyle(HWND window) {
+        if (input) resizeLabel(window);
+        if (editingLast && !input && !marks.empty() && marks.back().tool == tool) {
+            auto& m = marks.back();
+            int width = tool == Command::Label ? m.thickness : thickness;
+            int font = tool == Command::Label ? int(std::lround(fontSize * m.scale)) : m.fontSize;
+            if (m.color != activeColor() || width != m.thickness || font != m.fontSize) {
+                if (!draggingSize || !sliderCheckpoint) {
+                    undo.emplace_back(styleOf(m));
+                    redo.clear();
+                    sliderCheckpoint = draggingSize;
+                }
+                invalidateLast(window);
+                m.color = activeColor();
+                m.thickness = width;
+                m.fontSize = font;
+                invalidateLast(window);
+                InvalidateRect(window, &bar.frame, FALSE);
+            }
+        }
+        InvalidateRect(window, &stylebar, FALSE);
+    }
+    int nextStep() const {
+        for (auto i = marks.rbegin(); i != marks.rend(); ++i) {
+            if (i->tool == Command::Step) return i->number + 1;
+        }
+        return 1;
+    }
+    int hover = -1;
+    int styleHover = -1;
+    CaptureAction action = CaptureAction::None;
+    CaptureAction onSelect = CaptureAction::None;
+    bool inDialog = false;
+    int thickness = std::clamp(capturePrefs.penWidth, 1, 18);
+    int fontSize = std::clamp(capturePrefs.fontSize, 12, 64);
+    COLORREF inkColor = kPalette[0];
+    COLORREF highlightColor = kPalette[2];
+    COLORREF& activeColor() { return tool == Command::Highlight ? highlightColor : inkColor; }
+    int activeSize() const { return tool == Command::Label ? fontSize : thickness; }
+    int presetSize(int width) const { return tool == Command::Label ? bs_annotation_font_size(width) : width; }
+    void setSize(int value) {
+        if (tool == Command::Label) fontSize = std::clamp(value, 12, 64);
+        else thickness = std::clamp(value, 1, 18);
+    }
+    RECT slider{};
+    bool draggingSize = false;
+    void slide(int x) {
+        int w = slider.right - slider.left;
+        int pos = std::clamp<int>(x - slider.left, 0, w);
+        setSize(tool == Command::Label ? 12 + MulDiv(pos, 52, w) : 1 + MulDiv(pos, 17, w));
+    }
+
+    HWND input = nullptr;
+    HFONT inputFont = nullptr;
+    HBRUSH inputBrush = nullptr;
+    WNDPROC editProc = nullptr;
+    bool composing = false;
+    int editContentWidth = 0;
+    int editFontSize = 0;
+
+    UINT dpi = 96;
     int handleIndex = -1;
     RECT original{};
-    Editor(HDC dc, RECT area) : source(dc), bounds(area) {}
+
+    bool dim(HDC target, const RECT& r) const {
+        int w = r.right - r.left, h = r.bottom - r.top;
+        return PatBlt(target, r.left, r.top, w, h, BLACKNESS) &&
+               AlphaBlend(target, r.left, r.top, w, h, source, r.left, r.top, w, h, {AC_SRC_OVER, 0, 135, 0});
+    }
+
+    Editor(HDC dc, RECT area, bool fullScreen = false) : source(dc), bounds(area) {
+        inputBrush = CreateSolidBrush(RGB(26, 30, 39));
+        int w = area.right - area.left;
+        int h = area.bottom - area.top;
+        if (w > 0 && h > 0) {
+            auto bb = std::make_unique<Surface>(dc, w, h);
+            if (bb->previous) backbuf = std::move(bb);
+            // Cache the stationary veil for transitions between a control and a
+            // whole window. Bound extra storage to 64 MiB on a 32-bit desktop.
+            if (!fullScreen && backbuf && 1LL * w * h <= 16 * 1024 * 1024) {
+                auto layer = std::make_unique<Surface>(dc, w, h);
+                if (layer->previous && dim(layer->dc, bounds)) dimmed = std::move(layer);
+            }
+        }
+    }
     ~Editor() {
-        if (font) DeleteObject(font);
-        if (icons) DeleteObject(icons);
+        if (inputFont) DeleteObject(inputFont);
+        if (inputBrush) DeleteObject(inputBrush);
     }
-    int px(int n) const { return MulDiv(n,dpi,96); }
-    void metrics(HWND window) {
-        int next = GetDpiForWindow(window);
-        if (font && icons && dpi == next) return;
-        dpi = next ? next : 96;
-        if (font) DeleteObject(font);
-        if (icons) DeleteObject(icons);
-        font = CreateFontW(-px(13),0,0,0,FW_MEDIUM,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
-                           CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
-        icons = CreateFontW(-px(16),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
-                            CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe MDL2 Assets");
+
+    int px(int n) const { return ui::px(n, dpi); }
+    float pxf(float n) const { return ui::pxf(n, dpi); }
+
+    // The capture window spans the virtual desktop. Its own DPI can belong to
+    // a different monitor from the selection or the dragged toolbar.
+    void layoutBar(HWND window, POINT p) {
+        barMonitor = monitorBoundsAt(window, p);
+        dpi = monitorDpi(window, p);
+        bar.layout(dpi, barMonitor.right - barMonitor.left - 2 * px(8));
     }
-    std::array<POINT,8> handles() const {
-        auto [l,t,r,b] = selection;
-        LONG x=(l+r)/2, y=(t+b)/2;
-        return {{{l,t},{x,t},{r,t},{r,y},{r,b},{x,b},{l,b},{l,y}}};
+
+    static UINT monitorDpi(HWND window, POINT p) {
+        UINT result = ui::windowDpi(window);
+        HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (shcore) {
+            using MonitorDpi = HRESULT (WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            auto query = reinterpret_cast<MonitorDpi>(reinterpret_cast<void*>(GetProcAddress(shcore, "GetDpiForMonitor")));
+            ClientToScreen(window, &p);
+            UINT x = 0, y = 0;
+            if (query && SUCCEEDED(query(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), 0, &x, &y)) && x) result = x;
+            FreeLibrary(shcore);
+        }
+        return result;
     }
+
+    RECT monitorBoundsAt(HWND window, POINT p) const {
+        if (!window) return bounds;
+        POINT screenPt = p;
+        ClientToScreen(window, &screenPt);
+        MONITORINFO info{};
+        info.cbSize = sizeof info;
+        if (!GetMonitorInfoW(MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST), &info)) {
+            return bounds;
+        }
+        RECT m = info.rcMonitor;
+        MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&m), 2);
+        return m;
+    }
+
+    std::array<POINT, 8> handles() const {
+        auto [l, t, r, b] = selection;
+        LONG x = (l + r) / 2;
+        LONG y = (t + b) / 2;
+        return {{{l, t}, {x, t}, {r, t}, {r, y}, {r, b}, {x, b}, {l, b}, {l, y}}};
+    }
+
     int handleAt(POINT p) const {
         if (IsRectEmpty(&selection)) return -1;
-        int best=-1;
-        double distance=px(9);
-        auto points=handles();
-        for (int i=0;i<8;++i) {
-            double d=std::hypot(p.x-points[i].x,p.y-points[i].y);
-            if (d<distance) { best=i; distance=d; }
+        int best = -1;
+        double bestDist = px(10);
+        auto pts = handles();
+        for (int i = 0; i < 8; ++i) {
+            double d = std::hypot(p.x - pts[i].x, p.y - pts[i].y);
+            if (d < bestDist) {
+                best = i;
+                bestDist = d;
+            }
         }
         return best;
     }
 
+    void layoutStyleBar(const RECT& mon) {
+        layoutStyles(mon);
+        pills.layout(dpi, selection, mon, bar.frame, stylebar);
+    }
+
+    void layoutStyles(const RECT& mon) {
+        styleItems.clear();
+        stylebar = {};
+        if (IsRectEmpty(&selection) || IsRectEmpty(&bar.frame) || !toolHasStyleBar(tool)) return;
+
+        const bool hasColor = toolUsesColor(tool);
+        int pad = px(4), h = px(32), gapX = px(1);
+        int available = mon.right - mon.left - 2 * px(8);
+        int x = pad, row = 0, totalW = 0;
+        auto item = [&](StyleItem::Kind kind, int value, int w) {
+            RECT r{x, row + pad, x + px(w), row + h - pad};
+            styleItems.push_back({kind, value, r});
+            x = r.right + gapX;
+            totalW = std::max(totalW, x + pad - gapX);
+        };
+        auto group = [&](int width) {
+            if (x > pad && x + width + px(7) + pad > available) {
+                x = pad;
+                row += h - pad;
+            } else if (x > pad) x += px(7);
+        };
+        if (freehand(tool)) {
+            item(StyleItem::Kind::Pen, 0, 25);
+            item(StyleItem::Kind::Highlight, 0, 25);
+        }
+        group(3 * (px(17) + gapX) + px(86));
+        for (int width : kThicknessPresets) {
+            item(StyleItem::Kind::Thickness, width, 17);
+        }
+        item(StyleItem::Kind::Slider, 0, 86);
+        if (hasColor) {
+            group(6 * (px(18) + gapX) - gapX);
+            for (int i = 0; i < 6; ++i) item(StyleItem::Kind::Color, i, 18);
+        }
+        int totalH = row + h;
+
+        // Anchor centered beneath the active tool button.
+        int anchorCenter = (bar.frame.left + bar.frame.right) / 2;
+        for (int i = 0; i < kToolbarCount; ++i) {
+            if (kToolbarItems[i].command == toolbarTool(tool)) {
+                anchorCenter = (bar.slots[i].left + bar.slots[i].right) / 2;
+                break;
+            }
+        }
+        int sx = std::clamp<int>(anchorCenter - totalW / 2, mon.left + px(8), std::max(mon.left + px(8), mon.right - totalW - px(8)));
+        int gap = px(6);
+        int sy = bar.frame.bottom + gap;
+        bool toolbarAboveSelection = bar.frame.bottom <= selection.top;
+        if (toolbarAboveSelection && bar.frame.top - gap - totalH >= mon.top + px(8)) {
+            sy = bar.frame.top - gap - totalH;
+        } else if (sy + totalH > mon.bottom - px(8)) {
+            sy = bar.frame.top - gap - totalH;
+        }
+        sy = std::clamp<int>(sy, mon.top + px(8), std::max(mon.top + px(8), mon.bottom - totalH - px(8)));
+        stylebar = {sx, sy, sx + totalW, sy + totalH};
+
+        for (auto& item : styleItems) {
+            OffsetRect(&item.rect, sx, sy);
+            if (item.kind == StyleItem::Kind::Slider) {
+                slider = item.rect;
+                slider.left += px(6);
+                slider.right -= px(26);
+            }
+        }
+    }
+
     void position(HWND window, POINT p) {
-        ClientToScreen(window,&p);
-        MONITORINFO info{};
-        info.cbSize = sizeof info;
-        if (!GetMonitorInfoW(MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST),&info)) return;
-        RECT m = info.rcMonitor;
-        MapWindowPoints(nullptr,window,reinterpret_cast<POINT*>(&m),2);
-        metrics(window);
-        cell = std::min<int>(px(34),(m.right-m.left-24)/count);
-        int w = count*cell+8, h = px(40);
-        int x = std::clamp<int>(selection.right-w,m.left+8,m.right-w-8);
-        int y = selection.bottom+px(12);
-        if (y+h+8 > m.bottom) y = selection.top-h-px(12);
-        if (y < m.top+8) y = std::min(selection.bottom,m.bottom)-h-12;
-        y = std::clamp<int>(y,m.top+8,m.bottom-h-8);
-        toolbar = {x,y,x+w,y+h};
+        layoutBar(window, p);
+        RECT m = barMonitor;
+        int w = bar.frame.right, h = bar.frame.bottom;
+        int y = selection.bottom + px(12);
+        if (y + h + px(8) > m.bottom) y = selection.top - h - px(12);
+        if (y < m.top + px(8)) y = std::min<int>(selection.bottom, m.bottom) - h - px(10);
+        bar.move(selection.right - w, y, m);
+        layoutStyleBar(m);
     }
 
-    int hit(POINT p) const {
-        RECT inside = toolbar;
-        InflateRect(&inside,-4,-4);
-        if (!PtInRect(&inside,p)) return -1;
-        int i=(p.x-inside.left)/cell;
-        return buttons[i].command==Command::Undo && marks.empty() ? -1 : i;
+    int hitStyleBar(POINT p) const {
+        if (IsRectEmpty(&stylebar) || !PtInRect(&stylebar, p)) return -1;
+        for (int i = 0; i < static_cast<int>(styleItems.size()); ++i) {
+            if (PtInRect(&styleItems[i].rect, p)) return i;
+        }
+        return -1;
     }
 
-    bool render(HDC dc) const {
+    // Composition messages are sent directly to the edit control, not queued
+    // through our modal loop. Keep Return/Escape available to the IME until it ends.
+    static LRESULT CALLBACK labelProc(HWND edit, UINT msg, WPARAM key, LPARAM data) {
+        auto* self = reinterpret_cast<Editor*>(GetWindowLongPtrW(edit, GWLP_USERDATA));
+        if (msg == WM_IME_STARTCOMPOSITION) self->composing = true;
+        if (msg == WM_IME_ENDCOMPOSITION) self->composing = false;
+        return CallWindowProcW(self->editProc, edit, msg, key, data);
+    }
+
+    std::wstring labelText() const {
+        int len = GetWindowTextLengthW(input);
+        std::wstring text(size_t(len + 1), L'\0');
+        text.resize(GetWindowTextW(input, text.data(), len + 1));
+        return text;
+    }
+
+    void resizeLabel(HWND window) {
+        if (!input) return;
+        if (editFontSize != px(fontSize)) {
+            HFONT font = markLabelFont(px(fontSize));
+            if (font) {
+                editFontSize = px(fontSize);
+                SendMessageW(input, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+                if (inputFont) DeleteObject(inputFont);
+                inputFont = font;
+            }
+        }
+        SIZE measured = measureMarkLabel(source, labelText(), editFontSize, editContentWidth);
+        int h = std::min<int>(selection.bottom - origin.y, std::max<int>(editFontSize * 3 / 2, measured.cy + px(6)));
+        RECT old = inputBox;
+        inputBox = {origin.x, origin.y, origin.x + editContentWidth, origin.y + h};
+        InflateRect(&inputBox, px(8), px(5));
+        if (!EqualRect(&old, &inputBox)) {
+            SetWindowPos(input, nullptr, origin.x, origin.y, editContentWidth, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            RECT format{0, 0, editContentWidth, h};
+            SendMessageW(input, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&format));
+            SendMessageW(input, EM_SCROLLCARET, 0, 0);
+            InvalidateRect(window, &old, FALSE);
+            InvalidateRect(window, &inputBox, FALSE);
+        }
+        InvalidateRect(input, nullptr, TRUE);
+    }
+
+    void beginLabel(HWND window, POINT p) {
+        int minWidth = std::min<int>(px(100), selection.right - selection.left);
+        origin.x = std::min<LONG>(p.x, selection.right - minWidth);
+        origin.y = std::max<LONG>(selection.top, std::min<LONG>(p.y, selection.bottom - px(fontSize * 3 / 2)));
+        editContentWidth = std::min<int>(px(340), selection.right - origin.x);
+        input = CreateWindowExW(0, L"EDIT", nullptr, WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                                origin.x, origin.y, editContentWidth, px(fontSize * 2),
+                                window, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!input) return;
+        SetWindowLongPtrW(input, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        editProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(input, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(labelProc)));
+        SendMessageW(input, EM_SETLIMITTEXT, 4096, 0);
+        SendMessageW(input, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+        resizeLabel(window);
+        ShowWindow(input, SW_SHOW);
+        SetFocus(input);
+    }
+
+    void endLabel(HWND window, bool accept) {
+        if (!input) return;
+        std::wstring value = labelText();
+        if (accept && !value.empty()) {
+            POINT limit{origin.x + editContentWidth, origin.y};
+            marks.push_back({Command::Label, {origin, limit}, std::move(value), thickness, inkColor, editFontSize, 1, dpi / 96.f});
+            committed();
+        }
+        DestroyWindow(input);
+        input = nullptr;
+        composing = false;
+        editFontSize = 0;
+        inputBox = {};
+        if (inputFont) {
+            DeleteObject(inputFont);
+            inputFont = nullptr;
+        }
+        SetFocus(window);
+        InvalidateRect(window, nullptr, FALSE);
+    }
+
+    bool render(HDC dc, int ox, int oy, bool previewOnly = false) const {
         if (marks.empty()) return true;
         int saved = SaveDC(dc);
         if (!saved) return false;
-        IntersectClipRect(dc,selection.left,selection.top,selection.right,selection.bottom);
-        HPEN pen=nullptr;
-        int width=0;
-        SelectObject(dc,GetStockObject(NULL_BRUSH));
-        SetStretchBltMode(dc,COLORONCOLOR);
-        bool ok=true;
-        for(const auto& mark:marks) {
-            if(width!=mark.thickness) {
-                width=mark.thickness;
-                HPEN next=CreatePen(PS_SOLID,width,ink);
-                if(!next) { ok=false; break; }
-                SelectObject(dc,next);
-                if(pen) DeleteObject(pen);
-                pen=next;
+        IntersectClipRect(dc, selection.left - ox, selection.top - oy, selection.right - ox, selection.bottom - oy);
+        bool ok = true;
+        for (const auto& mark : marks) {
+            if (previewOnly) {
+                RECT r = markBounds(mark);
+                if (!RectVisible(dc, &r)) continue;
             }
-            if(!mark.paint(dc,source)) { ok=false; break; }
+            if (!mark.paint(dc, source, ox, oy, bounds)) {
+                ok = false;
+                break;
+            }
         }
-        RestoreDC(dc,saved);
-        if (pen) DeleteObject(pen);
+        RestoreDC(dc, saved);
         return ok;
     }
 
-    void preview(HDC dc, RECT dirty) const {
-        BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,source,dirty.left,dirty.top,SRCCOPY);
-        int saved = SaveDC(dc);
-        ExcludeClipRect(dc,selection.left,selection.top,selection.right,selection.bottom);
-        Surface shade(source,1,1);
-        if (shade.previous) {
-            PatBlt(shade.dc,0,0,1,1,BLACKNESS);
-            AlphaBlend(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,
-                       shade.dc,0,0,1,1,{AC_SRC_OVER,0,120,0});
+    RECT sizePill(HWND window, RECT selection, wchar_t (&label)[64]) const {
+        RECT m = monitorBoundsAt(window, {selection.left, selection.top});
+        if (capturePrefs.coordinates) {
+            std::swprintf(label, std::size(label), L"%ld,%ld  %ld × %ld  px",
+                          selection.left, selection.top, selection.right - selection.left, selection.bottom - selection.top);
+        } else {
+            std::swprintf(label, std::size(label), L"%ld × %ld  px",
+                          selection.right - selection.left, selection.bottom - selection.top);
         }
-        RestoreDC(dc,saved);
-        if (IsRectEmpty(&selection)) return;
-        render(dc);
-        SelectObject(dc,GetStockObject(DC_BRUSH));
-        SelectObject(dc,GetStockObject(NULL_PEN));
-        SelectObject(dc,font ? static_cast<HGDIOBJ>(font) : GetStockObject(DEFAULT_GUI_FONT));
-        SetBkMode(dc,TRANSPARENT);
-        SetDCBrushColor(dc,accent);
-        RECT frame = selection;
-        auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-        int stroke=px(2);
-        InflateRect(&frame,stroke/2,stroke/2);
-        for (int i=0;i<stroke;++i) {
-            FrameRect(dc,&frame,brush);
-            InflateRect(&frame,-1,-1);
+        const int margin = px(6), gap = px(8);
+        const int textW = ui::measureTextWidth(source, label, dpi, 14, FW_MEDIUM, ui::monoFontFamily());
+        const int w = std::min<int>(textW + px(24), std::max<int>(1, m.right - m.left - 2 * margin));
+        const int h = px(32);
+        int x = std::clamp<int>(selection.left, m.left + margin, std::max<int>(m.left + margin, m.right - w - margin));
+        RECT occupied{};
+        if (phase == Phase::Ready) UnionRect(&occupied, &bar.frame, &stylebar);
+        RECT badge{x, m.top + margin, x + w, m.top + margin + h};
+        for (int y : {int(selection.top) - h - gap, int(selection.top) + gap,
+                      int(occupied.top) - h - gap, int(occupied.bottom) + gap}) {
+            if (y < m.top + margin || y + h > m.bottom - margin) continue;
+            RECT r{x, y, x + w, y + h}, overlap{};
+            if (!IntersectRect(&overlap, &r, &occupied)) { badge = r; break; }
         }
-        if (phase==Phase::Drawing) return;
-        for (auto pt : handles()) {
-            int r=px(6);
-            SetDCBrushColor(dc,RGB(255,255,255));
-            Ellipse(dc,pt.x-r,pt.y-r,pt.x+r+1,pt.y+r+1);
-            r=px(4);
-            SetDCBrushColor(dc,accent);
-            Ellipse(dc,pt.x-r,pt.y-r,pt.x+r+1,pt.y+r+1);
+        RECT intersection{};
+        if (phase == Phase::Ready && IntersectRect(&intersection, &badge, &pills.frame)) {
+            int left = pills.frame.left - gap - w;
+            x = left >= m.left + margin ? left : pills.frame.right + gap;
+            OffsetRect(&badge, std::min<int>(x, m.right - margin - w) - badge.left, 0);
         }
-        const auto dark = RGB(25,25,28);
-        wchar_t size[80];
-        swprintf(size,80,L"%ld,%ld  %ld × %ld  px",selection.left,selection.top,
-                 selection.right-selection.left,selection.bottom-selection.top);
-        SIZE measured{};
-        GetTextExtentPoint32W(dc,size,static_cast<int>(wcslen(size)),&measured);
-        int w=measured.cx+px(22), h=px(28);
-        int x=std::max<int>(0,std::min<int>(selection.left,bounds.right-w));
-        int y=selection.top-h-px(7);
-        if (y<0) y=selection.top+px(8);
-        RECT badge{x,y,x+w,y+h}, overlap{};
-        if (phase==Phase::Ready && IntersectRect(&overlap,&badge,&toolbar)) {
-            int top=toolbar.top-h-px(6);
-            OffsetRect(&badge,0,(top>=0 ? top : toolbar.bottom+px(6))-y);
+        return badge;
+    }
+
+    void drawSizePill(Gdiplus::Graphics& g, HWND window, RECT selection) const {
+        wchar_t label[64];
+        auto rf = ui::toRectF(sizePill(window, selection, label));
+        if (!g.IsVisible(rf)) return;
+        ui::fillRoundedRect(g, rf, pxf(8.0f), Gdiplus::Color(190, 26, 26, 29));
+        ui::drawTextGdip(g, rf, label, dpi, 14.0f, false, ui::colors::hudText(250),
+                         Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter,
+                         ui::monoFontFamily(), false);
+    }
+
+    RECT lensRect(HWND window, POINT p, LensSide* remember = nullptr) const {
+        RECT m = monitorBoundsAt(window, p);
+        int cardW = px(164);
+        int cardH = px(capturePrefs.coordinates ? 124 : 104);
+        // Once flipped, require extra clearance before switching back. A one-pixel
+        // wobble near the screen edge must not throw the lens across the cursor.
+        int rightRoom = m.right - px(8) - (p.x + px(18) + cardW);
+        int bottomRoom = m.bottom - px(8) - (p.y + px(20) + cardH);
+        bool left = rightRoom < 0 || (lensSide.left && rightRoom < px(24) && p.x - px(18) - cardW >= m.left + px(8));
+        bool above = bottomRoom < 0 || (lensSide.above && bottomRoom < px(24) && p.y - px(20) - cardH >= m.top + px(8));
+        if (remember) *remember = {left, above};
+        int lx = left ? p.x - cardW - px(18) : p.x + px(18);
+        int ly = above ? p.y - cardH - px(20) : p.y + px(20);
+        lx = std::clamp<int>(lx, m.left + px(8), std::max(m.left + px(8), m.right - cardW - px(8)));
+        ly = std::clamp<int>(ly, m.top + px(8), std::max(m.top + px(8), m.bottom - cardH - px(8)));
+
+        return {lx, ly, lx + cardW, ly + cardH};
+    }
+
+    void drawMagnifier(HDC bufDc, Gdiplus::Graphics& g, HWND window) const {
+        if (!capturePrefs.magnifier || !hasCursor || (!IsRectEmpty(&selection) && phase != Phase::Selecting)) return;
+        if (phase == Phase::Ready && (PtInRect(&bar.frame, cursor) || PtInRect(&stylebar, cursor))) return;
+        RECT lens = lensRect(window, cursor);
+        int lx = lens.left, ly = lens.top, cardW = lens.right - lx, cardH = lens.bottom - ly;
+        int pad = px(4), zoomW = cardW - pad * 2, zoomH = px(70);
+        auto card = ui::toRectF(lens);
+        float rad = pxf(10.0f);
+        ui::drawSoftShadow(g, card, rad, pxf(2.5f), 58);
+        ui::fillRoundedRect(g, card, rad, ui::colors::hudBgElevated(244));
+        ui::strokeRoundedRect(g, card, rad, ui::colors::hudBorder(52), 1.0f);
+
+        // Zoomed 15x7 pixel patch centered on cursor.
+        int cx = std::clamp<int>(cursor.x, bounds.left, bounds.right - 1);
+        int cy = std::clamp<int>(cursor.y, bounds.top, bounds.bottom - 1);
+        constexpr int cols = 15;
+        constexpr int rows = 7;
+        int zx = lx + pad;
+        int zy = ly + pad;
+
+        Gdiplus::RectF zrf(static_cast<float>(zx), static_cast<float>(zy),
+                           static_cast<float>(zoomW), static_cast<float>(zoomH));
+        ui::fillRoundedRect(g, zrf, pxf(6.0f), Gdiplus::Color(255, 14, 17, 23));
+
+        int sx0 = cx - cols / 2;
+        int sy0 = cy - rows / 2;
+        int srcL = std::max<int>(bounds.left, sx0);
+        int srcT = std::max<int>(bounds.top, sy0);
+        int srcR = std::min<int>(bounds.right, sx0 + cols);
+        int srcB = std::min<int>(bounds.bottom, sy0 + rows);
+        if (srcR > srcL && srcB > srcT) {
+            int dstL = zx + (srcL - sx0) * zoomW / cols;
+            int dstT = zy + (srcT - sy0) * zoomH / rows;
+            int dstR = zx + (srcR - sx0) * zoomW / cols;
+            int dstB = zy + (srcB - sy0) * zoomH / rows;
+            g.Flush(Gdiplus::FlushIntentionSync);
+            SetStretchBltMode(bufDc, COLORONCOLOR);
+            StretchBlt(bufDc, dstL, dstT, dstR - dstL, dstB - dstT,
+                       source, srcL, srcT, srcR - srcL, srcB - srcT, SRCCOPY);
         }
-        SetDCBrushColor(dc,RGB(52,52,56));
-        RoundRect(dc,badge.left,badge.top,badge.right,badge.bottom,h,h);
-        SetTextColor(dc,RGB(248,248,250));
-        DrawTextW(dc,size,-1,&badge,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-        if (phase!=Phase::Ready) return;
-        panel(dc,toolbar,dark);
-        for (int i=0;i<count;++i) {
-            int left=toolbar.left+4+i*cell;
-            RECT button{left+1,toolbar.top+4,left+cell-1,toolbar.bottom-4};
-            auto cmd=buttons[i].command;
-            COLORREF bg=cmd==tool ? RGB(22,121,236) : i==hover ? RGB(57,57,63) : dark;
-            COLORREF fg=cmd==Command::Undo && marks.empty() ? RGB(86,86,92) : RGB(246,246,248);
-            bool symbol=buttons[i].glyph[0]>=0xE000 && buttons[i].glyph[0]<=0xF8FF;
-            SelectObject(dc,symbol && icons ? icons : font);
-            panel(dc,button,bg,buttons[i].glyph,fg);
+
+        // Highlight only the sampled pixel, leaving its neighbours unmodified.
+        float cellWf = static_cast<float>(zoomW) / cols;
+        float cellHf = static_cast<float>(zoomH) / rows;
+        float centerX = zx + (cols / 2) * cellWf;
+        float centerY = zy + (rows / 2) * cellHf;
+
+        Gdiplus::Pen darkBox(Gdiplus::Color(230, 0, 0, 0), 1.5f);
+        Gdiplus::Pen whiteBox(Gdiplus::Color(255, 255, 255, 255), 1.2f);
+        g.DrawRectangle(&darkBox, centerX - 1.0f, centerY - 1.0f, cellWf + 2.0f, cellHf + 2.0f);
+        g.DrawRectangle(&whiteBox, centerX, centerY, cellWf, cellHf);
+
+        Gdiplus::Pen zBorder(Gdiplus::Color(60, 255, 255, 255), 1.0f);
+        g.DrawRectangle(&zBorder, static_cast<float>(zx), static_cast<float>(zy),
+                        static_cast<float>(zoomW), static_cast<float>(zoomH));
+
+        // Sample center pixel color & display coordinates + HEX readout.
+        COLORREF sample = GetPixel(source, cx, cy);
+        BYTE sr = (sample == CLR_INVALID) ? 0 : GetRValue(sample);
+        BYTE sg = (sample == CLR_INVALID) ? 0 : GetGValue(sample);
+        BYTE sb = (sample == CLR_INVALID) ? 0 : GetBValue(sample);
+
+        wchar_t coordText[48];
+        std::swprintf(coordText, std::size(coordText), L"POS %d, %d", cx, cy);
+        wchar_t hexText[24];
+        std::swprintf(hexText, std::size(hexText), L"#%02X%02X%02X", sr, sg, sb);
+
+        const float top = float(zy + zoomH + px(3));
+        if (capturePrefs.coordinates) {
+            Gdiplus::RectF row(float(lx), top, float(cardW), pxf(19));
+            ui::drawTextGdip(g, row, coordText, dpi, 11.5f, false, ui::colors::hudTextMuted(235),
+                             Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter, ui::monoFontFamily());
         }
-        if (hover>=0) {
-            SelectObject(dc,font);
-            int center=toolbar.left+4+hover*cell+cell/2;
-            int left=std::clamp<int>(center-px(56),toolbar.left,toolbar.right-px(112));
-            int top=toolbar.top>px(36) ? toolbar.top-px(34) : toolbar.bottom+px(6);
-            panel(dc,{left,top,left+px(112),top+h},dark,buttons[hover].title);
+        // GDI and GDI+ have different glyph metrics. Measure and draw with the
+        // same font and format so the last HEX digit cannot wrap at 125% DPI.
+        Gdiplus::Font font(ui::monoFontFamily(), pxf(12), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+        fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
+        fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::RectF extent;
+        g.MeasureString(hexText, -1, &font, Gdiplus::PointF(0,0), &fmt, &extent);
+        float cyText = ly + cardH - pxf(17), sw = pxf(11), space = pxf(7);
+        float x = lx + (cardW - extent.Width - sw - space) / 2;
+        Gdiplus::RectF swatch(x, cyText - sw / 2, sw, sw);
+        ui::fillRoundedRect(g, swatch, pxf(3), Gdiplus::Color(255, sr, sg, sb));
+        ui::strokeRoundedRect(g, swatch, pxf(3), Gdiplus::Color(150, 255, 255, 255), 1);
+        Gdiplus::SolidBrush ink(ui::colors::hudText(250));
+        g.DrawString(hexText, -1, &font, Gdiplus::RectF(x + sw + space, cyText - pxf(11), pxf(90), pxf(22)), &fmt, &ink);
+    }
+
+    void drawToolbar(Gdiplus::Graphics& g) const {
+        if (phase != Phase::Ready || IsRectEmpty(&bar.frame)) return;
+
+        bar.paint(g, tool, hover, !undo.empty(), !redo.empty(), nextStep());
+
+        // Secondary style bar (overlay_style_bar.h style).
+        if (!IsRectEmpty(&stylebar) && !styleItems.empty()) {
+            Gdiplus::RectF sbar = ui::toRectF(stylebar);
+            float srad = pxf(9.0f);
+            ui::drawSoftShadow(g, sbar, srad, pxf(2.0f), 54);
+            ui::fillRoundedRect(g, sbar, srad, Gdiplus::Color(0xff19191c));
+            ui::strokeRoundedRect(g, sbar, srad, ui::colors::hudBorder(46), 1.0f);
+
+            const Gdiplus::Color blue(0xff4a96ff), white(0xfff2f5fa);
+            for (int i = 0; i < static_cast<int>(styleItems.size()); ++i) {
+                const auto& si = styleItems[static_cast<size_t>(i)];
+                Gdiplus::RectF ir = ui::toRectF(si.rect);
+                float cx = ir.X + ir.Width * 0.5f;
+                float cy = ir.Y + ir.Height * 0.5f;
+                bool hov = (i == styleHover);
+
+                if (si.kind == StyleItem::Kind::Slider) {
+                    float t = tool == Command::Label ? (fontSize - 12) / 52.f : (thickness - 1) / 17.f;
+                    float w = float(slider.right - slider.left);
+                    float thumb = slider.left + t * w;
+                    Gdiplus::RectF track(float(slider.left), cy - pxf(2), w, pxf(4));
+                    ui::fillRoundedRect(g, track, pxf(2), Gdiplus::Color(0xff44464e));
+                    track.Width *= t;
+                    if (track.Width > pxf(1)) ui::fillRoundedRect(g, track, pxf(2), blue);
+                    Gdiplus::SolidBrush knob(white);
+                    float radius = pxf(hov || draggingSize ? 6.f : 5.f);
+                    g.FillEllipse(&knob, thumb - radius, cy - radius, 2 * radius, 2 * radius);
+                    Gdiplus::RectF readout(float(slider.right + px(5)), ir.Y, pxf(21), ir.Height);
+                    ui::drawTextGdip(g, readout, std::to_wstring(activeSize()).c_str(), dpi, 11.5f, true, white,
+                                     Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter,
+                                     ui::monoFontFamily(), false);
+                } else if (si.kind != StyleItem::Kind::Color) {
+                    bool selected = si.kind == StyleItem::Kind::Thickness ? presetSize(si.value) == activeSize() :
+                                    si.kind == StyleItem::Kind::Pen ? tool == Command::Brush : tool == Command::Highlight;
+                    if (selected || hov) {
+                        ui::fillRoundedRect(g, ir, pxf(5.5f), selected ? Gdiplus::Color(51, 71, 144, 255) : ui::colors::hudHover(34));
+                    }
+                    auto color = selected ? blue : white;
+                    if (si.kind == StyleItem::Kind::Thickness) {
+                        float radius = pxf(si.value == 2 ? 2.f : si.value == 5 ? 3.5f : 5.f);
+                        Gdiplus::SolidBrush dot(color);
+                        g.FillEllipse(&dot, cx - radius, cy - radius, 2 * radius, 2 * radius);
+                    } else if (si.kind == StyleItem::Kind::Pen) {
+                        drawEditorIcon(g, ui::Icon::Brush, cx, cy, pxf(17), color);
+                    } else {
+                        drawHighlighter(g, cx, cy, pxf(16), color);
+                    }
+                } else {
+                    COLORREF col = kPalette[si.value];
+                    bool sel = col == (tool == Command::Highlight ? highlightColor : inkColor);
+                    float dotR = pxf(hov && !sel ? 6.5f : 5.8f);
+                    Gdiplus::SolidBrush cb(ui::gpColor(col));
+                    g.FillEllipse(&cb, cx - dotR, cy - dotR, dotR * 2.0f, dotR * 2.0f);
+                    Gdiplus::Pen rim(Gdiplus::Color(70, 255, 255, 255), 1.0f);
+                    g.DrawEllipse(&rim, cx - dotR, cy - dotR, dotR * 2.0f, dotR * 2.0f);
+                    if (sel) {
+                        Gdiplus::Pen ring(Gdiplus::Color(255, 74, 150, 255), pxf(1.8f));
+                        float rr = dotR + pxf(2.2f);
+                        g.DrawEllipse(&ring, cx - rr, cy - rr, rr * 2.0f, rr * 2.0f);
+                    }
+                }
+            }
+
         }
+
+        // Hover tooltip pill for main toolbar.
+        if (hover >= 0 && hover < kToolbarCount) {
+            RECT m = barMonitor;
+            const wchar_t* tip = kToolbarItems[hover].tip;
+            int tipW = std::min<int>(m.right - m.left - 2 * px(8),
+                                     ui::measureTextWidth(source, tip, dpi, 12, FW_MEDIUM, ui::uiFontFamily()) + px(22));
+            int tipH = px(26);
+            int center = (bar.slots[hover].left + bar.slots[hover].right) / 2;
+            int tx = std::clamp<int>(center - tipW / 2, m.left + px(8), m.right - tipW - px(8));
+            bool styleAbove = !IsRectEmpty(&stylebar) && stylebar.bottom <= bar.frame.top;
+            int ty = styleAbove ? (stylebar.top - tipH - px(6)) : (bar.frame.top - tipH - px(6));
+            if (ty < m.top + px(8)) {
+                bool styleBelow = !IsRectEmpty(&stylebar) && stylebar.top >= bar.frame.bottom;
+                ty = styleBelow ? (stylebar.bottom + px(6)) : (bar.frame.bottom + px(6));
+            }
+            ty = std::clamp<int>(ty, m.top + px(8), m.bottom - tipH - px(8));
+            Gdiplus::RectF tr(static_cast<float>(tx), static_cast<float>(ty),
+                              static_cast<float>(tipW), static_cast<float>(tipH));
+            float trad = pxf(7.5f);
+            ui::drawSoftShadow(g, tr, trad, pxf(1.8f), 50);
+            ui::fillRoundedRect(g, tr, trad, ui::colors::hudBgElevated(246));
+            ui::strokeRoundedRect(g, tr, trad, ui::colors::hudBorder(48), 1.0f);
+            ui::drawTextGdip(g, tr, tip, dpi, 11.5f, false, ui::colors::hudText(250),
+                             Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter,
+                             ui::uiFontFamily(), false);
+        }
+    }
+
+    void preview(HWND window, HDC dc, RECT dirty, HRGN update = nullptr) const {
+        const bool detecting = phase == Phase::Ready && IsRectEmpty(&selection);
+        const RECT visible = detecting ? suggested : selection;
+        int dw = dirty.right - dirty.left;
+        int dh = dirty.bottom - dirty.top;
+        if (dw <= 0 || dh <= 0) return;
+
+        HDC target = backbuf ? backbuf->dc : dc;
+        int savedTarget = SaveDC(target);
+        IntersectClipRect(target, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        if (update) ExtSelectClipRgn(target, update, RGN_AND);
+
+        // Blend the frozen image 1:1 over black. Stretching a single black pixel
+        // across a multi-monitor DC is much slower even with a small clip region.
+        RECT clear{};
+        bool inside = IntersectRect(&clear, &dirty, &visible);
+        if (!inside || !EqualRect(&clear, &dirty)) {
+            int saved = SaveDC(target);
+            if (inside) ExcludeClipRect(target, clear.left, clear.top, clear.right, clear.bottom);
+            if (dimmed || !dim(target, dirty)) {
+                BitBlt(target, dirty.left, dirty.top, dw, dh, dimmed ? dimmed->dc : source, dirty.left, dirty.top, SRCCOPY);
+            }
+            RestoreDC(target, saved);
+        }
+        if (inside) BitBlt(target, clear.left, clear.top, clear.right-clear.left, clear.bottom-clear.top,
+                           source, clear.left, clear.top, SRCCOPY);
+
+        // 3. Rendered annotations clipped to selection.
+        RECT inkArea{};
+        if (IntersectRect(&inkArea, &dirty, &selection)) {
+            render(target, 0, 0, true);
+        }
+
+        // 4. High-DPI anti-aliased GDI+ chrome overlay.
+        {
+            Gdiplus::Graphics g(target);
+            ui::initGraphics(g, true);
+            // Keep edge and text antialiasing without gamma-correcting every HUD pixel.
+            g.SetCompositingQuality(Gdiplus::CompositingQualityAssumeLinear);
+            if (update) g.SetClip(update);
+            else g.SetClip(ui::toRectF(dirty));
+
+            if (!IsRectEmpty(&visible)) {
+                const int panel = window ? effects.panelSlot(window) : -1;
+                if (panel >= 0 && effects.active() && !IsRectEmpty(&inkArea)) {
+                    if (auto output = flatten()) captureEffects::drawPreview(g, output->bitmap, selection);
+                }
+                // A stroked GDI+ path rasterizes its entire bounding box even for a
+                // thin outline. Four pixel-aligned strips cost only the perimeter.
+                int stroke = px(2);
+                int l = std::max<LONG>(bounds.left, visible.left - stroke);
+                int t = std::max<LONG>(bounds.top, visible.top - stroke);
+                int r = std::min<LONG>(bounds.right, visible.right + stroke);
+                int b = std::min<LONG>(bounds.bottom, visible.bottom + stroke);
+                Gdiplus::Rect edges[] = {{l,t,r-l,stroke}, {l,b-stroke,r-l,stroke},
+                                         {l,t,stroke,b-t}, {r-stroke,t,stroke,b-t}};
+                Gdiplus::SolidBrush blueFrame(Gdiplus::Color(255, 51, 136, 255));
+                g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+                g.FillRectangles(&blueFrame, edges, 4);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+                // Blue handles with a white outer rim, matching the AppKit selection.
+                if (phase != Phase::Drawing &&
+                    (selection.right - selection.left) >= px(10) &&
+                    (selection.bottom - selection.top) >= px(10)) {
+                    float hr = pxf(5.25f);
+                    Gdiplus::SolidBrush shadowBrush(Gdiplus::Color(88, 0, 0, 0));
+                    Gdiplus::SolidBrush handleFill(Gdiplus::Color(255, 51, 136, 255));
+                    Gdiplus::Pen handleRing(Gdiplus::Color(255, 255, 255, 255), pxf(1.5f));
+                    for (POINT pt : handles()) {
+                        float x = static_cast<float>(pt.x);
+                        float y = static_cast<float>(pt.y);
+                        g.FillEllipse(&shadowBrush, x - hr - 0.5f, y - hr + 1.0f, (hr + 0.5f) * 2.0f, (hr + 0.5f) * 2.0f);
+                        g.FillEllipse(&handleFill, x - hr, y - hr, hr * 2.0f, hr * 2.0f);
+                        g.DrawEllipse(&handleRing, x - hr, y - hr, hr * 2.0f, hr * 2.0f);
+                    }
+                }
+
+                // Clean rounded dashed frame behind inline text label editor.
+                if (input && !IsRectEmpty(&inputBox)) {
+                    Gdiplus::RectF ib = ui::toRectF(inputBox);
+                    float irad = pxf(8.0f);
+                    ui::drawSoftShadow(g, ib, irad, pxf(2.0f), 45);
+                    ui::fillRoundedRect(g, ib, irad, Gdiplus::Color(232, 26, 30, 39));
+                    Gdiplus::GraphicsPath dp;
+                    Gdiplus::RectF inset = ib;
+                    inset.Inflate(-1.0f, -1.0f);
+                    ui::roundedRectPath(dp, inset, std::max(1.0f, irad - 1.0f));
+                    Gdiplus::Pen dashPen(Gdiplus::Color(230, 56, 143, 250), pxf(1.5f));
+                    dashPen.SetDashStyle(Gdiplus::DashStyleDash);
+                    g.DrawPath(&dashPen, &dp);
+                }
+
+                drawSizePill(g, window, visible);
+                if (!detecting && phase == Phase::Ready) {
+                    drawToolbar(g);
+                    pills.draw(g, barMonitor, effects, panel);
+                }
+            }
+
+            drawMagnifier(target, g, window);
+        }
+
+        RestoreDC(target, savedTarget);
+        if (backbuf) {
+            BitBlt(dc, dirty.left, dirty.top, dw, dh, backbuf->dc, dirty.left, dirty.top, SRCCOPY);
+        }
+    }
+
+    std::unique_ptr<Surface> flatten() const {
+        const int w = selection.right - selection.left, h = selection.bottom - selection.top;
+        auto crop = std::make_unique<Surface>(source, w, h);
+        if (!crop->previous || !BitBlt(crop->dc, 0, 0, w, h, source, selection.left, selection.top, SRCCOPY) ||
+            !render(crop->dc, selection.left, selection.top)) return nullptr;
+        crop->detach();
+        if (effects.active()) {
+            auto image = effects.compose(crop->bitmap, dpi);
+            if (!image) return nullptr;
+            DeleteObject(crop->bitmap);
+            crop->bitmap = image;
+        }
+        return crop;
+    }
+
+    bool snapshot(HWND window, CaptureAction output, const std::wstring& folder = {}) const {
+        auto crop = flatten();
+        if (!crop) {
+            MessageBoxW(window, L"无法生成截图，请重试。", L"BloodSnap", MB_ICONWARNING);
+            return false;
+        }
+        if (output == CaptureAction::Save || output == CaptureAction::SaveAs)
+            return saveSelection(window, crop->bitmap, folder, output == CaptureAction::SaveAs);
+        return deliver(window, crop->bitmap, output);
+    }
+
+    void usePill(HWND window, int slot, double step = 0) {
+        endLabel(window, true);
+        if (slot == 2) {
+            effects.dismiss(window);
+            POINT center{(selection.left + selection.right) / 2, (selection.top + selection.bottom) / 2};
+            RECT frame = targets.at(center).rect;
+            if (IsRectEmpty(&frame)) { MessageBeep(MB_ICONINFORMATION); return; }
+            selection = frame;
+            position(window, center);
+        } else {
+            RECT anchor = pills.slot(slot);
+            MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&anchor), 2);
+            effects.configure(window, anchor, slot, step, GetKeyState(VK_MENU) < 0);
+        }
+        updateHover(window, cursor, true);
+        InvalidateRect(window, nullptr, FALSE);
     }
 
     void command(HWND window, Command cmd) {
-        if (cmd == Command::Cancel) { phase = Phase::Done; return; }
-        if (phase != Phase::Ready || IsRectEmpty(&selection)) return;
-        switch (cmd) {
-        case Command::Copy: action = 1; break;
-        case Command::Save: action = 2; break;
-        case Command::Pin: action = 3; break;
-        case Command::Text: action = 4; break;
-        case Command::Translate: action = 5; break;
-        case Command::Undo: if (!marks.empty()) marks.pop_back(); break;
-        default: tool = cmd; break;
+        effects.dismiss(window);
+        if (cmd == Command::Cancel) {
+            action = CaptureAction::None;
+            phase = Phase::Done;
+            return;
         }
-        if (action) phase = Phase::Done;
-        else InvalidateRect(window,nullptr,FALSE);
+        if (phase != Phase::Ready || IsRectEmpty(&selection) || inDialog) return;
+        std::wstring destination;
+        invalidateChrome(window, false);
+        bool history = cmd == Command::Undo || cmd == Command::Redo;
+        if (history) invalidateLast(window);
+        switch (cmd) {
+        case Command::Copy:      action = CaptureAction::Copy; break;
+        case Command::Save:      action = CaptureAction::Save; destination = editorMenu::defaultFolder(); break;
+        case Command::SaveAs:    action = CaptureAction::SaveAs; break;
+        case Command::Pin:       action = CaptureAction::Pin; break;
+        case Command::Text:      action = CaptureAction::Ocr; break;
+        case Command::Formula:   action = CaptureAction::Formula; break;
+        case Command::Translate: action = CaptureAction::Translate; break;
+        case Command::Longshot:  action = CaptureAction::Longshot; break;
+        case Command::Record:    action = CaptureAction::Record; break;
+        case Command::Gif:       action = CaptureAction::Gif; break;
+        case Command::More:
+            inDialog = true;
+            action = editorMenu::show(window, bar.slots.back(), destination);
+            inDialog = false;
+            hover = styleHover = -1;
+            break;
+        case Command::Undo: restore(false); break;
+        case Command::Redo: restore(true); break;
+        case Command::Select:
+            editingLast = false;
+            tool = Command::Select;
+            stylebar = {};
+            styleItems.clear();
+            break;
+        default:
+            editingLast = false;
+            tool = (tool == cmd) ? Command::Select : cmd;
+            layoutStyleBar(barMonitor);
+            break;
+        }
+        if (hover >= 0 && disabledTool(kToolbarItems[hover].command, !undo.empty(), !redo.empty())) hover = -1;
+        if (phase == Phase::Done) return;
+        if (hasCursor) { updateHover(window, cursor, true); setPointer(cursor); }
+        if (liveAction(action)) {
+            inDialog = true;
+            if (selection.right - selection.left < 16 || selection.bottom - selection.top < 16) {
+                MessageBoxW(window, L"请框选至少 16 × 16 像素。", L"BloodSnap", MB_ICONINFORMATION);
+                action = CaptureAction::None;
+            } else if ((!marks.empty() || effects.active()) && MessageBoxW(window,
+                    L"长截图和录屏将重新采集选区内的桌面，当前标注、遮挡及美化效果不会保留。继续吗？",
+                    L"BloodSnap", MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) {
+                action = CaptureAction::None;
+            }
+            inDialog = false;
+        } else if (action == CaptureAction::Save || action == CaptureAction::SaveAs) {
+            inDialog = true;
+            if (!snapshot(window, action, destination)) action = CaptureAction::None;
+            inDialog = false;
+        }
+        if (action != CaptureAction::None) phase = Phase::Done;
+        else {
+            if (history) invalidateLast(window);
+            invalidateChrome(window, false);
+        }
     }
 
-    void drag(POINT p) {
-        p.x = std::clamp(p.x,0L,bounds.right-1);
-        p.y = std::clamp(p.y,0L,bounds.bottom-1);
-        if (phase==Phase::Selecting && handleIndex>=0) {
-            // Use the mouse delta so grabbing a handle off-center doesn't shift the edge.
-            LONG dx=p.x-origin.x, dy=p.y-origin.y;
-            selection=original;
-            if (handleIndex==0 || handleIndex>=6) selection.left=std::clamp(original.left+dx,0L,original.right-1);
-            if (handleIndex>=2 && handleIndex<=4) selection.right=std::clamp(original.right+dx,original.left+1,bounds.right);
-            if (handleIndex<=2) selection.top=std::clamp(original.top+dy,0L,original.bottom-1);
-            if (handleIndex>=4 && handleIndex<=6) selection.bottom=std::clamp(original.bottom+dy,original.top+1,bounds.bottom);
-        } else if (phase == Phase::Selecting) selection = span(origin,p);
-        else {
+    void drag(POINT p, bool constrain = false) {
+        p.x = std::clamp(p.x, 0L, bounds.right - 1);
+        p.y = std::clamp(p.y, 0L, bounds.bottom - 1);
+        if (phase == Phase::Selecting && handleIndex >= 0) {
+            // Preserve ce03f0e delta-based handle resize so grabbing off-center never jumps the edge.
+            LONG dx = p.x - origin.x;
+            LONG dy = p.y - origin.y;
+            selection = original;
+            if (handleIndex == 0 || handleIndex >= 6) {
+                selection.left = std::clamp(original.left + dx, 0L, original.right - 1);
+            }
+            if (handleIndex >= 2 && handleIndex <= 4) {
+                selection.right = std::clamp(original.right + dx, original.left + 1, bounds.right);
+            }
+            if (handleIndex <= 2) {
+                selection.top = std::clamp(original.top + dy, 0L, original.bottom - 1);
+            }
+            if (handleIndex >= 4 && handleIndex <= 6) {
+                selection.bottom = std::clamp(original.bottom + dy, original.top + 1, bounds.bottom);
+            }
+        } else if (phase == Phase::Selecting) {
+            if (std::abs(p.x - origin.x) >= px(4) || std::abs(p.y - origin.y) >= px(4)) pendingClick = {};
+            selection = IsRectEmpty(&pendingClick) ? span(origin, p) : pendingClick;
+        } else {
             auto& points = marks.back().points;
-            if (tool == Command::Brush) points.push_back(p);
-            else points.back() = p;
+            if (freehand(tool)) {
+                if (points.back().x != p.x || points.back().y != p.y) points.push_back(p);
+            } else {
+                if (constrain) {
+                    const auto a = points.front();
+                    auto delta = bs_annotation_constrain(int(tool), p.x - a.x, p.y - a.y);
+                    p = {a.x + std::lround(delta.x), a.y + std::lround(delta.y)};
+                }
+                points.back() = p;
+            }
         }
+    }
+
+    void setPointer(POINT p) const {
+        LPCWSTR shape = tool == Command::Select ? IDC_ARROW : IDC_CROSS;
+        if (draggingBar) shape = IDC_SIZEALL;
+        else if (draggingSize) shape = IDC_SIZEWE;
+        else if (phase == Phase::Ready && !IsRectEmpty(&selection)) {
+            if (pills.hit(p) >= 0) shape = IDC_HAND;
+            else if (bar.grip(p)) shape = IDC_SIZEALL;
+            else if (bar.hit(p, !undo.empty(), !redo.empty()) >= 0 || hitStyleBar(p) >= 0) shape = IDC_HAND;
+            else if (PtInRect(&bar.frame, p) || PtInRect(&stylebar, p)) shape = IDC_ARROW;
+            else if (int edge = handleAt(p); edge >= 0) {
+                const LPCWSTR cursors[] = {IDC_SIZENWSE, IDC_SIZENS, IDC_SIZENESW, IDC_SIZEWE};
+                shape = cursors[edge % 4];
+            } else if (tool == Command::Label && PtInRect(&selection, p)) shape = IDC_IBEAM;
+        }
+        SetCursor(LoadCursorW(nullptr, shape));
+    }
+
+    void updateHover(HWND window, POINT p, bool inside) {
+        bool ready = inside && !draggingBar && !draggingSize && !inDialog && phase == Phase::Ready;
+        int next = ready ? bar.hit(p, !undo.empty(), !redo.empty()) : -1;
+        int style = ready ? hitStyleBar(p) : -1;
+        int pill = ready ? pills.hit(p) : -1;
+        if (pills.hover != pill) {
+            pills.hover = pill;
+            RECT column = pills.frame;
+            InflateRect(&column, px(250), px(4));
+            InvalidateRect(window, &column, FALSE);
+        }
+        if (hover == next && styleHover == style) return;
+        hover = next;
+        styleHover = style;
+        RECT dirty{};
+        UnionRect(&dirty, &bar.frame, &stylebar);
+        // Include old and new tooltip pills, including when the style row is above the bar.
+        InflateRect(&dirty, px(240), px(46));
+        InvalidateRect(window, &dirty, FALSE);
+    }
+
+    RECT targetAt(POINT p) {
+        if (!capturePrefs.smartWindow) { detector.clear(); return {}; }
+        return detector.detect(targets, p, source, bounds, dpi, liveAction(onSelect) ? 16 : 8);
+    }
+
+    void cancelEdge(HWND window) {
+        if (hoverDue) KillTimer(window, edgeTimer);
+        hoverDue = 0;
+    }
+
+    void cancelDetection(HWND window) {
+        cancelEdge(window);
+        if (probeScheduled) KillTimer(window, windowSnap::queryTimer);
+        probeScheduled = false;
+    }
+
+    bool detecting() const {
+        return capturePrefs.smartWindow && hasCursor && phase == Phase::Ready && IsRectEmpty(&selection);
+    }
+
+    // Sample accessibility independently of drawing. Never wait for a provider
+    // before presenting a native window, button or visual card.
+    void scheduleDetection(HWND window) {
+        if (detecting() && detector.root.window && !probeScheduled && !detector.pending)
+            probeScheduled = SetTimer(window, windowSnap::queryTimer, probeDelay, nullptr) != 0;
+    }
+
+    void followTarget(HWND window, RECT next) {
+        if (!IsRectEmpty(&suggested) && !EqualRect(&suggested, &next)) {
+            RECT overlap{};
+            bool expands = IsRectEmpty(&next) ||
+                (IntersectRect(&overlap, &suggested, &next) && EqualRect(&overlap, &suggested));
+            // A narrow boundary band absorbs pointer jitter. Keep a usable
+            // center even on tiny native controls at high DPI.
+            RECT center = next;
+            int inset = std::min<int>(px(2), std::min(next.right-next.left, next.bottom-next.top) / 4);
+            InflateRect(&center, -inset, -inset);
+            if (expands || !PtInRect(&center, cursor)) {
+                ULONGLONG now = GetTickCount64();
+                if (!hoverDue || !EqualRect(&deferred, &next)) {
+                    deferred = next;
+                    hoverDue = now + edgeDelay;
+                    if (SetTimer(window, edgeTimer, edgeDelay, nullptr)) return;
+                } else if (now < hoverDue) return;
+            }
+        }
+        cancelEdge(window);
+        suggested = next;
+    }
+
+    void refreshTarget(HWND window) {
+        RECT old = suggested;
+        followTarget(window, targetAt(cursor));
+        if (!EqualRect(&old, &suggested)) invalidateSelection(window, old, suggested, cursor);
+    }
+
+    // Repaint the part of r outside the unchanged interior. Keep each strip
+    // separate so a moving corner never dirties the whole virtual desktop.
+    static void invalidateOutside(HWND window, RECT r, RECT interior) {
+        RECT keep{};
+        if (!IntersectRect(&keep, &r, &interior)) {
+            InvalidateRect(window, &r, FALSE);
+            return;
+        }
+        for (RECT strip : {RECT{r.left,r.top,r.right,keep.top}, RECT{r.left,keep.bottom,r.right,r.bottom},
+                           RECT{r.left,keep.top,keep.left,keep.bottom}, RECT{keep.right,keep.top,r.right,keep.bottom}})
+            if (!IsRectEmpty(&strip)) InvalidateRect(window, &strip, FALSE);
+    }
+
+    // Call before and after changing mode or relocating controls. The size
+    // badge can move when either toolbar would cover it.
+    void invalidateChrome(HWND window, bool includeHandles = true) const {
+        if (IsRectEmpty(&selection)) return;
+        auto damage = [&](RECT r, int dx, int dy) {
+            if (IsRectEmpty(&r)) return;
+            InflateRect(&r, px(dx), px(dy));
+            InvalidateRect(window, &r, FALSE);
+        };
+        wchar_t label[64];
+        damage(sizePill(window, selection, label), 2, 2);
+        if (phase == Phase::Ready) {
+            RECT row{};
+            UnionRect(&row, &bar.frame, &stylebar);
+            damage(row, hover >= 0 ? 240 : 10, hover >= 0 ? 46 : 10);
+            damage(pills.frame, pills.hover >= 0 ? 250 : 4, 4);
+        }
+        if (includeHandles && phase != Phase::Drawing) {
+            for (POINT pt : handles()) damage(span(pt, pt), 10, 10);
+        }
+    }
+
+    void invalidateSelection(HWND window, RECT before, RECT after, POINT previousCursor) {
+        if (!EqualRect(&before, &after)) {
+            int pad = px(10);
+            RECT interior{};
+            if (IntersectRect(&interior, &before, &after)) InflateRect(&interior, -pad, -pad);
+            for (RECT r : {before, after}) {
+                if (IsRectEmpty(&r)) continue;
+                wchar_t label[64];
+                RECT badge = sizePill(window, r, label);
+                InflateRect(&badge, 2, 2);
+                InvalidateRect(window, &badge, FALSE);
+                InflateRect(&r, pad, pad);
+                invalidateOutside(window, r, interior);
+            }
+        }
+        if (capturePrefs.magnifier) {
+            RECT oldLens = lensRect(window, previousCursor);
+            for (RECT lens : {oldLens, lensRect(window, cursor, &lensSide)}) {
+                InflateRect(&lens, px(10), px(10));
+                InvalidateRect(window, &lens, FALSE);
+            }
+        }
+    }
+
+    void moveDetector(HWND window, POINT before, bool wasInside) {
+        bool changedMonitor = !PtInRect(&detectorMonitor, cursor);
+        if (changedMonitor) {
+            detectorMonitor = monitorBoundsAt(window, cursor);
+            dpi = monitorDpi(window, cursor);
+            lensSide = {};
+            lensRect(window, cursor, &lensSide);
+        }
+        RECT old = suggested;
+        if (!capturePrefs.smartWindow) {
+            cancelDetection(window);
+            detector.clear();
+            suggested = {};
+        } else if (changedMonitor || before.x != cursor.x || before.y != cursor.y || !wasInside) {
+            followTarget(window, targetAt(cursor));
+            scheduleDetection(window);
+        }
+        if (changedMonitor) InvalidateRect(window, nullptr, FALSE);
+        else invalidateSelection(window, old, suggested, before);
     }
 
     LRESULT handle(HWND window, UINT msg, WPARAM key, LPARAM data) {
-        POINT p{GET_X_LPARAM(data),GET_Y_LPARAM(data)};
+        POINT p{GET_X_LPARAM(data), GET_Y_LPARAM(data)};
+        const POINT previousCursor = cursor;
+        const bool wasInside = hasCursor;
         switch (msg) {
-        case WM_PAINT: {
-            PAINTSTRUCT paint{};
-            HDC dc = BeginPaint(window,&paint);
-            preview(dc,paint.rcPaint);
-            EndPaint(window,&paint);
+        case WM_DPICHANGED:
+            detectorMonitor = {};
+            if (!IsRectEmpty(&bar.frame)) {
+                POINT at{bar.frame.left, bar.frame.top};
+                layoutBar(window, at);
+                bar.move(at.x, at.y, barMonitor);
+                layoutStyleBar(barMonitor);
+                if (input) resizeLabel(window);
+                hover = styleHover = -1;
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        case WM_SETCURSOR:
+            if (reinterpret_cast<HWND>(key) == window && LOWORD(data) == HTCLIENT) {
+                POINT point{};
+                if (GetCursorPos(&point) && ScreenToClient(window, &point)) {
+                    setPointer(point);
+                    return TRUE;
+                }
+            }
+            break;
+        case WM_TIMER:
+            if (key == edgeTimer) {
+                if (hoverDue && detecting() && GetTickCount64() >= hoverDue) refreshTarget(window);
+                return 0;
+            }
+            if (key != windowSnap::queryTimer) break;
+            KillTimer(window, windowSnap::queryTimer);
+            if (probeScheduled && detecting()) detector.request(window, cursor, targets.desktop);
+            probeScheduled = false;
+            return 0;
+        case windowSnap::readyMessage: {
+            bool current = detector.receive(cursor);
+            if (detecting()) {
+                if (current) refreshTarget(window);
+                else scheduleDetection(window);
+            }
             return 0;
         }
+        case WM_MOUSELEAVE:
+            cancelDetection(window);
+            trackingLeave = hasCursor = false;
+            updateHover(window, {}, false);
+            if (IsRectEmpty(&selection)) {
+                invalidateSelection(window, suggested, {}, cursor);
+                detector.clear();
+                suggested = {};
+            } else if (phase == Phase::Selecting) {
+                invalidateSelection(window, selection, selection, cursor);
+            }
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            // BeginPaint clips the window DC but rcPaint loses the holes between
+            // dirty strips. Keep them on the offscreen buffer as well.
+            HRGN update = CreateRectRgn(0, 0, 0, 0);
+            bool complex = update && GetUpdateRgn(window, update, FALSE) == COMPLEXREGION;
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(window, &paint);
+            if (IsRectEmpty(&bar.frame) && IsRectEmpty(&detectorMonitor)) dpi = ui::windowDpi(window);
+            preview(window, dc, paint.rcPaint, complex ? update : nullptr);
+            EndPaint(window, &paint);
+            if (update) DeleteObject(update);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (input && reinterpret_cast<HWND>(data) == input && HIWORD(key) == EN_CHANGE) {
+                resizeLabel(window);
+                return 0;
+            }
+            break;
+        case WM_CTLCOLOREDIT: {
+            HDC edc = reinterpret_cast<HDC>(key);
+            SetTextColor(edc, inkColor);
+            SetBkColor(edc, RGB(26, 30, 39));
+            return reinterpret_cast<LRESULT>(inputBrush);
+        }
         case WM_ACTIVATE:
-            if (LOWORD(key) == WA_INACTIVE && phase != Phase::Done) PostMessageW(window,WM_CLOSE,0,0);
+            if (LOWORD(key) == WA_INACTIVE && !inDialog && phase != Phase::Done) {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
             break;
         case WM_WTSSESSION_CHANGE:
-            if (key == WTS_SESSION_LOCK || key == WTS_REMOTE_DISCONNECT || key == WTS_CONSOLE_DISCONNECT)
-                PostMessageW(window,WM_CLOSE,0,0);
-            return 0;
-        case WM_CLOSE: case WM_RBUTTONDOWN:
-            command(window,Command::Cancel);
-            return 0;
-        case WM_KEYDOWN:
-            if (key == VK_RETURN) command(window,Command::Copy);
-            else for (auto button : buttons) {
-                if (button.key == static_cast<int>(key) && (key == VK_ESCAPE || button.ctrl == (GetKeyState(VK_CONTROL)<0)))
-                    command(window,button.command);
+            if (key == WTS_SESSION_LOCK || key == WTS_REMOTE_DISCONNECT || key == WTS_CONSOLE_DISCONNECT) {
+                PostMessageW(window, WM_CLOSE, 0, 0);
             }
             return 0;
+        case WM_CLOSE:
+            command(window, Command::Cancel);
+            return 0;
+        case WM_RBUTTONDOWN:
+            if (phase == Phase::Ready && pills.hit(p) == 2) { usePill(window, 3); return 0; }
+            if (effects.dismiss(window)) return 0;
+            if (input) {
+                endLabel(window, false);
+                return 0;
+            }
+            command(window, Command::Cancel);
+            return 0;
+        case WM_KEYDOWN: {
+            // Holding Enter after committing a label must not also copy the capture.
+            if ((data & (1L << 30)) && (key == VK_RETURN || key == VK_ESCAPE)) return 0;
+            if (key == VK_ESCAPE && effects.dismiss(window)) return 0;
+            if (phase == Phase::Ready && !IsRectEmpty(&selection) && !draggingBar && !draggingSize &&
+                GetKeyState(VK_CONTROL) >= 0 && (key == 'J' || key == 'G' || (key == 'F' && GetKeyState(VK_SHIFT) < 0))) {
+                usePill(window, key == 'J' ? 1 : key == 'G' ? 3 : 2);
+                return 0;
+            }
+            Command cmd{};
+            if (editorShortcut(static_cast<int>(key), GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0, cmd)) {
+                if ((!draggingBar && !draggingSize) || cmd == Command::Cancel) command(window, cmd);
+            }
+            return 0;
+        }
         case WM_MOUSEWHEEL:
-            if(!input) thickness=std::clamp(thickness+(GET_WHEEL_DELTA_WPARAM(key)>0?1:-1),1,12);
+            if (phase == Phase::Ready) {
+                ScreenToClient(window, &p);
+                int delta = GET_WHEEL_DELTA_WPARAM(key);
+                if (IsRectEmpty(&selection)) {
+                    if (capturePrefs.smartWindow) {
+                        RECT previous = suggested;
+                        cancelDetection(window);
+                        suggested = detector.step(targetAt(p), delta < 0);
+                        invalidateSelection(window, previous, suggested, cursor);
+                    }
+                    return 0;
+                }
+                if (int i = pills.hit(p); i >= 0) {
+                    if (i < 2 && delta) usePill(window, i, .05 * delta / WHEEL_DELTA);
+                    return 0;
+                }
+                if (effects.panelSlot(window) >= 0) return 0;
+                setSize(activeSize() + (delta > 0 ? 1 : -1));
+                updateStyle(window);
+            }
             return 0;
-        case WM_LBUTTONDOWN:
-            if (phase != Phase::Ready) return 0;
-            endLabel(window,true);
-            if (PtInRect(&toolbar,p)) {
-                int i = hit(p);
-                if (i >= 0) command(window,buttons[i].command);
+        case WM_LBUTTONDOWN: {
+            if (phase != Phase::Ready || inDialog) return 0;
+            cursor = p;
+            hasCursor = true;
+            updateHover(window, p, true);
+            if (input && PtInRect(&inputBox, p)) return 0;
+            if (int i = pills.hit(p); i >= 0) { usePill(window, i); return 0; }
+            if (effects.dismiss(window) && !PtInRect(&bar.frame, p) && !PtInRect(&stylebar, p)) return 0;
+            if (!IsRectEmpty(&stylebar) && PtInRect(&stylebar, p)) {
+                int si = hitStyleBar(p);
+                if (si >= 0) {
+                    const auto& item = styleItems[static_cast<size_t>(si)];
+                    switch (item.kind) {
+                    case StyleItem::Kind::Thickness: setSize(presetSize(item.value)); break;
+                    case StyleItem::Kind::Slider:
+                        sliderCheckpoint = false;
+                        draggingSize = true;
+                        SetCapture(window);
+                        slide(p.x);
+                        break;
+                    case StyleItem::Kind::Color: activeColor() = kPalette[item.value]; break;
+                    case StyleItem::Kind::Pen:
+                    case StyleItem::Kind::Highlight:
+                        editingLast = false;
+                        tool = item.kind == StyleItem::Kind::Pen ? Command::Brush : Command::Highlight;
+                        InvalidateRect(window, &bar.frame, FALSE);
+                        break;
+                    }
+                    updateStyle(window);
+                }
                 return 0;
             }
-            metrics(window);
-            handleIndex=handleAt(p);
-            if (handleIndex>=0) {
-                original=selection;
-                origin=p;
-                phase=Phase::Selecting;
-            } else if (tool == Command::Select || IsRectEmpty(&selection)) {
-                marks.clear();
-                origin = p;
-                selection = span(p,p);
-                phase = Phase::Selecting;
-            } else if (!PtInRect(&selection,p)) {
+            endLabel(window, true);
+            if (bar.grip(p)) {
+                invalidateChrome(window, false);
+                draggingBar = true;
+                gripOffset = {p.x - bar.frame.left, p.y - bar.frame.top};
+                hover = styleHover = -1;
+                SetCapture(window);
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                 return 0;
-            } else if(tool==Command::Label) {
-                origin=p;
-                input=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",nullptr,WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,p.x,p.y,
-                    std::min<LONG>(360,bounds.right-p.x),32,window,nullptr,GetModuleHandleW(nullptr),nullptr);
-                if(input) { SendMessageW(input,EM_SETLIMITTEXT,512,0); SetFocus(input); }
+            }
+            if (!IsRectEmpty(&bar.frame) && PtInRect(&bar.frame, p)) {
+                int i = bar.hit(p, !undo.empty(), !redo.empty());
+                if (i >= 0) {
+                    auto cmd = kToolbarItems[i].command;
+                    if (cmd == Command::Record && GetKeyState(VK_MENU) < 0) cmd = Command::Gif;
+                    command(window, cmd);
+                }
+                return 0;
+            }
+
+            RECT previous = IsRectEmpty(&selection) ? suggested : selection;
+            handleIndex = handleAt(p);
+            if (handleIndex >= 0) {
+                invalidateChrome(window);
+                original = selection;
+                origin = p;
+                phase = Phase::Selecting;
+            } else if (tool == Command::Select || IsRectEmpty(&selection)) {
+                invalidateChrome(window);
+                if (!marks.empty()) InvalidateRect(window, &selection, FALSE);
+                editingLast = false;
+                marks.clear();
+                undo.clear();
+                redo.clear();
+                stylebar = {};
+                styleItems.clear();
+                origin = p;
+                pendingClick = {};
+                if (IsRectEmpty(&selection) && capturePrefs.smartWindow) {
+                    // During a gap or edge crossing, click the actual point even
+                    // if the previous outline is still on screen.
+                    bool settled = !hoverDue && wasInside && previousCursor.x == p.x && previousCursor.y == p.y;
+                    pendingClick = settled && PtInRect(&suggested, p) ? suggested : targetAt(p);
+                }
+                cancelDetection(window);
+                detector.clear(); suggested = {};
+                pills = {};
+                bar = {};
+                hover = styleHover = -1;
+                selection = IsRectEmpty(&pendingClick) ? span(p, p) : pendingClick;
+                phase = Phase::Selecting;
+            } else if (!PtInRect(&selection, p)) {
+                return 0;
+            } else if (tool == Command::Label) {
+                editingLast = false;
+                beginLabel(window, p);
                 return 0;
             } else {
-                marks.push_back({tool,{p,p},{},thickness});
+                editingLast = false;
+                invalidateChrome(window);
+                int number = tool == Command::Step ? nextStep() : 1;
+                marks.push_back({tool, {p}, {}, thickness, activeColor(), px(fontSize), number, dpi / 96.f});
+                if (!freehand(tool)) marks.back().points.push_back(p);
                 phase = Phase::Drawing;
             }
             SetCapture(window);
-            InvalidateRect(window,nullptr,FALSE);
+            invalidateChrome(window);
+            if (phase == Phase::Selecting) invalidateSelection(window, previous, selection, previousCursor);
+            else {
+                RECT dot = span(p, p);
+                int pad = px(std::max(28, thickness * 6 + 16));
+                InflateRect(&dot, pad, pad);
+                InvalidateRect(window, &dot, FALSE);
+            }
             return 0;
-        case WM_MOUSEMOVE: case WM_LBUTTONUP:
-            if (phase == Phase::Ready) {
-                int i = hit(p);
-                int edge=handleAt(p);
-                const LPCWSTR cursors[]={IDC_SIZENWSE,IDC_SIZENS,IDC_SIZENESW,IDC_SIZEWE};
-                SetCursor(LoadCursorW(nullptr,i>=0 ? IDC_HAND : edge>=0 ? cursors[edge%4] : IDC_CROSS));
-                if (i!=hover) {
-                    hover=i;
-                    RECT dirty=toolbar;
-                    InflateRect(&dirty,0,px(36));
-                    InvalidateRect(window,&dirty,FALSE);
+        }
+        case WM_MOUSEMOVE:
+            if (!trackingLeave) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
+                trackingLeave = TrackMouseEvent(&track) != FALSE;
+            }
+            [[fallthrough]];
+        case WM_LBUTTONUP:
+            cursor = p;
+            hasCursor = true;
+            if (draggingSize) {
+                slide(p.x);
+                updateStyle(window);
+                if (msg == WM_LBUTTONUP) {
+                    draggingSize = false;
+                    ReleaseCapture();
+                    updateHover(window, p, true);
+                    setPointer(p);
                 }
+                return 0;
+            }
+            if (draggingBar) {
+                UINT previousDpi = dpi;
+                invalidateChrome(window, false);
+                if (!PtInRect(&barMonitor, p)) {
+                    layoutBar(window, p);
+                    gripOffset.x = MulDiv(gripOffset.x, dpi, previousDpi);
+                    gripOffset.y = std::min(bar.frame.bottom - 1, LONG(MulDiv(gripOffset.y, dpi, previousDpi)));
+                }
+                bar.move(p.x - gripOffset.x, p.y - gripOffset.y, barMonitor);
+                layoutStyleBar(barMonitor);
+                if (msg == WM_LBUTTONUP) {
+                    draggingBar = false;
+                    ReleaseCapture();
+                    updateHover(window, p, true);
+                    setPointer(p);
+                }
+                if (dpi != previousDpi) InvalidateRect(window, nullptr, FALSE);
+                else invalidateChrome(window, false);
+                return 0;
+            }
+            if (phase == Phase::Ready) {
+                if (IsRectEmpty(&selection)) {
+                    moveDetector(window, previousCursor, wasInside);
+                    setPointer(p);
+                    return 0;
+                }
+                updateHover(window, p, true);
+                setPointer(p);
             } else if (phase == Phase::Selecting || phase == Phase::Drawing) {
-                RECT dirty = selection;
                 if (phase == Phase::Drawing) {
                     const auto& points = marks.back().points;
-                    dirty = span(points.back(),p);
-                    if (tool != Command::Brush) {
-                        RECT previous = span(points.front(),points.back());
-                        UnionRect(&dirty,&dirty,&previous);
+                    POINT last = points.back();
+                    drag(p, (key & MK_SHIFT) != 0);
+                    if (tool == Command::Box) {
+                        int pad = px(marks.back().thickness + 3);
+                        for (POINT end : {last, points.back()}) {
+                            RECT outer = span(points.front(), end), inner = outer;
+                            InflateRect(&outer, pad, pad);
+                            InflateRect(&inner, -pad, -pad);
+                            invalidateOutside(window, outer, inner);
+                        }
+                    } else {
+                        RECT dirty = span(last, points.back());
+                        if (!freehand(tool)) {
+                            RECT previous = span(points.front(), last);
+                            UnionRect(&dirty, &dirty, &previous);
+                        }
+                        int pad = px(std::max(28, marks.back().thickness * 6 + 16));
+                        InflateRect(&dirty, pad, pad);
+                        InvalidateRect(window, &dirty, FALSE);
                     }
-                    InflateRect(&dirty,22,22);
-                }
-                drag(p);
-                if (phase == Phase::Selecting) {
-                    UnionRect(&dirty,&dirty,&selection);
-                    InflateRect(&dirty,px(320),px(44));
-                }
-                if (msg == WM_LBUTTONUP) {
-                    if (phase == Phase::Selecting) {
-                        if (onSelect) action = onSelect;
-                        else position(window,p);
+                    if (msg == WM_LBUTTONUP) {
+                        invalidateChrome(window);
+                        // A click without a drawable shape must not consume an undo or discard redo.
+                        if (!bs_annotation_keep(int(tool), points.back().x - points.front().x,
+                                                points.back().y - points.front().y)) {
+                            marks.pop_back();
+                        } else {
+                            committed();
+                        }
+                        phase = Phase::Ready;
+                        hover = -1;
+                        styleHover = -1;
+                        ReleaseCapture();
+                        invalidateChrome(window);
                     }
-                    // Restore controls outside the last stroke's dirty rectangle.
-                    RECT chrome=selection;
-                    InflateRect(&chrome,px(8),px(8));
-                    InvalidateRect(window,&chrome,FALSE);
-                    chrome={selection.left-px(320),selection.top-px(100),selection.left+px(320),selection.top+px(44)};
-                    InvalidateRect(window,&chrome,FALSE);
-                    phase = action ? Phase::Done : Phase::Ready;
-                    hover = -1;
-                    ReleaseCapture();
-                    InvalidateRect(window,&toolbar,FALSE);
+                } else {
+                    RECT previous = selection;
+                    drag(p);
+                    invalidateSelection(window, previous, selection, previousCursor);
+                    if (msg == WM_LBUTTONUP) {
+                        invalidateChrome(window);
+                        UINT previousDpi = dpi;
+                        handleIndex = -1;
+                        pendingClick = {};
+                        if (onSelect != CaptureAction::None) {
+                            action = onSelect;
+                        } else {
+                            position(window, p);
+                        }
+                        phase = action != CaptureAction::None ? Phase::Done : Phase::Ready;
+                        hover = -1;
+                        styleHover = -1;
+                        ReleaseCapture();
+                        if (phase == Phase::Ready) {
+                            updateHover(window, p, true);
+                            setPointer(p);
+                            if (dpi != previousDpi) InvalidateRect(window, nullptr, FALSE);
+                            else invalidateChrome(window);
+                        }
+                    }
                 }
-                InvalidateRect(window,&dirty,FALSE);
             }
             return 0;
         case WM_CAPTURECHANGED:
-            if (phase == Phase::Selecting || phase == Phase::Drawing) PostMessageW(window,WM_CLOSE,0,0);
+            draggingSize = draggingBar = false;
+            if (phase == Phase::Selecting || phase == Phase::Drawing) {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
             return 0;
-        case WM_DESTROY: phase = Phase::Done; return 0;
+        case WM_DESTROY:
+            phase = Phase::Done;
+            return 0;
         }
-        return DefWindowProcW(window,msg,key,data);
+        return DefWindowProcW(window, msg, key, data);
     }
 };
 
-LRESULT CALLBACK procedure(HWND window,UINT msg,WPARAM key,LPARAM data) {
+LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM key, LPARAM data) {
     if (msg == WM_NCCREATE) {
         auto create = reinterpret_cast<CREATESTRUCTW*>(data);
-        SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
     }
-    auto editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(window,GWLP_USERDATA));
-    return editor ? editor->handle(window,msg,key,data) : DefWindowProcW(window,msg,key,data);
+    auto editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (!editor) return DefWindowProcW(window, msg, key, data);
+    LRESULT result = editor->handle(window, msg, key, data);
+    // WM_PAINT normally waits behind queued input. Present the latest pointer state
+    // before dispatching the next event, without invalidating an unchanged frame.
+    if (editor->phase != Phase::Done && (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE ||
+        msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN ||
+        msg == windowSnap::readyMessage || (msg == WM_TIMER && key == Editor::edgeTimer))) {
+        if (GetUpdateRect(window, nullptr, FALSE)) UpdateWindow(window);
+    }
+    return result;
 }
 
-bool failure() {
-    MessageBoxW(nullptr,L"截图处理失败，请重试。",L"BloodSnap",MB_OK|MB_ICONERROR|MB_TOPMOST);
-    return false;
+CaptureAction failure() {
+    MessageBoxW(nullptr, L"截图处理失败，请重试。", L"BloodSnap", MB_OK | MB_ICONERROR | MB_TOPMOST);
+    return CaptureAction::None;
 }
 } // namespace
 
-bool editCapture(HINSTANCE instance, HBITMAP desktop, RECT virtualBounds, bool fullScreen, int onSelect, RECT& region) {
-    int w = virtualBounds.right-virtualBounds.left, h = virtualBounds.bottom-virtualBounds.top;
+bool renderEditorPreview(HDC dc, int dpi) {
+    if (!dc || dpi <= 0) return false;
+    EditorBar bar;
+    bar.layout(dpi, ui::px(bsui::editorWidth, dpi));
+    Gdiplus::Graphics g(dc);
+    if (g.GetLastStatus() != Gdiplus::Ok) return false;
+    ui::initGraphics(g, true);
+    bar.paint(g, Command::Select, -1, false, false, 1);
+    return g.GetLastStatus() == Gdiplus::Ok;
+}
+
+bool renderSelectionPreview(HDC dc, int dpi, int stage) {
+    auto px = [dpi](int n) { return ui::px(n, dpi); };
+    RECT bounds{0, 0, px(992), px(520)};
+    Surface desktop(dc, bounds.right, bounds.bottom);
+    if (!desktop.previous) return false;
+    RECT frame{px(194), px(84), px(872), px(393)};
+    {
+        using namespace Gdiplus;
+        Graphics g(desktop.dc);
+        ui::initGraphics(g, true);
+        g.Clear(Color(0xffdae6f4));
+        auto card = ui::toRectF(frame);
+        ui::drawSoftShadow(g, card, float(px(12)), float(px(8)), 85);
+        ui::fillRoundedRect(g, card, float(px(12)), Color(0xfffafafa));
+        auto text = [&](int y, const wchar_t* label, bool title) {
+            RectF row(float(px(232)),float(px(y)),float(px(575)),float(px(50)));
+            ui::drawTextGdip(g, row, label, dpi, title ? 24 : 17, title, Color(0xff233a55));
+        };
+        text(109, L"周末徒步计划", true);
+        text(183, L"集合时间         星期六  08:30", false);
+        text(246, L"集合地点         湖畔公园北门", false);
+        text(309, L"随身物品         水壶、雨衣、地图", false);
+        SolidBrush rule(Color(0xffe4eaf1));
+        g.FillRectangle(&rule, px(232), px(166), px(594), px(1));
+        if (stage == 2) {
+            // A custom-drawn card without a native child or accessibility node.
+            RectF panel(float(px(568)),float(px(197)),float(px(252)),float(px(135)));
+            ui::fillRoundedRect(g, panel, float(px(9)), Color(0xffd1e5ff));
+            ui::drawTextGdip(g, RectF(float(px(588)),float(px(213)),float(px(202)),float(px(35))),
+                             L"出发提醒", dpi, 18, true, Color(0xff163662));
+            ui::drawTextGdip(g, RectF(float(px(588)),float(px(267)),float(px(202)),float(px(32))),
+                             L"提前 10 分钟到达", dpi, 15, false, Color(0xff375777));
+        }
+    }
+    Editor editor(desktop.dc, bounds);
+    editor.dpi = dpi;
+    editor.cursor = stage == 2 ? POINT{px(786), px(250)} : POINT{px(620), px(189)};
+    editor.hasCursor = true;
+    if (stage) {
+        editor.targets.windows.push_back({nullptr, frame});
+        editor.suggested = editor.targetAt(editor.cursor);
+    } else {
+        editor.selection = frame;
+        editor.barMonitor = bounds;
+        editor.bar.layout(dpi, bounds.right - px(16));
+        editor.bar.move(frame.right - editor.bar.frame.right, frame.bottom + px(12), bounds);
+        editor.layoutStyleBar(bounds);
+    }
+    editor.preview(nullptr, dc, bounds);
+    return true;
+}
+
+bool renderAnnotationPreview(HDC dc, int dpi) {
+    if (!dc || dpi <= 0) return false;
+    auto px = [dpi](int v) { return ui::px(v, dpi); };
+    RECT canvas{0, 0, px(740), px(380)};
+    {
+        using namespace Gdiplus;
+        Graphics g(dc);
+        if (g.GetLastStatus() != Ok) return false;
+        ui::initGraphics(g, true);
+        g.Clear(Color(0xffeef4fb));
+        float scale = dpi / 96.f;
+        auto rect = [scale](int x, int y, int w, int h) { return RectF(x * scale, y * scale, w * scale, h * scale); };
+        ui::fillRoundedRect(g, rect(20, 20, 700, 340), 16 * scale, Color(0xffffffff));
+        auto text = [&](int x, int y, const wchar_t* label, int size, bool bold, Color color) {
+            ui::drawTextGdip(g, rect(x, y, 320, 36), label, dpi, float(size), bold, color,
+                             StringAlignmentNear, StringAlignmentCenter, ui::uiFontFamily(), false);
+        };
+        Color title(0xff172f4d), muted(0xff64758a);
+        text(58, 45, L"周末徒步计划", 26, true, title);
+        SolidBrush rule(Color(0xffe2eaf3));
+        g.FillRectangle(&rule, rect(58, 101, 622, 1));
+        text(58, 133, L"集合时间", 17, false, muted);
+        text(170, 133, L"星期六  08:30", 19, true, title);
+        text(58, 206, L"集合地点", 17, false, muted);
+        text(170, 206, L"湖畔公园北门", 19, true, title);
+        text(58, 279, L"随身物品", 17, false, muted);
+        text(170, 279, L"水壶、雨衣、地图", 19, true, title);
+        if (g.GetLastStatus() != Ok) return false;
+    }
+
+    // Use the same Mark path as the interactive preview and exported crop.
+    Mark samples[] = {
+        {Command::Brush, {{58, 87}, {84, 85}, {118, 86}, {147, 84}, {170, 85}, {191, 84}, {211, 87}}, {}, 3, kPalette[4]},
+        {Command::Box, {{156, 127}, {314, 175}}, {}, 3, kPalette[0]},
+        {Command::Step, {{424, 151}, {329, 151}}, {}, 4, kPalette[0], 19, 1},
+        {Command::Label, {{452, 136}, {701, 136}}, L"提前十分钟到达", 3, kPalette[0], 19},
+        {Command::Oval, {{150, 196}, {306, 252}}, {}, 3, kPalette[4]},
+        {Command::Arrow, {{396, 224}, {321, 224}}, {}, 4, kPalette[4]},
+        {Command::Step, {{424, 224}}, {}, 4, kPalette[4], 19, 2},
+        {Command::Label, {{452, 210}, {701, 210}}, L"从北门进入\r\n在指示牌旁集合", 3, kPalette[4], 19},
+        {Command::Highlight, {{168, 300}, {224, 299}, {279, 300}, {322, 298}}, {}, 5, kPalette[2]},
+        {Command::Brush, {{347, 295}, {356, 305}, {367, 291}, {382, 279}}, {}, 4, kPalette[3]}
+    };
+    for (auto& mark : samples) {
+        mark.scale = dpi / 96.f;
+        mark.fontSize = px(mark.fontSize);
+        for (auto& p : mark.points) p = {px(p.x), px(p.y)};
+        if (!mark.paint(dc, dc, 0, 0, canvas)) return false;
+    }
+    return true;
+}
+
+CaptureAction editCapture(HINSTANCE instance, HBITMAP desktop, RECT virtualBounds, bool fullScreen, CaptureAction onSelect, RECT& region) {
+    int w = virtualBounds.right - virtualBounds.left;
+    int h = virtualBounds.bottom - virtualBounds.top;
     if (!desktop || w <= 0 || h <= 0) return failure();
-    Surface source(nullptr,w,h,desktop);
+    Surface source(nullptr, w, h, desktop);
     if (!source.previous) return failure();
+
     WNDCLASSW cls{};
     cls.hInstance = instance;
     cls.lpfnWndProc = procedure;
-    cls.hCursor = LoadCursorW(nullptr,IDC_CROSS);
+    cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     cls.lpszClassName = L"BloodSnap.CaptureEditor";
     if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return failure();
-    Editor editor(source.dc,{0,0,w,h});
+
+    Editor editor(source.dc, {0, 0, w, h}, fullScreen);
     editor.onSelect = onSelect;
-    HWND window = CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,cls.lpszClassName,L"BloodSnap 截图",WS_POPUP,
-                                  virtualBounds.left,virtualBounds.top,w,h,nullptr,nullptr,instance,&editor);
+    editor.targets.scan(virtualBounds);
+    HWND window = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.lpszClassName, L"BloodSnap 截图", WS_POPUP | WS_CLIPCHILDREN,
+        virtualBounds.left, virtualBounds.top, w, h, nullptr, nullptr, instance, &editor);
     if (!window) return failure();
+
+    POINT initialCursor{};
+    if (GetCursorPos(&initialCursor)) {
+        ScreenToClient(window, &initialCursor);
+        editor.cursor = initialCursor;
+        editor.hasCursor = true;
+        if (!fullScreen) {
+            editor.detectorMonitor = editor.monitorBoundsAt(window, initialCursor);
+            editor.dpi = editor.monitorDpi(window, initialCursor);
+            editor.lensRect(window, initialCursor, &editor.lensSide);
+            editor.suggested = editor.targetAt(initialCursor);
+            editor.scheduleDetection(window);
+        }
+    }
+
     if (fullScreen) {
         editor.selection = editor.bounds;
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        ScreenToClient(window,&cursor);
-        editor.position(window,cursor);
+        editor.position(window, editor.hasCursor ? editor.cursor : POINT{w / 2, h / 2});
     }
-    HMODULE wts = LoadLibraryExW(L"wtsapi32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+    HMODULE wts = LoadLibraryExW(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (wts) {
         auto subscribe = reinterpret_cast<decltype(&WTSRegisterSessionNotification)>(
-            reinterpret_cast<void*>(GetProcAddress(wts,"WTSRegisterSessionNotification")));
-        if (subscribe) subscribe(window,NOTIFY_FOR_THIS_SESSION);
+            reinterpret_cast<void*>(GetProcAddress(wts, "WTSRegisterSessionNotification")));
+        if (subscribe) subscribe(window, NOTIFY_FOR_THIS_SESSION);
     }
-    ShowWindow(window,SW_SHOW);
+
+    ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     SetFocus(window);
+    UpdateWindow(window);
+
     MSG message{};
     bool failed = false;
     while (editor.phase != Phase::Done) {
-        int status = GetMessageW(&message,nullptr,0,0);
+        int status = GetMessageW(&message, nullptr, 0, 0);
         if (status <= 0) {
             if (!status) PostQuitMessage(static_cast<int>(message.wParam));
             else failed = true;
             break;
         }
-        if(editor.input && message.hwnd==editor.input && message.message==WM_KEYDOWN &&
-           (message.wParam==VK_RETURN || message.wParam==VK_ESCAPE)) {
-            editor.endLabel(window,message.wParam==VK_RETURN); continue;
+        if (editor.input && message.hwnd == editor.input && !editor.composing && message.message == WM_KEYDOWN &&
+            (message.wParam == VK_RETURN || message.wParam == VK_ESCAPE)) {
+            if (message.wParam == VK_RETURN && GetKeyState(VK_SHIFT) < 0) {
+                SendMessageW(editor.input, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"\r\n"));
+            } else {
+                editor.endLabel(window, message.wParam == VK_RETURN);
+            }
+            continue;
         }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+
     if (GetCapture() == window) ReleaseCapture();
-    ShowWindow(window,SW_HIDE);
+    ShowWindow(window, SW_HIDE);
+
     if (wts) {
         auto unsubscribe = reinterpret_cast<decltype(&WTSUnRegisterSessionNotification)>(
-            reinterpret_cast<void*>(GetProcAddress(wts,"WTSUnRegisterSessionNotification")));
+            reinterpret_cast<void*>(GetProcAddress(wts, "WTSUnRegisterSessionNotification")));
         if (unsubscribe) unsubscribe(window);
         FreeLibrary(wts);
     }
-    bool ok = false;
-    if (editor.action == -1) {
+
+    const auto result = editor.action;
+    if (liveAction(result)) {
         region = editor.selection;
-        OffsetRect(&region,virtualBounds.left,virtualBounds.top);
-        ok = true;
-    } else if (editor.action) {
-        RECT r = editor.selection;
-        int width = r.right-r.left, height = r.bottom-r.top;
-        Surface crop(source.dc,width,height);
-        if (crop.previous && BitBlt(crop.dc,0,0,width,height,source.dc,r.left,r.top,SRCCOPY) &&
-            SetViewportOrgEx(crop.dc,-r.left,-r.top,nullptr) && editor.render(crop.dc)) {
-            crop.detach();
-            ok = deliver(window,crop.bitmap,editor.action);
-        }
+        OffsetRect(&region, virtualBounds.left, virtualBounds.top);
+    } else if (result != CaptureAction::None && result != CaptureAction::Save && result != CaptureAction::SaveAs) {
+        if (!editor.snapshot(window, result)) failed = true;
     }
     DestroyWindow(window);
-    if ((!ok && editor.action) || failed) return failure();
-    return ok;
+    return failed ? failure() : result;
 }

@@ -1,0 +1,9 @@
+/// Pure, allocation-free annotation math. No OS imports or runtime state.
+Package {
+    name: "bloodsnap_ink"
+    version: "0.1.1"
+    src: "."
+    caps: []
+    deps: []
+    ffi: Ffi { symbols: ["bs_annotation_*"] }
+}

@@ -123,7 +123,7 @@ static void bloodsnap_style_arrow(CGContextRef c, NSPoint mid, BloodSnapArrowSty
     if (tag>=BloodSnapStyleColor && tag<BloodSnapStyleSize) {
         CGFloat side=on?14:hover?13:11.5;
         NSRect dot=NSMakeRect(mid.x-side/2,mid.y-side/2,side,side);
-        CGContextSetFillColorWithColor(c,bloodsnap_fx_color(bloodsnap_palette[tag-BloodSnapStyleColor]).CGColor);
+        CGContextSetFillColorWithColor(c,bloodsnap_fx_color(bs_annotation_palette((int)(tag-BloodSnapStyleColor))).CGColor);
         CGContextFillEllipseInRect(c,dot);
         CGContextSetStrokeColorWithColor(c,[bloodsnap_fx_color(dark?0xffffff:0x141f38) colorWithAlphaComponent:41./255].CGColor);
         CGContextSetLineWidth(c,1);

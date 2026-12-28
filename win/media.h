@@ -1,5 +1,7 @@
 #pragma once
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <string>
 #include <vector>
@@ -21,12 +23,16 @@ public:
     explicit LongshotSession(bool horizontal=false): horizontal_(horizontal) {}
     // Added pixels, zero for duplicates, -1 for lost overlap, -2 for size limit.
     int add_frame(HBITMAP frame);
-    HBITMAP image() const;
+    HBITMAP image(int maxWidth=0, int maxHeight=0) const;
     int length() const { return width_ ? int(pixels_.size()/width_) : 0; }
+    int width() const { return horizontal_ ? length() : width_; }
+    int height() const { return horizontal_ ? width_ : length(); }
+    bool canUndo() const { return lastShift_ != 0; }
+    bool undo();
 private:
     bool horizontal_;
-    int width_=0, height_=0;
-    std::vector<DWORD> pixels_;
+    int width_=0, height_=0, lastShift_=0;
+    std::vector<DWORD> pixels_, overwritten_, rejected_;
 };
 enum class MediaFormat { MP4, GIF };
 struct RecordingConfig { RECT bounds{}; UINT fps = 30; MediaFormat format = MediaFormat::MP4; bool audio=false; };
@@ -36,7 +42,8 @@ public:
     ~RecordingSession();
     RecordingSession(const RecordingSession&) = delete;
     bool start(const RecordingConfig&, const wchar_t* path, std::wstring* error = nullptr);
-    bool push_frame(HBITMAP frame, std::wstring* error = nullptr);
+    // Optional elapsed 100 ns media time, excluding pauses and sharing the audio clock.
+    bool push_frame(HBITMAP frame, std::wstring* error = nullptr, LONGLONG timestamp = -1);
     // Interleaved stereo 16-bit PCM at 48 kHz.
     bool push_audio(const short* samples,UINT frames);
     bool stop(std::wstring* error = nullptr);
@@ -44,5 +51,9 @@ public:
 private:
     void* writer_ = nullptr;
 };
+
+int livePreviewWidth(int stage);
+int livePreviewHeight(int stage);
+bool renderLivePreview(HDC dc, int dpi, int stage);
 
 } // namespace bloodsnap::win

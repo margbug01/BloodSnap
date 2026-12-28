@@ -27,6 +27,14 @@ The Blood workspace contains three packages. The app bundle also includes a smal
 
 - `main.blood`, `vision_host.blood`, `replay.blood`: full GUI runtime, isolated `--vision-worker` host with strip splitting & prep-record caching, `--longshot-replay` oracle, `--debug-render` CLI, `--ocr-file`, and `--self-test`.
 
-## Quick Actions layout
+## Shared screenshot annotations
 
-[BloodUI](https://github.com/Mail-0/BloodUI/tree/7b578a79d1c0926f07a855bf2676998989ed68c4) computes the Quick Actions flex layout at design time. AppKit draws the tiles and handles accessibility, keyboard input and the existing menu actions. The generated [geometry](../mac/launcher_layout.h) is checked in, so normal builds need no BloodUI checkout. To modify it, edit [the layout](../scripts/launcher.blood) and run `bash scripts/layout.sh`. Use `bash scripts/layout.sh --check` to verify reproducibility. `BLOODUI_DIR` may point to a local checkout containing the pinned revision.
+[BloodSnap Ink](../ink/annotation.blood) owns the screenshot editors’ common tool keys, palette, label contrast, stroke sampling, shape constraints, commit rules, step radius and arrow geometry. Both native painters call its [C ABI](../ui/annotation_geometry.h). The Windows renderer stores the drawing scale with each mark so preview and export use the same logical width. Each host still handles input methods, undo storage, drawing, redaction and OS integration. The recording overlay has a separate drawing path.
+
+The Mac app links the `bloodsnap_ink` workspace dependency. Standalone AppKit checks use a static archive. Blood 0.0.25 cannot emit a Windows static archive directly. [The build helper](../scripts/build-ink.sh) emits Windows LLVM IR, selects the shards containing the exported functions, targets baseline x64 and checks imports before linking the COFF objects into the portable application. New exports must be reachable from `check_geometry` and declared in the ABI header. [The native ABI test](../scripts/test-ink.cpp) checks the returned structs on both targets.
+
+## BloodUI layouts
+
+[BloodUI](https://github.com/Mail-0/BloodUI/tree/7b578a79d1c0926f07a855bf2676998989ed68c4) computes flex layouts ahead of time. Both launchers consume the same tree. [AppKit geometry](../mac/launcher_layout.h) uses a bottom-left origin, while [Windows geometry](../ui/bloodui_layout.h) uses a top-left origin. Windows omits the inset occupied by its native caption. The Windows editor, recording bar, text workspace, settings, history, shelf and collage also consume generated slots. Win32 adapts the slots to DPI, available space and input, and GDI+ paints the components. Neither app starts a second event loop or requires BloodUI at runtime.
+
+Edit [the layout](../scripts/launcher.blood) and run `bash scripts/layout.sh`. Check in both generated headers. Use `bash scripts/layout.sh --check` to verify reproducibility. `BLOODUI_DIR` may point to a local checkout containing the pinned revision.

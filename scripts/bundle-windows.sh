@@ -37,11 +37,12 @@ for path in images:
 PY
 cp win/BloodSnap.{rc,manifest} "$work/"
 (cd "$work" && "${prefix}windres" BloodSnap.rc -O coff -o resource.o)
+bash scripts/build-ink.sh windows-x64 "$work"
 exe="$work/$name/BloodSnap.exe"
 "${prefix}g++" -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -municode -mwindows -s \
     -Wl,--dynamicbase,--nxcompat,--high-entropy-va,--no-insert-timestamp \
-    win/main.cpp win/live.cpp win/editor.cpp win/ocr.cpp win/capture.cpp win/longshot.cpp win/recording.cpp win/history.cpp win/workspace.cpp win/collage.cpp win/settings.cpp win/translation.cpp win/service.cpp "$work/resource.o" \
-    -lwtsapi32 -lwinhttp -ladvapi32 -lgdiplus -lruntimeobject -ldwmapi -lgdi32 -lmsimg32 -lcomdlg32 -lole32 -lwinmm -lmfplat -lmfreadwrite -lmfuuid -o "$exe"
+    win/main.cpp win/live.cpp win/editor.cpp win/ocr.cpp win/capture.cpp win/longshot.cpp win/recording.cpp win/history.cpp win/workspace.cpp win/collage.cpp win/settings.cpp win/translation.cpp win/service.cpp "$work/resource.o" "$work"/ink-*.o \
+    -lwtsapi32 -lwinhttp -ladvapi32 -lgdiplus -lruntimeobject -ldwmapi -lgdi32 -lmsimg32 -lcomdlg32 -lcomctl32 -lole32 -loleacc -loleaut32 -luuid -lwinmm -lmfplat -lmfreadwrite -lmfuuid -o "$exe"
 "${prefix}objdump" -p "$exe" > "$work/pe.txt"
 python3 - "$work" "$name" <<'PY'
 import pathlib,re,sys,zipfile,hashlib
@@ -51,7 +52,7 @@ assert 'pei-x86-64' in pe and '(Windows GUI)' in pe
 libs=set(re.findall(r'DLL Name: (\S+)',pe.lower(),re.I))
 assert {'user32.dll','gdiplus.dll','gdi32.dll','shell32.dll'}<=libs
 for lib in libs:
-    if not lib.startswith('api-ms-win-') and lib not in {'wtsapi32.dll','winhttp.dll','advapi32.dll','comdlg32.dll','dwmapi.dll','gdi32.dll','gdiplus.dll','kernel32.dll','msimg32.dll','shell32.dll','user32.dll','ole32.dll','mfplat.dll','mfreadwrite.dll','mf.dll','mfplat.dll','mfreadwrite.dll','msvcrt.dll','ucrtbase.dll'}:
+    if not lib.startswith('api-ms-win-') and lib not in {'wtsapi32.dll','winhttp.dll','advapi32.dll','comdlg32.dll','comctl32.dll','dwmapi.dll','gdi32.dll','gdiplus.dll','kernel32.dll','msimg32.dll','shell32.dll','user32.dll','ole32.dll','oleacc.dll','oleaut32.dll','mfplat.dll','mfreadwrite.dll','mf.dll','mfplat.dll','mfreadwrite.dll','msvcrt.dll','ucrtbase.dll'}:
         raise SystemExit('Unexpected dependency '+lib)
 exe=(folder/'BloodSnap.exe').read_bytes()
 manifest=pathlib.Path('win/BloodSnap.manifest').read_bytes()

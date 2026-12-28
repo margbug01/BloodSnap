@@ -1,0 +1,174 @@
+namespace bloodsnap_ink
+
+// Stable BSInkTool values. Hosts translate native key events to uppercase ASCII.
+@export("bs_annotation_tool")
+pub fn tool(key: i32, shift: i32) -> i32 {
+    if key == 86 { return 0 } // V
+    if key == 82 { return if shift != 0 { 2 } else { 1 } } // R
+    if key == 65 { return 3 } // A
+    if key == 68 { return if shift != 0 { 10 } else { 5 } } // D
+    if key == 77 { return if shift != 0 { 7 } else { 6 } } // M
+    if key == 78 { return 8 } // N
+    if key == 87 || key == 48 { return 9 } // W or 0
+    if key >= 49 && key <= 53 { return key - 48 }
+    if key == 54 { return 10 }
+    if key == 55 { return 8 }
+    if key == 56 { return 6 }
+    if key == 57 { return 7 }
+    -1
+}
+
+@export("bs_annotation_palette")
+pub fn palette(index: i32) -> u32 {
+    if index == 1 { return 0xff9500u32 }
+    if index == 2 { return 0xffcc00u32 }
+    if index == 3 { return 0x34c759u32 }
+    if index == 4 { return 0x007affu32 }
+    if index == 5 { return 0xffffffu32 }
+    0xff3b30u32
+}
+
+@export("bs_annotation_dark_text")
+pub fn dark_text(r: f64, g: f64, b: f64) -> i32 {
+    if r * 0.3 + g * 0.6 + b * 0.1 > 0.7 { 1 } else { 0 }
+}
+
+@repr(C)
+pub struct Delta { pub x: f64, pub y: f64 }
+
+// Preserve stroke length when snapping a line to the nearest 45-degree ray.
+// Comparing slopes to tan(22.5 degrees) avoids platform trigonometry drift.
+@export("bs_annotation_constrain")
+pub fn constrain(kind: i32, dx: f64, dy: f64) -> Delta {
+    let x = dx.abs()
+    let y = dy.abs()
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 }
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 }
+    if kind == 1 || kind == 2 {
+        let side = if x > y { x } else { y }
+        return Delta { x: sx * side, y: sy * side }
+    }
+    if kind == 3 || kind == 4 {
+        let length = (x * x + y * y).sqrt()
+        if y < x * 0.4142135623730951 { return Delta { x: length * sx, y: 0.0 } }
+        if x < y * 0.4142135623730951 { return Delta { x: 0.0, y: length * sy } }
+        let edge = length * 0.7071067811865476
+        return Delta { x: edge * sx, y: edge * sy }
+    }
+    Delta { x: dx, y: dy }
+}
+
+// Keep a single dot or step, discard empty strokes before recording history.
+@export("bs_annotation_keep")
+pub fn keep(kind: i32, dx: f64, dy: f64) -> i32 {
+    if kind == 5 || kind == 8 || kind == 10 { return 1 }
+    if dx == 0.0 && dy == 0.0 { return 0 }
+    if (kind == 1 || kind == 2) && (dx == 0.0 || dy == 0.0) { return 0 }
+    1
+}
+
+// Coordinates and pen widths use the same units as the target drawing surface.
+// @export keeps both native painting APIs on the exact same Blood implementation.
+@export("bs_annotation_font_size")
+pub fn font_size(width: f64) -> i32 {
+    let n = (10.0 + width * 3.0).round()
+    if n < 12.0 { return 12 }
+    if n > 64.0 { return 64 }
+    n.to_i32_sat()
+}
+
+@export("bs_annotation_badge_radius")
+pub fn badge_radius(width: f64) -> f64 { 9.0 + width * 1.4 }
+
+@export("bs_annotation_highlight_width")
+pub fn highlight_width(width: f64) -> f64 { width * 4.2 + 1.4 }
+
+@export("bs_annotation_midpoint")
+pub fn midpoint(a: f64, b: f64) -> f64 { (a + b) * 0.5 }
+
+// Preserve input events and fill gaps with samples at most 3 units apart.
+@export("bs_annotation_steps")
+pub fn steps(dx: f64, dy: f64) -> i32 {
+    let n = ((dx * dx + dy * dy).sqrt() / 3.0).ceil().to_i32_sat()
+    if n < 1 { 1 } else { n }
+}
+
+@export("bs_annotation_sample")
+pub fn sample(start: f64, end: f64, i: i32, count: i32) -> f64 {
+    if count <= 0 { return start }
+    start + (end - start) * i.to_f64() / count.to_f64()
+}
+
+@repr(C)
+pub struct Box { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+// Continuous vector bounds, not the inclusive pixel span used for redaction.
+@export("bs_annotation_rect")
+pub fn rect(x1: f64, y1: f64, x2: f64, y2: f64) -> Box {
+    Box {
+        x: if x1 < x2 { x1 } else { x2 },
+        y: if y1 < y2 { y1 } else { y2 },
+        w: (x2 - x1).abs(), h: (y2 - y1).abs(),
+    }
+}
+
+@repr(C)
+pub struct Arrow { pub ax: f64, pub ay: f64, pub bx: f64, pub by: f64, pub nx: f64, pub ny: f64 }
+
+// The tangent from the quadratic control point orients both wings and the notch.
+@export("bs_annotation_arrow")
+pub fn arrow(cx: f64, cy: f64, tx: f64, ty: f64, width: f64) -> Arrow {
+    let dx = tx - cx
+    let dy = ty - cy
+    let distance = (dx * dx + dy * dy).sqrt()
+    let length = if width * 4.5 > 12.0 { width * 4.5 } else { 12.0 }
+    let scale = if distance <= 0.0 { 0.0 } else if length > distance * 1.5 { 1.5 } else { length / distance }
+    let vx = dx * scale
+    let vy = dy * scale
+    Arrow {
+        ax: tx - vx + vy * 0.45, ay: ty - vy - vx * 0.45,
+        bx: tx - vx - vy * 0.45, by: ty - vy + vx * 0.45,
+        nx: tx - vx * 0.65, ny: ty - vy * 0.65,
+    }
+}
+
+// Root all drawing operations for the freestanding Windows IR build. The
+// Blood tests and native ABI checks also run these sanity checks.
+@export("bs_annotation_check")
+pub fn check_geometry() -> u8 {
+    let bounds = rect(16.0, 22.0, 6.0, 8.0)
+    if bounds.x != 6.0 || bounds.y != 8.0 || bounds.w != 10.0 || bounds.h != 14.0 { return 1u8 }
+    let head = arrow(0.0, 0.0, 40.0, 0.0, 4.0)
+    if head.ax != 22.0 || head.bx != 22.0 || head.ay >= 0.0 || head.by <= 0.0 { return 2u8 }
+    if font_size(3.0) != 19 || badge_radius(5.0) != 16.0 || highlight_width(2.0) < 9.0 { return 3u8 }
+    if steps(3.0, 4.0) != 2 || sample(0.0, 6.0, 1, 2) != midpoint(0.0, 6.0) { return 4u8 }
+    if tool(68, 1) != 10 || tool(53, 0) != 5 || tool(78, 0) != 8 { return 5u8 }
+    if palette(2) != 0xffcc00u32 || dark_text(1.0, 1.0, 1.0) != 1 { return 6u8 }
+    let drag = constrain(1, 2.0, -6.0)
+    if drag.x != 6.0 || drag.y != -6.0 || keep(8, 0.0, 0.0) != 1 { return 7u8 }
+    0u8
+}
+
+test "shared annotation geometry" {
+    assert check_geometry() == 0u8
+    assert font_size(0.0) == 12
+    assert font_size(64.0) == 64
+    assert steps(0.0, 0.0) == 1
+    assert steps(6.0, 0.0) == 2
+    assert sample(3.0, 7.0, 0, 0) == 3.0
+    let head = arrow(1.0, 2.0, 1.0, 2.0, 3.0)
+    assert head.ax == 1.0 && head.by == 2.0 && head.nx == 1.0
+}
+
+test "constrained drags and click-only marks" {
+    let line = constrain(4, -12.0, 5.0)
+    assert line.x < 0.0 && line.x == -line.y
+    let arrow = constrain(3, -12.0, 1.0)
+    assert arrow.x < -12.0 && arrow.y == 0.0
+    let vertical = constrain(3, 0.1, -5.0)
+    assert vertical.x == 0.0 && vertical.y < -5.0
+    assert keep(5, 0.0, 0.0) == 1
+    assert keep(1, 2.0, 0.0) == 0
+    assert keep(3, 0.0, 0.0) == 0
+    assert keep(4, 0.0, -9.0) == 1
+}
