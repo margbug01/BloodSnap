@@ -8,6 +8,7 @@
 #include "bridge.h"
 #import "legacy_storage.h"
 #import "ui_language.h"
+#import "window_front.h"
 #include "bridge_recording.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -1411,7 +1412,7 @@ int32_t bloodsnap_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_pa
         }];
         g_trim_ctrl = ctrl;
         [win center];
-        [win makeKeyAndOrderFront:nil];
+        bloodsnap_bring_forward(win);
         return BLOODSNAP_MAC_OK;
     }
 }

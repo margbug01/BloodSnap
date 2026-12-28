@@ -29,6 +29,8 @@ static NSData *capture_snapshot(NSData *data) {
 - (void)stamp:(NSDate *)date;
 + (instancetype)capture:(NSData *)data mappedPreview:(NSImage *)preview owned:(BOOL)owned;
 - (CGImageRef)imageAtSize:(CGFloat)edge CF_RETURNS_RETAINED;
+- (BOOL)copyToClipboard;
+- (NSString *)caption;
 @end
 
 @implementation BloodSnapCapture
@@ -82,8 +84,15 @@ static NSData *capture_snapshot(NSData *data) {
     NSString *time = [NSDateFormatter localizedStringFromDate:date dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle];
     self.title = [NSString stringWithFormat:@"%@  ·  %.0f × %.0f",time,_pixels.width,_pixels.height];
 }
-- (void)restore:(id)sender {
-    (void)sender;
+- (void)restore:(id)sender { (void)sender; if (![self copyToClipboard]) NSBeep(); }
+// Fits under a card. The tooltip and search use the full title.
+- (NSString *)caption {
+    if (_text) return self.title;
+    NSDateFormatter *format = [NSDateFormatter new];
+    [format setLocalizedDateFormatFromTemplate:[NSCalendar.currentCalendar isDateInToday:_date] ? @"jmm" : @"Md"];
+    return [NSString stringWithFormat:@"%@ · %.0f × %.0f",[format stringFromDate:_date],_pixels.width,_pixels.height];
+}
+- (BOOL)copyToClipboard {
     int32_t rc;
     if (_text) {
         NSData *utf8 = [_text dataUsingEncoding:NSUTF8StringEncoding];
@@ -96,7 +105,7 @@ static NSData *capture_snapshot(NSData *data) {
         }
         rc = bloodsnap_mac_clipboard_write_png(png.bytes, png.length);
     }
-    if (rc != BLOODSNAP_MAC_OK) NSBeep();
+    return rc == BLOODSNAP_MAC_OK;
 }
 @end
 
@@ -149,6 +158,19 @@ static NSButton *capture_button(NSString *title, id target, SEL action, NSRect f
 - (BOOL)isFlipped { return YES; }
 @end
 
+BOOL bloodsnap_pin_image(CGImageRef image, double scale);
+
+// One capture in the shelf or history. Clicking selects it, like files in Finder.
+@interface BloodSnapCaptureCell : NSButtonCell
+@end
+@implementation BloodSnapCaptureCell
+- (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view { [super drawInteriorWithFrame:NSInsetRect(frame,7,6) inView:view]; }
+@end
+@interface BloodSnapCaptureCard : NSButton
+@property(nonatomic) BOOL selected;
+@property(nonatomic,weak) id library;
+@end
+
 @interface BloodSnapShelfController : NSObject <NSWindowDelegate, NSSearchFieldDelegate>
 @property(nonatomic,strong) NSSearchField *search;
 @property(nonatomic,strong) NSSegmentedControl *filter;
@@ -157,12 +179,37 @@ static NSButton *capture_button(NSString *title, id target, SEL action, NSRect f
 @property(nonatomic,strong) NSArray<BloodSnapCapture *> *items;
 @property(nonatomic,strong) NSPanel *panel;
 @property(nonatomic,strong) NSScrollView *scroll;
-@property(nonatomic,strong) NSButton *combine, *remove;
+@property(nonatomic,strong) NSButton *combine, *remove, *clipboardButton, *pinButton;
 @property(nonatomic,strong) NSMutableOrderedSet<BloodSnapCapture *> *selection;
 @property BOOL history;
 - (void)reload;
+- (NSMenu *)menuForCard:(NSButton *)card;
 @end
 static BloodSnapShelfController *g_shelf_ctrl, *g_history_ctrl;
+
+@implementation BloodSnapCaptureCard
++ (Class)cellClass { return BloodSnapCaptureCell.class; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (NSMenu *)menuForEvent:(NSEvent *)event { (void)event; return [self.library menuForCard:self]; }
+- (void)setSelected:(BOOL)selected {
+    _selected = selected;
+    self.accessibilitySelected = selected;
+    self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,1,1) xRadius:8 yRadius:8];
+    [(_selected ? [NSColor.controlAccentColor colorWithAlphaComponent:.14] : [NSColor.systemGrayColor colorWithAlphaComponent:.10]) setFill];
+    [path fill];
+    [super drawRect:dirty];
+    if (!_selected) return;
+    [NSColor.controlAccentColor setStroke];
+    path.lineWidth = 2;
+    [path stroke];
+    NSImageSymbolConfiguration *style = [[NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightSemibold] configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[NSColor.whiteColor,NSColor.controlAccentColor]]];
+    NSImage *mark = [[NSImage imageWithSystemSymbolName:@"checkmark.circle.fill" accessibilityDescription:nil] imageWithSymbolConfiguration:style];
+    [mark drawInRect:NSMakeRect(NSMaxX(self.bounds)-mark.size.width-6,6,mark.size.width,mark.size.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+}
+@end
 
 @implementation BloodSnapShelfController
 - (void)controlTextDidChange:(__unused NSNotification *)note { [self filterChanged:nil]; }
@@ -173,7 +220,7 @@ static BloodSnapShelfController *g_shelf_ctrl, *g_history_ctrl;
 - (void)toggleAll:(__unused id)sender {
     if (_selection.count == _items.count) [_selection removeAllObjects];
     else [_selection addObjectsFromArray:_items];
-    [self reload];
+    [self syncSelection];
 }
 - (BOOL)allFavorites {
     for (BloodSnapCapture *item in _selection) if (!item.favorite) return NO;
@@ -227,19 +274,7 @@ static BloodSnapShelfController *g_shelf_ctrl, *g_history_ctrl;
         [items addObject:item];
     }
     self.items = items;
-    [_selection intersectSet:[NSSet setWithArray:items ?: @[]]];
-    _remove.enabled = _selection.count > 0;
-    _star.enabled = _remove.enabled;
-    _all.enabled = items.count > 0;
-    _all.title = items.count && _selection.count == items.count ? bloodsnap_ui(@"取消全选",@"取消全選",@"Deselect All") : bloodsnap_ui(@"全选",@"全選",@"Select All");
-    _star.image = [NSImage imageWithSystemSymbolName:[self allFavorites] ? @"star.fill" : @"star" accessibilityDescription:nil];
-    _star.title = [self allFavorites] ? bloodsnap_ui(@"取消收藏",@"取消收藏",@"Unfavorite") : bloodsnap_ui(@"收藏",@"收藏",@"Favorite");
-    _storage.state = history_enabled || history_error ? NSControlStateValueOn : NSControlStateValueOff;
-    _storage.enabled = capture_limit > 0 || history_enabled || history_error;
-    _hint.stringValue = _selection.count ? [NSString stringWithFormat:bloodsnap_ui(@"已选 %lu 项",@"已選 %lu 項",@"%lu selected"),(unsigned long)_selection.count] : _hint.toolTip;
-    if (_history && history_error) _hint.stringValue = bloodsnap_ui(@"本机存储失败，请关闭后重试",@"本機儲存失敗，請關閉後重試",@"Storage failed. Turn off and retry.");
-    _combine.enabled = _selection.count > 0 && _selection.count <= collage_limit;
-    for (BloodSnapCapture *item in _selection) if (item.text) _combine.enabled = NO;
+    [_selection intersectSet:[NSSet setWithArray:items]];
     BloodSnapCaptureGrid *grid = [BloodSnapCaptureGrid new];
     if (!items.count) {
         NSTextField *label = [NSTextField labelWithString:(_history && capture_history.count) ? bloodsnap_ui(@"没有符合条件的截图",@"沒有符合條件的截圖",@"No matching captures") : bloodsnap_ui(@"暂无截图",@"暫無截圖",@"No captures yet")];
@@ -250,43 +285,102 @@ static BloodSnapShelfController *g_shelf_ctrl, *g_history_ctrl;
     }
     for (NSUInteger i=0; i<items.count; i++) {
         BloodSnapCapture *item = items[i];
-        NSButton *button = capture_button(item.title,self,@selector(choose:),NSZeroRect);
-        if (item.favorite) button.title = [@"★  " stringByAppendingString:item.title];
-        button.toolTip = button.accessibilityLabel = button.title;
+        BloodSnapCaptureCard *button = [[BloodSnapCaptureCard alloc] initWithFrame:NSZeroRect];
+        button.library = self;
+        button.target = self;
+        button.action = @selector(choose:);
+        NSString *star = item.favorite ? @"★  " : @"";
+        button.title = [star stringByAppendingString:item.caption];
+        button.toolTip = button.accessibilityLabel = [star stringByAppendingString:item.title];
         button.bordered = NO;
         button.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         button.bezelStyle = NSBezelStyleRegularSquare;
-        button.font = [NSFont systemFontOfSize:11];
+        button.font = [NSFont systemFontOfSize:10.5];
         button.tag = i;
         button.image = item.thumbnail;
         button.imagePosition = item.text ? NSNoImage : NSImageAbove;
         button.imageScaling = NSImageScaleProportionallyDown;
         button.lineBreakMode = NSLineBreakByTruncatingTail;
-        button.wantsLayer = YES;
-        button.layer.cornerRadius = 8;
-        button.layer.backgroundColor = [NSColor.systemGrayColor colorWithAlphaComponent:.10].CGColor;
-        button.layer.borderColor = NSColor.systemBlueColor.CGColor;
-        button.layer.borderWidth = [_selection containsObject:item] ? 2 : 0;
         [grid addSubview:button];
     }
     NSPoint origin = _scroll.contentView.bounds.origin;
     _scroll.documentView = grid;
     [self layoutGrid];
     [grid scrollPoint:origin];
+    [self syncSelection];
+}
+// Updates cards in place. Rebuilding them here would break a double-click.
+- (void)syncSelection {
+    _remove.enabled = _selection.count > 0;
+    _star.enabled = _remove.enabled;
+    _all.enabled = _items.count > 0;
+    _all.title = _items.count && _selection.count == _items.count ? bloodsnap_ui(@"取消全选",@"取消全選",@"Deselect All") : bloodsnap_ui(@"全选",@"全選",@"Select All");
+    _star.image = [NSImage imageWithSystemSymbolName:[self allFavorites] ? @"star.fill" : @"star" accessibilityDescription:nil];
+    _star.title = [self allFavorites] ? bloodsnap_ui(@"取消收藏",@"取消收藏",@"Unfavorite") : bloodsnap_ui(@"收藏",@"收藏",@"Favorite");
+    _storage.state = history_enabled || history_error ? NSControlStateValueOn : NSControlStateValueOff;
+    _storage.enabled = capture_limit > 0 || history_enabled || history_error;
+    _hint.stringValue = _selection.count ? [NSString stringWithFormat:bloodsnap_ui(@"已选 %lu 项",@"已選 %lu 項",@"%lu selected"),(unsigned long)_selection.count] : _hint.toolTip;
+    if (_history && history_error) _hint.stringValue = bloodsnap_ui(@"本机存储失败，请关闭后重试",@"本機儲存失敗，請關閉後重試",@"Storage failed. Turn off and retry.");
+    _combine.enabled = _selection.count > 0 && _selection.count <= collage_limit;
+    for (BloodSnapCapture *item in _selection) if (item.text) _combine.enabled = NO;
+    _clipboardButton.enabled = _selection.count == 1;
+    _pinButton.enabled = _selection.count > 0;
+    for (BloodSnapCapture *item in _selection) if (item.text) _pinButton.enabled = NO;
+    for (BloodSnapCaptureCard *card in _scroll.documentView.subviews)
+        if ([card isKindOfClass:BloodSnapCaptureCard.class] && (NSUInteger)card.tag < _items.count) card.selected = [_selection containsObject:_items[card.tag]];
 }
 - (void)choose:(NSButton *)button {
-    [self choose:button modifiers:NSApp.currentEvent.modifierFlags];
+    NSEvent *event = NSApp.currentEvent;
+    BOOL mouse = event.type == NSEventTypeLeftMouseUp || event.type == NSEventTypeLeftMouseDown;
+    [self choose:button clicks:mouse ? event.clickCount : 1];
 }
-- (void)choose:(NSButton *)button modifiers:(NSEventModifierFlags)flags {
+- (void)choose:(NSButton *)button clicks:(NSInteger)clicks {
     if ((NSUInteger)button.tag >= _items.count || button.superview != _scroll.documentView) return;
     BloodSnapCapture *item = self.items[button.tag];
-    if (flags & NSEventModifierFlagCommand) {
-        if ([_selection containsObject:item]) [_selection removeObject:item];
-        else [_selection addObject:item];
-        [self reload];
-    } else {
-        [item restore:nil];
-        if (!_history) [_panel close];
+    if (clicks == 2) {
+        // The first click may have cleared this item. A double-click always copies it.
+        [_selection removeAllObjects];
+        [_selection addObject:item];
+        [self copySelection:button];
+        return;
+    }
+    if (clicks > 2) return;
+    if ([_selection containsObject:item]) [_selection removeObject:item];
+    else [_selection addObject:item];
+    [self syncSelection];
+}
+- (NSMenu *)menuForCard:(NSButton *)card {
+    if ((NSUInteger)card.tag >= _items.count) return nil;
+    BloodSnapCapture *item = _items[card.tag];
+    if (![_selection containsObject:item]) {
+        [_selection removeAllObjects];
+        [_selection addObject:item];
+        [self syncSelection];
+    }
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    for (NSButton *button in @[_clipboardButton,_pinButton,_combine,_remove]) {
+        if (button == _remove) [menu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *entry = [menu addItemWithTitle:button.accessibilityLabel action:button.action keyEquivalent:@""];
+        entry.target = self;
+        entry.enabled = button.enabled;
+    }
+    return menu;
+}
+- (void)copySelection:(id)sender {
+    (void)sender;
+    BloodSnapCapture *item = _selection.firstObject;
+    if (_selection.count != 1 || ![item copyToClipboard]) { NSBeep(); return; }
+    [self syncSelection];
+    _hint.stringValue = bloodsnap_ui(@"✓ 已复制",@"✓ 已複製",@"✓ Copied");
+}
+- (void)pinSelection:(id)sender {
+    (void)sender;
+    double scale = _panel.screen.backingScaleFactor ?: 2;
+    for (BloodSnapCapture *item in _selection) {
+        CGImageRef image = item.text ? NULL : [item imageAtSize:MAX(item.pixels.width,item.pixels.height)];
+        if (!image || !bloodsnap_pin_image(image,scale)) NSBeep();
+        if (image) CGImageRelease(image);
     }
 }
 - (void)combine:(id)sender {
@@ -317,7 +411,7 @@ static BloodSnapShelfController *win_build_shelf_controller(BOOL history) {
     NSUInteger mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
     mask |= history ? NSWindowStyleMaskResizable : NSWindowStyleMaskNonactivatingPanel;
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,732,height) styleMask:mask backing:NSBackingStoreBuffered defer:NO];
-    if (history) panel.contentMinSize = NSMakeSize(620,320);
+    if (history) panel.contentMinSize = NSMakeSize(700,320);
     c.panel = panel;
     panel.delegate = c;
     panel.releasedWhenClosed = NO;
@@ -342,7 +436,7 @@ static BloodSnapShelfController *win_build_shelf_controller(BOOL history) {
             control.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
             [panel.contentView addSubview:control];
         }
-        c.star = capture_button(@"",c,@selector(toggleFavorite:),NSMakeRect(334,12,110,28));
+        c.star = capture_button(@"",c,@selector(toggleFavorite:),NSMakeRect(250,12,106,28));
         c.star.imagePosition = NSImageLeading;
         c.star.contentTintColor = NSColor.systemBlueColor;
         c.star.autoresizingMask = NSViewMinXMargin;
@@ -352,21 +446,31 @@ static BloodSnapShelfController *win_build_shelf_controller(BOOL history) {
     c.scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     c.scroll.hasVerticalScroller = history;
     c.scroll.hasHorizontalScroller = !history;
+    c.scroll.autohidesScrollers = YES;
     c.scroll.drawsBackground = NO;
     [panel.contentView addSubview:c.scroll];
-    NSString *help = bloodsnap_ui(@"点击复制 · ⌘ 点选多项",@"點擊複製 · ⌘ 點選多項",@"Click to copy · ⌘-click to select multiple items");
+    NSString *help = bloodsnap_ui(@"点击选择 · 双击复制",@"點擊選擇 · 按兩下複製",@"Click to select · Double-click to copy");
     NSTextField *hint = [NSTextField labelWithString:help];
     c.hint = hint;
     hint.toolTip = help;
     hint.accessibilityLabel=help;
     hint.textColor = NSColor.secondaryLabelColor;
     hint.font = [NSFont systemFontOfSize:12];
-    hint.frame = NSMakeRect(20,14,history ? 308 : 420,22);
+    hint.frame = NSMakeRect(20,14,226,22);
     hint.autoresizingMask = NSViewWidthSizable;
     hint.lineBreakMode = NSLineBreakByTruncatingTail;
     [panel.contentView addSubview:hint];
-    c.remove = capture_button(bloodsnap_ui(@"移除所选",@"移除所選",@"Remove"),c,@selector(remove:),NSMakeRect(450,12,120,28));
+    c.remove = capture_button(bloodsnap_ui(@"移除",@"移除",@"Remove"),c,@selector(remove:),NSMakeRect(470,12,100,28));
     c.combine = capture_button(bloodsnap_ui(@"加入拼图",@"加入拼圖",@"Add to Collage"),c,@selector(combine:),NSMakeRect(576,12,140,28));
+    c.clipboardButton = capture_button(bloodsnap_ui(@"复制",@"複製",@"Copy"),c,@selector(copySelection:),history ? NSMakeRect(362,12,102,28) : NSMakeRect(256,12,90,28));
+    c.pinButton = capture_button(bloodsnap_ui(@"贴到屏幕",@"貼到螢幕",@"Pin"),c,@selector(pinSelection:),NSMakeRect(352,12,112,28));
+    c.clipboardButton.image = [NSImage imageWithSystemSymbolName:@"doc.on.doc" accessibilityDescription:nil];
+    c.pinButton.image = [NSImage imageWithSystemSymbolName:@"pin" accessibilityDescription:nil];
+    c.clipboardButton.imagePosition = c.pinButton.imagePosition = NSImageLeading;
+    c.clipboardButton.autoresizingMask = c.pinButton.autoresizingMask = NSViewMinXMargin;
+    [panel.contentView addSubview:c.clipboardButton];
+    // History keeps its star here. Pinning is in the context menu.
+    if (!history) [panel.contentView addSubview:c.pinButton];
     c.remove.image = [NSImage imageWithSystemSymbolName:@"trash" accessibilityDescription:nil];
     c.combine.image = [NSImage imageWithSystemSymbolName:@"square.grid.2x2" accessibilityDescription:nil];
     c.remove.imagePosition = c.combine.imagePosition = NSImageLeading;
@@ -407,8 +511,7 @@ int32_t bloodsnap_mac_history_window_show(void) {
         g_history_ctrl = win_build_shelf_controller(YES);
         [g_history_ctrl.panel center];
     }
-    win_activate_app();
-    [g_history_ctrl.panel makeKeyAndOrderFront:nil];
+    bloodsnap_bring_forward(g_history_ctrl.panel);
     return BLOODSNAP_MAC_OK;
 }
 void bloodsnap_mac_history_window_close(void) { [g_history_ctrl.panel close]; }

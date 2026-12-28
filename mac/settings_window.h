@@ -25,23 +25,43 @@ double bloodsnap_mac_jpeg_quality(void) { return settingsQuality; }
 bool bloodsnap_mac_show_thumbnail(void) { return !settingsHidePreview; }
 bool bloodsnap_mac_copy_after_save(void) { return !settingsSkipCopy; }
 
-@interface BloodSnapSettingsNavigationCell : NSButtonCell
+// Icons share one column. Drawn rather than layer-colored, so an open window
+// follows a switch between light and dark.
+@interface BloodSnapSettingsTab : NSButton
+@property(nonatomic) BOOL current;
+@property(nonatomic,strong) NSColor *tint;
 @end
-@implementation BloodSnapSettingsNavigationCell
-- (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {
-    [super drawInteriorWithFrame:NSInsetRect(frame, 12, 0) inView:view];
+@implementation BloodSnapSettingsTab
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    if (self.current || self.highlighted) {
+        [self.current ? NSColor.controlAccentColor : [NSColor.labelColor colorWithAlphaComponent:.08] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:8 yRadius:8] fill];
+    }
+    NSColor *ink=self.current ? NSColor.whiteColor : NSColor.labelColor;
+    NSImageSymbolConfiguration *style=[NSImageSymbolConfiguration configurationWithPaletteColors:@[self.current ? ink : self.tint]];
+    NSImage *icon=[self.image imageWithSymbolConfiguration:[self.image.symbolConfiguration configurationByApplyingConfiguration:style]];
+    NSSize size=icon.size;
+    [icon drawInRect:NSMakeRect(22-size.width/2,NSMidY(self.bounds)-size.height/2,size.width,size.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    NSDictionary *text=@{NSForegroundColorAttributeName:ink,NSFontAttributeName:[NSFont systemFontOfSize:13 weight:self.current ? NSFontWeightSemibold : NSFontWeightRegular]};
+    [self.title drawAtPoint:NSMakePoint(42,NSMidY(self.bounds)-[self.title sizeWithAttributes:text].height/2) withAttributes:text];
 }
+@end
+@interface BloodSnapSettingsWindow : NSWindow
+@end
+@implementation BloodSnapSettingsWindow
+- (void)cancelOperation:(id)sender { [self performClose:sender]; }
 @end
 
 @interface BloodSnapSettingsWindowController : NSObject <NSWindowDelegate>
 @property(nonatomic,strong) NSWindow *window;
-@property(nonatomic,strong) NSArray<NSButton *> *navigation;
+@property(nonatomic,strong) NSArray<BloodSnapSettingsTab *> *navigation;
 @property(nonatomic,strong) NSArray<NSView *> *pages;
 @property(nonatomic,strong) NSSwitch *autoCopy, *login, *preview, *markdown;
 @property(nonatomic,strong) NSPopUpButton *format, *language, *presentation, *targetLanguage;
 @property(nonatomic,strong) NSSlider *quality;
-@property(nonatomic,strong) NSTextField *percentage, *permissionSummary;
-@property(nonatomic,copy) NSString *lang, *folder;
+@property(nonatomic,strong) NSTextField *percentage, *permissionSummary, *status;
+@property(nonatomic,copy) NSString *lang, *folder, *config;
 @property(nonatomic,strong) NSArray<BloodSnapKeyButton *> *keys;
 @property(nonatomic,strong) NSPopUpButton *appearance, *position, *engine;
 @property(nonatomic,strong) NSSwitch *bubble;
@@ -49,9 +69,14 @@ bool bloodsnap_mac_copy_after_save(void) { return !settingsSkipCopy; }
 @property(nonatomic,strong) NSArray<NSString *> *actions;
 @property(nonatomic,strong) NSMutableArray<NSButton *> *actionRows;
 @property(nonatomic,strong) NSSecureTextField *password;
+@property(nonatomic,copy) NSDictionary *saved; // Form values that match the disk.
+@property(nonatomic) NSInteger page;
+@property(nonatomic) BOOL closesAfterSave;
 - (void)selectPage:(NSInteger)index;
+- (void)didSave:(NSString *)json;
 @end
 static BloodSnapSettingsWindowController *g_settings_ctrl;
+static void settings_build(BloodSnapSettingsWindowController *c, NSString *langTag);
 
 static NSTextField *settings_label(NSView *view, NSString *text, NSRect frame, CGFloat size, NSFontWeight weight, NSColor *color) {
     NSTextField *label = [NSTextField labelWithString:text];
@@ -92,7 +117,7 @@ static NSTextField *settings_row(NSView *group, NSInteger row, NSString *title, 
     if ([control isKindOfClass:NSSwitch.class]) {
         control.controlSize = NSControlSizeSmall;
         [control sizeToFit];
-        [control setFrameOrigin:NSMakePoint(472-NSWidth(control.frame), round(y+31-NSHeight(control.frame)/2))];
+        [control setFrameOrigin:NSMakePoint(476-NSWidth(control.frame), round(y+31-NSHeight(control.frame)/2))];
     } else {
         control.frame = NSMakeRect(472-width, y+17, width, 28);
     }
@@ -119,14 +144,13 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
 }
 - (void)selectPage:(NSInteger)index {
     [self stopRecording];
+    self.page = index;
     for (NSUInteger i=0; i<self.pages.count; ++i) {
         BOOL selected = i == (NSUInteger)index;
         self.pages[i].hidden = !selected;
-        NSButton *b = self.navigation[i];
-        NSArray *colors=@[NSColor.systemGrayColor,NSColor.systemBlueColor,NSColor.systemTealColor,NSColor.systemOrangeColor,NSColor.systemIndigoColor,NSColor.systemPinkColor];
-        b.contentTintColor = selected ? NSColor.whiteColor : colors[i];
-        b.attributedTitle = [[NSAttributedString alloc] initWithString:b.title attributes:@{NSForegroundColorAttributeName:selected ? NSColor.whiteColor : NSColor.labelColor, NSFontAttributeName:[NSFont systemFontOfSize:13 weight:selected ? NSFontWeightSemibold : NSFontWeightRegular]}];
-        b.layer.backgroundColor = selected ? NSColor.controlAccentColor.CGColor : NSColor.clearColor.CGColor;
+        BloodSnapSettingsTab *b = self.navigation[i];
+        b.current = selected;
+        b.needsDisplay = YES;
         b.accessibilitySelected = selected;
     }
 }
@@ -203,9 +227,46 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
     alert.messageText=message;
     [alert beginSheetModalForWindow:self.window completionHandler:nil];
 }
-- (void)onSave:(id)sender {
+- (NSDictionary *)formValues {
+    NSMutableDictionary *values=self.portableValues.mutableCopy;
+    [values addEntriesFromDictionary:@{@"login":@(self.login.state),@"bubble":@(self.bubble.state),@"engine":@(self.engine.indexOfSelectedItem),
+        @"endpoint":self.endpoint.stringValue,@"model":self.model.stringValue,@"password":self.password.stringValue,
+        @"feed":self.feed.stringValue,@"folder":self.folder,@"actions":self.actions}];
+    return values;
+}
+- (BOOL)dirty { return ![self.formValues isEqual:self.saved]; }
+- (void)didSave:(NSString *)json {
+    self.config=json;
+    if (self.closesAfterSave) { [self.window close]; return; }
+    // Starting over applies a new language or window style, and shows what the
+    // system accepted when the login item could not be changed.
+    settings_build(self,self.lang);
+    self.status.hidden=NO;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hideStatus) object:nil];
+    [self performSelector:@selector(hideStatus) withObject:nil afterDelay:3];
+    NSAccessibilityPostNotificationWithUserInfo(self.window,NSAccessibilityAnnouncementRequestedNotification,@{NSAccessibilityAnnouncementKey:self.status.stringValue});
+}
+- (void)hideStatus { self.status.hidden=YES; }
+- (BOOL)windowShouldClose:(NSWindow *)window {
+    if (!self.dirty) return YES;
     [self stopRecording];
-    (void)sender;
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=bloodsnap_ui(@"保存对设置的更改？",@"儲存對設定的變更？",@"Save your changes?");
+    [alert addButtonWithTitle:bloodsnap_ui(@"保存",@"儲存",@"Save")];
+    [alert addButtonWithTitle:bloodsnap_ui(@"取消",@"取消",@"Cancel")];
+    [alert addButtonWithTitle:bloodsnap_ui(@"不保存",@"不儲存",@"Don’t Save")];
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response){
+        if (response==NSAlertThirdButtonReturn) [self.window close];
+        if (response!=NSAlertFirstButtonReturn) return;
+        self.closesAfterSave=YES;
+        // Let this sheet leave first. Validation may need to show its own.
+        dispatch_async(dispatch_get_main_queue(),^{ [self save]; });
+    }];
+    return NO;
+}
+- (void)onSave:(id)sender { (void)sender; self.closesAfterSave=NO; [self save]; }
+- (void)save {
+    [self stopRecording];
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     NSString *url=self.endpoint.stringValue, *feed=self.feed.stringValue;
     if ((url.length && !bloodsnap_service_url(url,YES)) || (feed.length && !bloodsnap_service_url(feed,NO)) || ((self.engine.indexOfSelectedItem==1 || self.engine.indexOfSelectedItem==2 || self.password.stringValue.length) && (!url.length || !self.model.stringValue.length))) {
@@ -259,7 +320,7 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
     bloodsnap_mac_event_push(BLOODSNAP_EVENT_SETTINGS_SAVED, flags, self.format.indexOfSelectedItem,
                         self.language.indexOfSelectedItem, llround(self.quality.doubleValue), 0, 0);
 }
-- (void)cancel:(id)sender { [self.window performClose:sender]; }
+- (void)cancel:(id)sender { (void)sender; [self.window close]; }
 - (void)onOpenPermissions:(id)sender {
     (void)sender;
     bloodsnap_mac_event_push(BLOODSNAP_EVENT_MENU_PERMISSIONS, 0, 0, 0, 0, 0, 0);
@@ -281,27 +342,37 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
 - (void)windowWillClose:(NSNotification *)note {
     (void)note;
     [self stopRecording];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
     if (self == g_settings_ctrl) bloodsnap_mac_event_push(BLOODSNAP_EVENT_SETTINGS_CLOSED, 0, 0, 0, 0, 0, 0);
 }
 @end
 
-static BloodSnapSettingsWindowController *win_build_settings_controller(NSString *langTag, NSString *cfgJson) {
-    NSDictionary *cfg = settings_dictionary(cfgJson);
+// Fills the window from c.config. Saving comes back here with the new values.
+static void settings_build(BloodSnapSettingsWindowController *c, NSString *langTag) {
+    NSDictionary *cfg = settings_dictionary(c.config);
     NSDictionary *prefs = [cfg[@"capture_preferences"] isKindOfClass:NSDictionary.class] ? cfg[@"capture_preferences"] : @{};
     if ([cfg[@"interface_language"] isEqual:@"En"]) langTag = @"en";
     if ([cfg[@"interface_language"] isEqual:@"ZhHant"]) langTag = @"zh-Hant";
+    if ([cfg[@"interface_language"] isEqual:@"ZhHans"]) langTag = @"zh-Hans";
     BOOL en = [langTag isEqual:@"en"], hant = [langTag isEqual:@"zh-Hant"];
 #define ST(c,t,e) (en ? @e : hant ? @t : @c)
-    BloodSnapSettingsWindowController *c = [BloodSnapSettingsWindowController new];
     c.lang = langTag;
-    NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(200,180,740,492) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+    NSWindow *w = c.window;
+    [c stopRecording];
+    [w makeFirstResponder:nil];
+    // Save may still be inside its button's click. Keep the old views until the event ends.
+    NSArray<NSView *> *old = w.contentView.subviews.copy;
+    CFAutorelease(CFBridgingRetain(old));
+    for (NSView *view in old) [view removeFromSuperview];
     w.title = ST("BloodSnap 设置","BloodSnap 設定","BloodSnap Settings");
-    w.titleVisibility = NSWindowTitleHidden;
-    w.titlebarAppearsTransparent = YES;
-    w.movableByWindowBackground = YES;
-    w.releasedWhenClosed = NO;
-    w.delegate = c;
-    c.window = w;
+    w.opaque = YES;
+    w.backgroundColor = NSColor.windowBackgroundColor;
+    // Glass and frosted windows show the desktop. Keep enough of the page color to read labels.
+    if ([NSUserDefaults.standardUserDefaults integerForKey:@"BloodSnap.surface"])
+        settings_box(w.contentView,NSMakeRect(190,0,550,492),0,[NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+            BOOL dark = [[appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+            return [NSColor colorWithWhite:dark ? .12 : .96 alpha:.72];
+        }]);
     NSVisualEffectView *side = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0,0,190,492)];
     side.material = NSVisualEffectMaterialSidebar;
     side.blendingMode = NSVisualEffectBlendingModeBehindWindow;
@@ -316,23 +387,18 @@ static BloodSnapSettingsWindowController *win_build_settings_controller(NSString
     settings_label(side,ST("截图工作台","截圖工作台","Capture Studio"),NSMakeRect(68,402,110,17),11,NSFontWeightMedium,NSColor.secondaryLabelColor);
     NSArray *names = @[ST("通用","一般","General"), ST("截图","截圖","Capture"), ST("识字与翻译","辨識與翻譯","OCR & Translation"), ST("快捷键","快捷鍵","Shortcuts"),ST("模型与服务","模型與服務","Services"),ST("外观与交互","外觀與互動","Appearance")];
     NSArray *symbols = @[@"gearshape",@"viewfinder",@"character.bubble",@"keyboard",@"server.rack",@"paintbrush"];
+    NSArray *tints = @[NSColor.systemGrayColor,NSColor.systemBlueColor,NSColor.systemTealColor,NSColor.systemOrangeColor,NSColor.systemIndigoColor,NSColor.systemPinkColor];
     NSMutableArray *pages = [NSMutableArray array], *nav = [NSMutableArray array];
     for (NSInteger i=0; i<(NSInteger)names.count; i++) {
         NSImage *icon = [NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:nil];
-        NSButton *b = [NSButton new];
-        b.cell = [[BloodSnapSettingsNavigationCell alloc] initTextCell:[@"  " stringByAppendingString:names[i]]];
+        BloodSnapSettingsTab *b = [[BloodSnapSettingsTab alloc] initWithFrame:NSMakeRect(10,344-i*41,170,35)];
+        b.title = b.accessibilityLabel = names[i];
         b.image = [icon imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium]];
+        b.tint = tints[i];
         b.target = c;
         b.action = @selector(navigate:);
         b.tag = i;
-        b.frame = NSMakeRect(10,344-i*41,170,35);
         b.bordered = NO;
-        b.alignment = NSTextAlignmentLeft;
-        b.imagePosition = NSImageLeading;
-        b.imageHugsTitle = YES;
-        b.wantsLayer = YES;
-        b.layer.cornerRadius = 8;
-        b.accessibilityLabel = names[i];
         [side addSubview:b];
         [nav addObject:b];
         NSView *page = [[NSView alloc] initWithFrame:NSMakeRect(190,62,550,430)];
@@ -347,7 +413,7 @@ static BloodSnapSettingsWindowController *win_build_settings_controller(NSString
     settings_label(side, [@"BloodSnap  " stringByAppendingString:version], NSMakeRect(22,20,150,18),11,NSFontWeightMedium,NSColor.secondaryLabelColor);
     NSView *g = settings_group(pages[0],ST("使用偏好","使用偏好","Preferences"),336,3);
     c.language = settings_popup(@[@"简体中文",@"繁體中文",@"English"],en ? 2 : hant ? 1 : 0);
-    settings_row(g,0,ST("界面语言","介面語言","Language"), ST("用于设置和截图工具栏","用於設定與截圖工具列","Settings and capture toolbar"),c.language,148);
+    settings_row(g,0,ST("界面语言 · Language","介面語言 · Language","Language"), ST("用于设置和截图工具栏","用於設定與截圖工具列","Settings and capture toolbar"),c.language,148);
     c.login = settings_switch(bloodsnap_mac_login_item_get());
     settings_row(g,1,ST("登录时启动","登入時啟動","Open at login"),ST("登录 Mac 后在菜单栏运行 BloodSnap","登入 Mac 後在選單列執行 BloodSnap","Start BloodSnap in the menu bar when you log in"),c.login,40);
     c.preview = settings_switch(![prefs[@"show_thumbnail"] isEqual:@NO]);
@@ -435,7 +501,7 @@ static BloodSnapSettingsWindowController *win_build_settings_controller(NSString
     settings_row(g,4,ST("BloodSnap 发布地址","BloodSnap 發布位址","Release feed"),@"HTTPS · JSON",c.feed,284);
     g=settings_group(pages[5],ST("显示与操作","顯示與操作","Display and controls"),346,5);
     c.appearance=settings_popup(@[ST("经典","經典","Classic"),ST("磨砂","磨砂","Frosted"),ST("液态玻璃","液態玻璃","Liquid Glass")],[d integerForKey:@"BloodSnap.surface"]);
-    settings_row(g,0,ST("窗口外观","視窗外觀","Appearance"),ST("重新打开窗口后应用","重新開啟視窗後套用","Applies to newly opened windows"),c.appearance,156);
+    settings_row(g,0,ST("窗口外观","視窗外觀","Appearance"),ST("其他窗口重新打开后应用","其他視窗重新開啟後套用","Other windows change when reopened"),c.appearance,156);
     c.position=settings_popup(@[ST("居中","置中","Center"),ST("记住位置","記住位置","Remember"),ST("跟随鼠标","跟隨滑鼠","Near cursor")],[d integerForKey:@"BloodSnap.ocrPosition"]);
     settings_row(g,1,ST("识字窗口位置","辨識視窗位置","OCR window"),ST("识别后显示结果的位置","辨識後顯示結果的位置","Where results open"),c.position,156);
     settings_row(g,2,ST("默认保存位置","預設儲存位置","Default save folder"),ST("截图和录屏存到这里，按住 Shift 可另选","截圖和錄影存到這裡，按住 Shift 可另選","Captures and recordings. Shift to choose."),folder,156);
@@ -462,10 +528,36 @@ static BloodSnapSettingsWindowController *win_build_settings_controller(NSString
     [w.contentView addSubview:more];
     NSButton *saveButton = win_make_button(save,save,@selector(onSave:),c,NSMakeRect(578,15,136,30));
     saveButton.keyEquivalent = @"\r";
-    saveButton.bezelColor = NSColor.controlAccentColor;
     w.defaultButtonCell = saveButton.cell;
     [w.contentView addSubview:saveButton];
-    [c selectPage:0];
+    c.status = settings_label(w.contentView,ST("✓ 已保存","✓ 已儲存","✓ Saved"),NSMakeRect(376,21,100,18),12,NSFontWeightMedium,NSColor.systemGreenColor);
+    c.status.hidden = YES;
+    [c selectPage:c.page];
+    bloodsnap_surface(w);
+    c.saved = c.formValues;
 #undef ST
+}
+
+static BloodSnapSettingsWindowController *win_build_settings_controller(NSString *langTag, NSString *cfgJson) {
+    BloodSnapSettingsWindowController *c = [BloodSnapSettingsWindowController new];
+    NSWindow *w = [[BloodSnapSettingsWindow alloc] initWithContentRect:NSMakeRect(200,180,740,492) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+    w.titleVisibility = NSWindowTitleHidden;
+    w.titlebarAppearsTransparent = YES;
+    w.movableByWindowBackground = YES;
+    w.releasedWhenClosed = NO;
+    // Opening Settings again brings an open window to the current Space.
+    w.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace;
+    w.delegate = c;
+    c.window = w;
+    c.config = cfgJson;
+    settings_build(c,langTag);
     return c;
+}
+
+// Same order as the language menu. Used once, before any configuration exists.
+int32_t bloodsnap_mac_system_language(void) {
+    NSString *first=NSLocale.preferredLanguages.firstObject.lowercaseString ?: @"";
+    if (![first hasPrefix:@"zh"]) return 2;
+    for (NSString *mark in @[@"hant",@"-tw",@"-hk",@"-mo"]) if ([first containsString:mark]) return 1;
+    return 0;
 }

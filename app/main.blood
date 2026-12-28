@@ -106,6 +106,19 @@ priv fn load_or_default_config(home: str) -> bloodsnap_core.AppConfig needs { st
     }
 }
 
+/// The first launch follows the system language. Writing it down keeps later
+/// partial saves, which start from the file, from falling back to Chinese.
+priv fn load_startup_config(home: str) -> bloodsnap_core.AppConfig needs { bloodsnap_mac.MacHost, std.sys.Fs } {
+    let cfg = load_or_default_config(home)
+    let current = (try std.sys.Fs.exists(config_file_path(home))).ok()
+    let legacy = (try std.sys.Fs.exists(std.path.join(home, ".config/myss/config.json"))).ok()
+    if current == .Some(false) && legacy == .Some(false) {
+        cfg.interface_language = lang_from_popup(bloodsnap_mac.MacHost.system_language().to_i64())
+        let _ = save_config_file(home, cfg)
+    }
+    cfg
+}
+
 priv fn save_config_file(home: str, cfg: bloodsnap_core.AppConfig) -> bool needs { std.sys.Fs } {
     let dir = std.path.join(home, ".config/bloodsnap")
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
@@ -361,8 +374,15 @@ priv fn handle_ocr_image(
         }
     }
 
-    let summary = "已复制 ${line_count} 行（二维码 ${barcode_count} / 敏感项 ${pii.len()}）"
-    write_toast("BloodSnap OCR", summary)
+    write_toast("BloodSnap OCR", ocr_summary(lang, line_count, barcode_count, pii.len()))
+}
+
+priv fn ocr_summary(lang: bloodsnap_core.InterfaceLanguage, lines: u64, codes: u64, sensitive: u64) -> str {
+    match lang {
+        .En => "Copied. Lines: $lines, codes: $codes, private items: $sensitive",
+        .ZhHant => "已複製 $lines 行（二維碼 $codes / 敏感項 $sensitive）",
+        .ZhHans => "已复制 $lines 行（二维码 $codes / 敏感项 $sensitive）",
+    }
 }
 
 priv fn handle_ocr_done_meta(
@@ -466,8 +486,7 @@ priv fn handle_ocr_done_meta(
         bloodsnap_mac.MacHost.ocr_clear_cached_image()
     }
 
-    let summary = "已复制 ${line_count} 行（二维码 ${barcode_count} / 敏感项 ${pii.len()}）"
-    write_toast("BloodSnap OCR", summary)
+    write_toast("BloodSnap OCR", ocr_summary(lang, line_count, barcode_count, pii.len()))
     bloodsnap_mac.MacHost.reclaim_memory()
 }
 
@@ -1067,12 +1086,10 @@ priv fn handle_settings_saved(
             err => {
                 log_mac_error("login_item_set", err)
                 write_toast(APP_NAME, match lang { .En => "Could not change login item", .ZhHant => "無法變更登入項目", .ZhHans => "无法更改登录启动项" })
-                return
             }
         }
     }
-    bloodsnap_mac.MacHost.settings_window_close()
-    write_toast(APP_NAME, match lang { .En => "Settings saved", .ZhHant => "設定已儲存", .ZhHans => "设置已保存" })
+    bloodsnap_mac.MacHost.settings_window_saved(bloodsnap_core.encode_app_config(rt.config))
 }
 
 /// Dispatches a single native host event into BloodSnap core/mac handlers.
@@ -1592,7 +1609,7 @@ priv fn run_longshot_worker() -> u8 needs { bloodsnap_mac.MacSys, bloodsnap_mac.
 priv fn run_gui_app() -> u8 needs { bloodsnap_mac.MacHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let rt = runtime_new(home)
-    rt.config = load_or_default_config(home)
+    rt.config = load_startup_config(home)
 
     let init_ok = try {
         bloodsnap_mac.MacHost.app_init()?

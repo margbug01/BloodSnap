@@ -188,6 +188,21 @@ static void checkSettings(void) {
     uint32_t kind; int64_t flags,format,language,quality; uint64_t token,len;
     assert(bloodsnap_mac_poll_event(&kind,&flags,&format,&language,&quality,&token,&len)==1);
     assert(kind==BLOODSNAP_EVENT_SETTINGS_SAVED && flags==(512|(2<<4)|(4<<6)) && format==0 && language==2 && quality==78);
+    // Saving keeps the window, clears the dirty state and applies a new language in place.
+    g_settings_ctrl=sc;
+    [sc selectPage:1];
+    assert(sc.dirty && sc.status.hidden);
+    NSString *hant=@"{\"interface_language\":\"ZhHant\",\"default_capture_format\":\"Png\"}";
+    bloodsnap_mac_settings_apply((const uint8_t *)hant.UTF8String,strlen(hant.UTF8String));
+    bloodsnap_mac_settings_window_saved((const uint8_t *)hant.UTF8String,strlen(hant.UTF8String));
+    assert(g_settings_ctrl==sc && sc.window && sc.page==1 && !sc.dirty && !sc.status.hidden);
+    assert([sc.window.title isEqual:@"BloodSnap 設定"] && [sc.status.stringValue containsString:@"已儲存"]);
+    assert([sc windowShouldClose:sc.window]);
+    sc.model.stringValue=@"changed";
+    assert(sc.dirty && ![sc windowShouldClose:sc.window]);
+    [sc.window endSheet:sc.window.attachedSheet returnCode:NSAlertSecondButtonReturn];
+    g_settings_ctrl=nil;
+    bloodsnap_mac_settings_apply((const uint8_t *)json.UTF8String,strlen(json.UTF8String));
     [sc.window close];
     puts("Settings round trip passed");
 }

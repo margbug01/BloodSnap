@@ -12,6 +12,7 @@
  * - Offscreen `--debug-render` truncation / leak / LiveText-alignment / a11y auditor
  */
 #include "bridge.h"
+#import "window_front.h"
 #include "bridge_windows.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -172,15 +173,6 @@ static NSButton *win_make_button(NSString *title, NSString *a11yLabel, SEL sel, 
     return b;
 }
 
-static void win_activate_app(void) {
-    if (NSApp == nil) return;
-    if (@available(macOS 14.0, *)) {
-        [NSApp activate];
-    } else {
-        [NSApp activateIgnoringOtherApps:YES];
-    }
-}
-
 #include "language_services.h"
 #include "selection_tools.h"
 
@@ -219,7 +211,7 @@ static void bloodsnap_present_ocr(NSWindow *window) {
             break;
         }
     }
-    [window makeKeyAndOrderFront:nil];
+    bloodsnap_bring_forward(window);
 }
 /* ---- Dual-Pane OCR & Custom Aspect-Fit LiveTextImageView ---- */
 
@@ -458,7 +450,6 @@ int32_t bloodsnap_mac_ocr_window_show(
         ctrl.liveView.observations=[win_copy_utf8(observation_utf8,observation_len) componentsSeparatedByString:@"\n"];
         [ctrl.liveView mapText];
         g_ocr_ctrl = ctrl;
-        win_activate_app();
         bloodsnap_present_ocr(ctrl.window);
         return BLOODSNAP_MAC_OK;
     }
@@ -496,7 +487,6 @@ int32_t bloodsnap_mac_ocr_window_show_cached(
         ctrl.liveView.observations=[win_copy_utf8(observation_utf8,observation_len) componentsSeparatedByString:@"\n"];
         [ctrl.liveView mapText];
         g_ocr_ctrl = ctrl;
-        win_activate_app();
         bloodsnap_present_ocr(ctrl.window);
         return BLOODSNAP_MAC_OK;
     }
@@ -594,7 +584,7 @@ int32_t bloodsnap_mac_latex_window_show(
         BloodSnapLatexWindowController *ctrl = win_build_latex_controller(latex, html);
         g_latex_ctrl = ctrl;
         [ctrl.window center];
-        [ctrl.window makeKeyAndOrderFront:nil];
+        bloodsnap_bring_forward(ctrl.window);
         return BLOODSNAP_MAC_OK;
     }
 }
@@ -1299,7 +1289,7 @@ int32_t bloodsnap_mac_input_replace_paste_to_pid(int32_t pid, const uint8_t *utf
 
 #include "capture_library.h"
 
-/* ---- 4-Tab Settings Window with VoiceOver NSAccessibility ---- */
+/* ---- Settings ---- */
 
 #include "settings_window.h"
 
@@ -1310,8 +1300,7 @@ int32_t bloodsnap_mac_settings_window_show(const uint8_t *config_json, uint64_t 
         workspace_services_requested=NO;
         if (g_settings_ctrl.window.visible) {
             if (services) [g_settings_ctrl selectPage:4];
-            win_activate_app();
-            [g_settings_ctrl.window makeKeyAndOrderFront:nil];
+            bloodsnap_bring_forward(g_settings_ctrl.window);
             return BLOODSNAP_MAC_OK;
         }
         bloodsnap_mac_settings_window_close();
@@ -1319,12 +1308,17 @@ int32_t bloodsnap_mac_settings_window_show(const uint8_t *config_json, uint64_t 
         BloodSnapSettingsWindowController *ctrl = win_build_settings_controller(@"zh-Hans", json);
         g_settings_ctrl = ctrl;
         if (services) [ctrl selectPage:4];
-        bloodsnap_surface(ctrl.window);
-        win_activate_app();
         [ctrl.window center];
-        [ctrl.window makeKeyAndOrderFront:nil];
+        [ctrl.window setFrameUsingName:@"BloodSnapSettings"];
+        [ctrl.window setFrameAutosaveName:@"BloodSnapSettings"];
+        bloodsnap_bring_forward(ctrl.window);
         return BLOODSNAP_MAC_OK;
     }
+}
+
+// The configuration reached disk. Keep the window open and show the saved state.
+void bloodsnap_mac_settings_window_saved(const uint8_t *config_json, uint64_t config_len) {
+    @autoreleasepool { [g_settings_ctrl didSave:win_copy_utf8(config_json, config_len)]; }
 }
 
 void bloodsnap_mac_settings_window_close(void) {
@@ -2212,8 +2206,7 @@ int32_t bloodsnap_mac_permission_guide_show(
             g_perm_ctrl.subtitleLabel.stringValue = subText;
             g_perm_ctrl.subtitleLabel.accessibilityLabel = subText;
             [g_perm_ctrl refreshStatus];
-            win_activate_app();
-            [g_perm_ctrl.window makeKeyAndOrderFront:nil];
+            bloodsnap_bring_forward(g_perm_ctrl.window);
             return BLOODSNAP_MAC_OK;
         }
 
@@ -2227,9 +2220,8 @@ int32_t bloodsnap_mac_permission_guide_show(
             }
         }];
         g_perm_ctrl = ctrl;
-        win_activate_app();
         [ctrl.window center];
-        [ctrl.window makeKeyAndOrderFront:nil];
+        bloodsnap_bring_forward(ctrl.window);
         return BLOODSNAP_MAC_OK;
     }
 }

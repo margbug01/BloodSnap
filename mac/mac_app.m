@@ -11,6 +11,7 @@
 #import "capture_mark.h"
 #import "shortcuts.h"
 #import "update_check.h"
+#import "window_front.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -467,8 +468,8 @@ void bloodsnap_mac_event_clear(void) {
         [text drawAtPoint:NSMakePoint(round(x-s.width/2),round(22-s.height/2)) withAttributes:attrs];
     };
     label(@((int)ceil(remaining)).stringValue,23,remaining>9 ? 10.5 : 12.5,NSFontWeightBold);
-    label(@"即将冻结画面",84,12.5,NSFontWeightMedium);
-    label(@"立即冻结",177,11.5,NSFontWeightSemibold);
+    label(bloodsnap_ui(@"即将冻结画面",@"即將凍結畫面",@"Capturing soon"),84,12.5,NSFontWeightMedium);
+    label(bloodsnap_ui(@"立即冻结",@"立即凍結",@"Capture now"),177,11.5,NSFontWeightSemibold);
     label(@"×",229,17,NSFontWeightMedium);
 }
 - (void)start:(NSInteger)seconds {
@@ -1288,11 +1289,7 @@ int32_t bloodsnap_mac_save_panel(
                 panel.allowsOtherFileTypes = NO;
                 panel.allowedContentTypes = [ext isEqual:@"mp4"] ? @[UTTypeMPEG4Movie] :
                     [ext isEqual:@"gif"] ? @[UTTypeGIF] : @[UTTypePNG, UTTypeJPEG];
-                if (@available(macOS 14.0, *)) {
-                    [NSApp activate];
-                } else {
-                    [NSApp activateIgnoringOtherApps:YES];
-                }
+                bloodsnap_activate();
                 NSModalResponse resp = [panel runModal];
                 if (resp != NSModalResponseOK) {
                     status = BLOODSNAP_MAC_CANCELLED;

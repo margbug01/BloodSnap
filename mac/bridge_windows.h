@@ -157,7 +157,9 @@ int32_t bloodsnap_mac_shelf_add_text(const uint8_t *text, uint64_t length);
 void bloodsnap_mac_shelf_close(void);
 
 int32_t bloodsnap_mac_settings_window_show(const uint8_t *config_json, uint64_t config_len);
+void bloodsnap_mac_settings_window_saved(const uint8_t *config_json, uint64_t config_len);
 void bloodsnap_mac_settings_window_close(void);
+int32_t bloodsnap_mac_system_language(void);
 void bloodsnap_mac_settings_apply(const uint8_t *config_json, uint64_t config_len);
 bool bloodsnap_mac_save_as_jpeg(void);
 double bloodsnap_mac_jpeg_quality(void);

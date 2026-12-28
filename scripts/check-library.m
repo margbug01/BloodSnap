@@ -40,7 +40,7 @@ static void checkHistory(NSData *png) {
         BloodSnapShelfController *history = g_history_ctrl = win_build_shelf_controller(YES);
         released = history;
         assert(history.panel.styleMask & NSWindowStyleMaskResizable);
-        [history choose:[history.scroll.documentView subviews][0] modifiers:NSEventModifierFlagCommand];
+        [history choose:[history.scroll.documentView subviews][0] clicks:1];
         for (NSValue *size in @[[NSValue valueWithSize:NSMakeSize(1100,600)], [NSValue valueWithSize:history.panel.contentMinSize]]) {
             [history.panel setContentSize:size.sizeValue];
             [history.panel.contentView layoutSubtreeIfNeeded];
@@ -50,7 +50,7 @@ static void checkHistory(NSData *png) {
             NSView *grid = history.scroll.documentView;
             NSArray<NSButton *> *cards = grid.subviews;
             NSUInteger columns = NSWidth(bounds) > 1000 ? 6 : 3;
-            assert(cards.count == 12 && cards[0].layer.borderWidth > 0 && history.combine.enabled);
+            assert(cards.count == 12 && ((BloodSnapCaptureCard *)cards[0]).selected && history.combine.enabled);
             assert(NSMaxX(cards[columns-1].frame) == history.scroll.contentSize.width-4);
             assert(NSMaxY(cards[0].frame) < NSMinY(cards[columns].frame));
             assert(NSContainsRect(grid.bounds,cards.lastObject.frame));
@@ -168,7 +168,13 @@ int main(void) { @autoreleasepool {
             expired = capture_history.firstObject;
             g_shelf_ctrl = win_build_shelf_controller(NO);
             shelf = g_shelf_ctrl;
-            for (int i=0;i<2;i++) [shelf choose:[shelf.scroll.documentView subviews][i] modifiers:NSEventModifierFlagCommand];
+            assert(!shelf.combine.enabled && !shelf.remove.enabled && !shelf.clipboardButton.enabled);
+            copied = nil;
+            for (int i=0;i<2;i++) [shelf choose:[shelf.scroll.documentView subviews][i] clicks:1];
+            // Plain clicks select and leave the shelf open.
+            assert(!copied && g_shelf_ctrl == shelf && shelf.remove.enabled && shelf.pinButton.enabled && !shelf.clipboardButton.enabled);
+            NSMenu *menu = [shelf menuForCard:[shelf.scroll.documentView subviews][0]];
+            assert(menu.numberOfItems == 5 && shelf.selection.count == 2 && [menu itemAtIndex:2].enabled && [menu itemAtIndex:4].enabled);
             assert(shelf.combine.enabled && shelf.selection.count == 2);
             g_collage_ctrl = win_build_collage_controller();
             studio = g_collage_ctrl;
@@ -231,8 +237,12 @@ int main(void) { @autoreleasepool {
             [shelf remove:nil];
             assert(!capture_shelf.count);
             assert(!bloodsnap_mac_shelf_add_text((const uint8_t *)"test",4));
-            [shelf choose:[shelf.scroll.documentView subviews][0] modifiers:0];
+            [shelf choose:[shelf.scroll.documentView subviews][0] clicks:1];
+            assert(!shelf.pinButton.enabled && !shelf.combine.enabled && shelf.clipboardButton.enabled);
+            [shelf choose:[shelf.scroll.documentView subviews][0] clicks:2];
             assert([copied isEqual:[@"test" dataUsingEncoding:NSUTF8StringEncoding]]);
+            assert(g_shelf_ctrl == shelf);
+            bloodsnap_mac_shelf_close();
             bloodsnap_mac_collage_window_close();
             bloodsnap_mac_history_configure(0);
             assert(!capture_history.count);

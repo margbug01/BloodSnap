@@ -142,6 +142,19 @@ test "BloodSnap loads legacy settings until a new configuration is saved" {
     }
 }
 
+test "first launch follows the system language and a later save keeps it" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
+        let rt = runtime_new("/tmp/bloodsnap-first-launch")
+        rt.config = load_startup_config(rt.home)
+        assert rt.config.interface_language is .En
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_SETTINGS_SAVED, 3i64, 0i64, 2i64, 70i64, []))
+        assert load_or_default_config(rt.home).interface_language is .En
+        rt.config.interface_language = .ZhHant
+        assert save_config_file(rt.home, rt.config)
+        assert load_startup_config(rt.home).interface_language is .ZhHant
+    }
+}
+
 test "dispatch_event settings save merges dirty fields and persists JSON" {
     provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, bloodsnap_mac.MacHost.Stub } {
         let rt = runtime_new("/tmp/bloodsnap-settings-test")

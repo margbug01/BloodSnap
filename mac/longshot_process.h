@@ -148,7 +148,7 @@ int32_t bloodsnap_mac_longshot_worker_init(void) {
         panel.directoryURL=bloodsnap_save_directory();
         panel.allowedContentTypes=ls_request.jpeg ? @[UTTypeJPEG,UTTypePNG] : @[UTTypePNG,UTTypeJPEG];
         panel.nameFieldStringValue=ls_request.jpeg ? @"BloodSnap.jpg" : @"BloodSnap.png";
-        [NSApp activate];
+        bloodsnap_activate();
         if ([panel runModal]!=NSModalResponseOK) { ls_result=LS_CANCEL; return NO; }
         ls_save_url=panel.URL;
     }

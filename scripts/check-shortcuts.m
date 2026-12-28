@@ -62,6 +62,7 @@ static NSString *lastWarning;
 @end
 #define NSAlert ShortcutAlert
 #define NSWindow ShortcutWindow
+static void bloodsnap_surface(NSWindow *window) { (void)window; }
 #import "../mac/settings_window.h"
 #undef NSWindow
 #undef NSAlert

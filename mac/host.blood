@@ -532,7 +532,9 @@ pub extern service MacSys {
     fn history_shutdown() = "bloodsnap_mac_history_shutdown"
     fn shelf_close() = "bloodsnap_mac_shelf_close"
     fn settings_window_show(config_json: [u8]) -> i32 = "bloodsnap_mac_settings_window_show"
+    fn settings_window_saved(config_json: [u8]) = "bloodsnap_mac_settings_window_saved"
     fn settings_window_close() = "bloodsnap_mac_settings_window_close"
+    fn system_language() -> i32 = "bloodsnap_mac_system_language"
     fn settings_apply(config_json: [u8]) = "bloodsnap_mac_settings_apply"
     fn history_window_show() -> i32 = "bloodsnap_mac_history_window_show"
     fn history_window_close() = "bloodsnap_mac_history_window_close"
@@ -669,7 +671,9 @@ pub service MacHost {
     fn history_shutdown()
     fn shelf_close()
     fn settings_window_show(config_json: str) fails { MacError }
+    fn settings_window_saved(config_json: str)
     fn settings_window_close()
+    fn system_language() -> i32
     fn settings_apply(config_json: str)
     fn history_window_show() fails { MacError }
     fn history_window_close()
@@ -1724,6 +1728,16 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if std.os.target() is .MacOs { MacSys.settings_apply(config_json) }
     }
 
+    fn settings_window_saved(config_json: str) {
+        if std.os.target() is .MacOs { MacSys.settings_window_saved(config_json) }
+    }
+
+    /// Index in the interface language menu: 0 Simplified, 1 Traditional, 2 English.
+    fn system_language() -> i32 {
+        if !(std.os.target() is .MacOs) { return 2i32 }
+        MacSys.system_language()
+    }
+
     fn settings_window_close() {
         if !(std.os.target() is .MacOs) { return }
         MacSys.settings_window_close()
@@ -1987,7 +2001,9 @@ pub layer MacHost.Stub: MacHost {
     fn history_shutdown() {}
     fn shelf_close() {}
     fn settings_window_show(_config_json: str) fails { MacError } {}
+    fn settings_window_saved(_config_json: str) {}
     fn settings_window_close() {}
+    fn system_language() -> i32 { 2i32 }
     fn settings_apply(_config_json: str) {}
     fn history_window_show() fails { MacError } {}
     fn history_window_close() {}

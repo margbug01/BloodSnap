@@ -365,8 +365,7 @@ static BOOL collage_open(NSArray<BloodSnapCapture *> *items) {
         [g_collage_ctrl.window center];
     }
     BOOL ok = [g_collage_ctrl append:items];
-    win_activate_app();
-    [g_collage_ctrl.window makeKeyAndOrderFront:nil];
+    bloodsnap_bring_forward(g_collage_ctrl.window);
     return ok;
 }
 int32_t bloodsnap_mac_collage_window_show(void) {

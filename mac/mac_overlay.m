@@ -59,6 +59,7 @@
 #import "capture_window.h"
 #import "capture_lines.h"
 #import "ui_language.h"
+#import "window_front.h"
 extern void bloodsnap_mac_reclaim_memory(void);
 
 int32_t bloodsnap_mac_overlay_begin_cgimage(
@@ -3140,8 +3141,7 @@ static NSData *bloodsnap_overlay_encode_png_data(CGImageRef img, double scale) {
             panel.directoryURL=folder;
             panel.allowedContentTypes = jpeg ? @[UTTypeJPEG, UTTypePNG] : @[UTTypePNG, UTTypeJPEG];
             panel.nameFieldStringValue = [NSString stringWithFormat:@"BloodSnap-%ux%u.%@", cw, ch, jpeg ? @"jpg" : @"png"];
-            if (@available(macOS 14.0, *)) [NSApp activate];
-            else [NSApp activateIgnoringOtherApps:YES];
+            bloodsnap_activate();
             if ([panel runModal] == NSModalResponseOK) destination=panel.URL;
         }
         if (destination.isFileURL) {
@@ -4513,6 +4513,11 @@ static int32_t bloodsnap_pin_show_cgimage_on_main(
     [panel orderFrontRegardless];
     if (out_pin_id != NULL) *out_pin_id = pid;
     return BLOODSNAP_MAC_OK;
+}
+
+BOOL bloodsnap_pin_image(CGImageRef image, double scale) {
+    uint32_t pin = 0;
+    return bloodsnap_pin_show_cgimage_on_main(image, scale, NAN, NAN, &pin) == BLOODSNAP_MAC_OK;
 }
 
 int32_t bloodsnap_mac_pin_show(
