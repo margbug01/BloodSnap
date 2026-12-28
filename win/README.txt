@@ -1,4 +1,4 @@
-BloodSnap 0.1.4 · Windows x64 预览版
+BloodSnap 0.1.5 · Windows x64 预览版
 
 适用于 Windows 10 22H2 和 Windows 11 x64。解压后双击 BloodSnap.exe，无需安装。
 程序没有 Windows 数字签名，系统可能提示发布者未知。请核对来源和 SHA-256。

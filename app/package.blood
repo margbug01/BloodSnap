@@ -1,7 +1,7 @@
 /// BloodSnap main macOS application executable (`namespace bloodsnap`, entry `bloodsnap.main`).
 Package {
     name: "bloodsnap"
-    version: "0.1.4"
+    version: "0.1.5"
     src: "."
     entry: "bloodsnap.main"
     deps: [

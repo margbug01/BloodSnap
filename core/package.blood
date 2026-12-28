@@ -3,7 +3,7 @@
 /// state machine, SIMD kernel, and wire codec is deterministic and testable.
 Package {
     name: "bloodsnap_core"
-    version: "0.1.4"
+    version: "0.1.5"
     src: "."
     caps: []
     deps: []
