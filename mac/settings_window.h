@@ -409,7 +409,7 @@ static void settings_build(BloodSnapSettingsWindowController *c, NSString *langT
     }
     c.pages = pages;
     c.navigation = nav;
-    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.1.2";
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.1.3";
     settings_label(side, [@"BloodSnap  " stringByAppendingString:version], NSMakeRect(22,20,150,18),11,NSFontWeightMedium,NSColor.secondaryLabelColor);
     NSView *g = settings_group(pages[0],ST("使用偏好","使用偏好","Preferences"),336,3);
     c.language = settings_popup(@[@"简体中文",@"繁體中文",@"English"],en ? 2 : hant ? 1 : 0);

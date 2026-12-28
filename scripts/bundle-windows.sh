@@ -7,7 +7,7 @@ if [[ $OSTYPE == msys* ]]; then prefix=; fi
 [[ $("${prefix}g++" -dumpmachine) == x86_64-w64-mingw32 ]] || exit 2
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-win.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-name=BloodSnap-0.1.2-windows-x64-preview
+name=BloodSnap-0.1.3-windows-x64-preview
 mkdir -p dist "$work/$name"
 if [[ $OSTYPE == msys* ]]; then
     python3 - "$work" <<'PY'

@@ -976,7 +976,7 @@ static int32_t bloodsnap_http_request(
                                                        timeoutInterval:timeout_sec];
         req.HTTPMethod = method;
         [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-        [req setValue:@"BloodSnap/0.1.2" forHTTPHeaderField:@"User-Agent"];
+        [req setValue:@"BloodSnap/0.1.3" forHTTPHeaderField:@"User-Agent"];
         if ([method isEqualToString:@"POST"]) {
             [req setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
             if (body_len > 0u) {

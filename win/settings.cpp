@@ -486,7 +486,7 @@ bool drawSettings(HDC dc, const Layout& layout, Page page, Draft& draft, HWND wi
         };
         caption(layout.rect(side, 68, 47, 117, 25), L"BloodSnap", 18, true, clr::TextPrimary);
         caption(layout.rect(side, 69, 72, 112, 17), layout.brand, 11, false, secondary);
-        caption(layout.rect(side, 23, 451, 155, 19), L"BloodSnap  0.1.2", 11, false, secondary);
+        caption(layout.rect(side, 23, 451, 155, 19), L"BloodSnap  0.1.3", 11, false, secondary);
         caption(layout.rect(content, 33, 37, 470, 35), layout.controls[Nav + page].title.c_str(), 23, true, clr::TextPrimary);
         for (const auto& group : layout.groups) {
             if (group.page == page)
