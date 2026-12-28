@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-bool saveImage(HWND, HBITMAP);
+bool saveImage(HWND, HBITMAP, bool ask);
 
 namespace {
 namespace ui = bloodsnap::ui;
@@ -371,7 +371,7 @@ bool exportImage() {
         SelectObject(target, old);
     }
     DeleteDC(target);
-    ok = ok && saveImage(g.win, output);
+    ok = ok && saveImage(g.win, output, true);
     DeleteObject(output);
     return ok;
 }

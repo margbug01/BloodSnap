@@ -2,6 +2,7 @@
 #include "recording_ink.h"
 #include "longshot_panel.h"
 #include "editor_actions.h"
+#include "editor_menu.h"
 #include <commdlg.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -9,7 +10,6 @@
 #include <propsys.h>
 
 extern bool microphoneEnabled, systemAudioEnabled;
-bool saveImage(HWND, HBITMAP);
 
 namespace {
 using namespace bloodsnap::win;
@@ -75,7 +75,7 @@ struct Live : recordBar::Bar {
     AudioInput microphone, loopback;
     ULONGLONG epoch = 0, pauseTime = 0;
     LONGLONG written = 0;
-    wchar_t path[MAX_PATH]{};
+    wchar_t path[MAX_PATH]{}; // Chosen in the dialog. Empty saves to the default folder.
     std::wstring error, output, micId;
 
     int px(int value) const { return ui::px(value, dpi); }
@@ -239,19 +239,24 @@ struct Live : recordBar::Bar {
             MessageBoxW(window,L"无法从录屏中排除控制栏，请将控制栏拖到选区外再开始。",L"BloodSnap",MB_ICONWARNING);
             return;
         }
-        OPENFILENAMEW dialog{};
-        dialog.lStructSize = sizeof dialog;
-        dialog.hwndOwner = window;
-        dialog.lpstrFile = path;
-        dialog.nMaxFile = MAX_PATH;
-        dialog.lpstrFilter = gif ? L"GIF 动图\0*.gif\0" : L"MP4 视频\0*.mp4\0";
-        dialog.lpstrDefExt = gif ? L"gif" : L"mp4";
-        dialog.Flags = OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
-        if (!GetSaveFileNameW(&dialog) || done) return;
+        const auto folder = editorMenu::defaultFolder();
         wchar_t temp[MAX_PATH]{};
-        if (!GetTempFileNameW(std::wstring(path,dialog.nFileOffset).c_str(),L"bss",0,temp)) {
-            error = L"无法创建录制临时文件。";
-            return;
+        path[0] = 0;
+        if (GetKeyState(VK_SHIFT) < 0 || folder.empty() || !GetTempFileNameW(folder.c_str(),L"bss",0,temp)) {
+            OPENFILENAMEW dialog{};
+            dialog.lStructSize = sizeof dialog;
+            dialog.hwndOwner = window;
+            dialog.lpstrFile = path;
+            dialog.nMaxFile = MAX_PATH;
+            dialog.lpstrInitialDir = folder.c_str();
+            dialog.lpstrFilter = gif ? L"GIF 动图\0*.gif\0" : L"MP4 视频\0*.mp4\0";
+            dialog.lpstrDefExt = gif ? L"gif" : L"mp4";
+            dialog.Flags = OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+            if (!GetSaveFileNameW(&dialog) || done) return;
+            if (!GetTempFileNameW(std::wstring(path,dialog.nFileOffset).c_str(),L"bss",0,temp)) {
+                error = L"无法创建录制临时文件。";
+                return;
+            }
         }
         std::wstring file = std::wstring(temp) + (gif ? L".gif" : L".mp4");
         if (!MoveFileW(temp,file.c_str())) {
@@ -630,8 +635,11 @@ bool runCapture(HWND owner, RECT r, bool scroll, bool gif) {
         live.loopback.stop();
         bool ok = live.recording.stop(live.save ? &live.error : nullptr);
         if (ok && live.save) {
-            if (!MoveFileExW(live.output.c_str(),live.path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-                live.error = L"保存失败，录制保留于\n" + live.output;
+            std::wstring saved = live.path;
+            if (saved.empty()) saved = publishCapture(live.output,gif ? L".gif" : L".mp4");
+            else if (!MoveFileExW(live.output.c_str(),live.path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) saved.clear();
+            if (saved.empty()) live.error = L"保存失败，录制保留于\n" + live.output;
+            else announceSaved(saved);
         } else DeleteFileW(live.output.c_str());
     }
     if (!live.error.empty()) warn(live.error.c_str());

@@ -438,7 +438,7 @@ static BloodSnapSettingsWindowController *win_build_settings_controller(NSString
     settings_row(g,0,ST("窗口外观","視窗外觀","Appearance"),ST("重新打开窗口后应用","重新開啟視窗後套用","Applies to newly opened windows"),c.appearance,156);
     c.position=settings_popup(@[ST("居中","置中","Center"),ST("记住位置","記住位置","Remember"),ST("跟随鼠标","跟隨滑鼠","Near cursor")],[d integerForKey:@"BloodSnap.ocrPosition"]);
     settings_row(g,1,ST("识字窗口位置","辨識視窗位置","OCR window"),ST("识别后显示结果的位置","辨識後顯示結果的位置","Where results open"),c.position,156);
-    settings_row(g,2,ST("快存目录","快存目錄","Quick save folder"),ST("截图时按 S 保存到这里","截圖時按 S 儲存到這裡","Press S while capturing"),folder,156);
+    settings_row(g,2,ST("默认保存位置","預設儲存位置","Default save folder"),ST("截图和录屏存到这里，按住 Shift 可另选","截圖和錄影存到這裡，按住 Shift 可另選","Captures and recordings. Shift to choose."),folder,156);
     c.bubble=settings_switch([d boolForKey:@"BloodSnap.bubble"]);
     settings_row(g,3,ST("划词动作条","劃詞動作列","Selection bar"),ST("需要辅助功能权限，忽略密码框","需要輔助使用權限，略過密碼欄","Needs Accessibility. Skips secure fields."),c.bubble,40);
     c.actions=[d stringArrayForKey:@"BloodSnap.actions"] ?: [@"1,2,3,4,5,6,7,8,9,10,11" componentsSeparatedByString:@","];

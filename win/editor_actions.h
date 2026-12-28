@@ -13,3 +13,9 @@ inline bool liveAction(CaptureAction action) {
 CaptureAction editCapture(HINSTANCE, HBITMAP, RECT, bool, CaptureAction, RECT&);
 bool deliver(HWND, HBITMAP, CaptureAction);
 bool saveSelection(HWND, HBITMAP, const std::wstring&, bool);
+// Saves to the default folder. Holding Shift, ask, or a failed write opens the dialog.
+bool saveImage(HWND, HBITMAP, bool ask = false);
+// Renames a finished temporary file in place without replacing another capture.
+// Returns the new path, or an empty string.
+std::wstring publishCapture(const std::wstring& temp, const wchar_t* extension);
+void announceSaved(const std::wstring& path);

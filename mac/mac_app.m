@@ -4,6 +4,7 @@
  */
 #include "bridge.h"
 #import "legacy_storage.h"
+#import "save_location.h"
 
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
@@ -1233,7 +1234,10 @@ int32_t bloodsnap_mac_show_toast(
     }
 }
 
-/* ---- System Save Panel, Open URL, Reveal File ---- */
+/* ---- Save Location, Open URL, Reveal File ---- */
+
+/* Returns a new file in the default folder. Asks when Shift is held or the
+ * folder cannot be written. */
 
 int32_t bloodsnap_mac_save_panel(
     const uint8_t *default_name_ptr,
@@ -1264,12 +1268,19 @@ int32_t bloodsnap_mac_save_panel(
                     status = BLOODSNAP_MAC_ERR_NO_APP;
                     return;
                 }
+                NSURL *quick = bloodsnap_quick_save_url(defaultName.pathExtension.lowercaseString);
+                if (quick != nil) {
+                    NSData *path = [quick.path dataUsingEncoding:NSUTF8StringEncoding];
+                    status = bloodsnap_mac_buf_store_bytes(path.bytes, (uint64_t)path.length, &tok, &len);
+                    return;
+                }
                 NSSavePanel *panel = [NSSavePanel savePanel];
                 if (panel == nil) {
                     status = BLOODSNAP_MAC_ERR_FAILED;
                     return;
                 }
                 panel.canCreateDirectories = YES;
+                panel.directoryURL = bloodsnap_save_directory();
                 if (defaultName.length > 0) {
                     panel.nameFieldStringValue = defaultName;
                 }

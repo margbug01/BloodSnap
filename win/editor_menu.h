@@ -1,6 +1,7 @@
 #pragma once
 #include "editor_actions.h"
 #include "preferences.h"
+#include <shellapi.h>
 #include <shlobj.h>
 #include <wrl/client.h>
 #include <string>
@@ -24,6 +25,20 @@ inline std::wstring defaultFolder() {
     if (RegGetValueW(HKEY_CURRENT_USER, key, L"ScreenshotFolder", RRF_RT_REG_SZ, nullptr,
                      path, &bytes) == ERROR_SUCCESS && *path) return path;
     return folder(FOLDERID_Downloads);
+}
+
+inline bool setDefaultFolder(const std::wstring& path) {
+    return !path.empty() && path.size() < MAX_PATH &&
+        RegSetKeyValueW(HKEY_CURRENT_USER, key, L"ScreenshotFolder", REG_SZ, path.c_str(),
+                        DWORD((path.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+// Explorer's localized name, such as 下载 for Downloads.
+inline std::wstring folderName(const std::wstring& path) {
+    SHFILEINFOW info{};
+    if (SHGetFileInfoW(path.c_str(), 0, &info, sizeof info, SHGFI_DISPLAYNAME) && *info.szDisplayName)
+        return info.szDisplayName;
+    return path.substr(path.find_last_of(L"\\/") + 1);
 }
 
 inline std::wstring browse(HWND owner) {
@@ -101,8 +116,7 @@ inline CaptureAction show(HWND owner, RECT anchor, std::wstring& destination) {
     else if (index > 0 && index <= int(folders.size())) path = folders[index - 1];
     if (path.empty()) return CaptureAction::None;
     if (id >= 100) {
-        if (path.size() >= MAX_PATH || RegSetKeyValueW(HKEY_CURRENT_USER, key, L"ScreenshotFolder", REG_SZ,
-                path.c_str(), DWORD((path.size() + 1) * sizeof(wchar_t))) != ERROR_SUCCESS)
+        if (!setDefaultFolder(path))
             MessageBoxW(owner, L"无法设置默认目录，请检查路径长度和权限。", L"BloodSnap", MB_ICONWARNING);
         return CaptureAction::None;
     }

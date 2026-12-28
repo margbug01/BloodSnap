@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#import "save_location.h"
 
 // One child per selection. Its stdin is an unlinked, seekable control file,
 // reused for the small preview on success. stdout holds only the finished PNG.
@@ -141,12 +142,16 @@ int32_t bloodsnap_mac_longshot_worker_init(void) {
 + (NSFileHandle *)rawFile { return ls_raw; }
 + (void)ioError:(int)error { bloodsnap_longshot_io_error(error); }
 + (BOOL)chooseFile {
-    NSSavePanel *panel=NSSavePanel.savePanel;
-    panel.allowedContentTypes=ls_request.jpeg ? @[UTTypeJPEG,UTTypePNG] : @[UTTypePNG,UTTypeJPEG];
-    panel.nameFieldStringValue=ls_request.jpeg ? @"BloodSnap.jpg" : @"BloodSnap.png";
-    [NSApp activate];
-    if ([panel runModal]!=NSModalResponseOK) { ls_result=LS_CANCEL; return NO; }
-    ls_save_url=panel.URL;
+    ls_save_url=bloodsnap_quick_save_url(ls_request.jpeg ? @"jpg" : @"png");
+    if (!ls_save_url) {
+        NSSavePanel *panel=NSSavePanel.savePanel;
+        panel.directoryURL=bloodsnap_save_directory();
+        panel.allowedContentTypes=ls_request.jpeg ? @[UTTypeJPEG,UTTypePNG] : @[UTTypePNG,UTTypeJPEG];
+        panel.nameFieldStringValue=ls_request.jpeg ? @"BloodSnap.jpg" : @"BloodSnap.png";
+        [NSApp activate];
+        if ([panel runModal]!=NSModalResponseOK) { ls_result=LS_CANCEL; return NO; }
+        ls_save_url=panel.URL;
+    }
     ls_raw=nil;
     if (![ls_save_url.pathExtension.lowercaseString isEqual:@"png"]) {
         ls_raw=ls_exchange_file();

@@ -1,10 +1,4 @@
 // Included in BloodSnapOverlayView.
-static NSURL *bloodsnap_save_directory(void) {
-    NSString *path=[NSUserDefaults.standardUserDefaults stringForKey:@"BloodSnapSaveDirectory"];
-    if (path.isAbsolutePath) return [NSURL fileURLWithPath:path isDirectory:YES];
-    return [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
-}
-
 - (void)chooseSaveFolder:(NSMenuItem *)item {
     NSURL *folder=item.representedObject;
     if (!folder) {

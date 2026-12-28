@@ -28,6 +28,7 @@
 #include "bridge.h"
 #include "../ui/annotation_geometry.h"
 #import "overlay_pills.h"
+#import "save_location.h"
 
 #import <Accelerate/Accelerate.h>
 #import <AppKit/AppKit.h>

@@ -2,7 +2,10 @@
 #include "ui_theme.h"
 #include "shortcut_recorder.h"
 #include "editor_actions.h"
+#include "editor_menu.h"
 #include "preferences.h"
+#include "shell_launch.h"
+#include "tray_icon.h"
 #include "media.h"
 #include "image_clipboard.h"
 #include "../ui/annotation_geometry.h"
@@ -252,6 +255,8 @@ bool save(HWND owner, HBITMAP bitmap, bool* canceled = nullptr) {
     dialog.hwndOwner = owner;
     dialog.lpstrFile = path;
     dialog.nMaxFile = MAX_PATH;
+    const auto folder = editorMenu::defaultFolder();
+    dialog.lpstrInitialDir = folder.c_str();
     dialog.lpstrFilter = L"PNG 图片\0*.png\0";
     dialog.lpstrDefExt = L"png";
     dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
@@ -272,7 +277,7 @@ Image duplicate(HBITMAP bitmap) {
     return Image(static_cast<HBITMAP>(CopyImage(bitmap, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION)));
 }
 
-void previewCopy(HBITMAP image);
+void previewCopy(HBITMAP image, const std::wstring& message = {});
 
 bool copyToClipboard(HBITMAP bitmap) {
     return bloodsnap::win::imageClipboard::write(home,bitmap);
@@ -418,7 +423,7 @@ void runPinAction(HWND window, PinState* state, int action) {
     case PinActSave: {
         // Modal save dialog can dispatch tray messages that destroy this pin.
         Image snapshot = duplicate(state->bitmap);
-        if (!snapshot || !save(window, snapshot.get())) error(L"保存失败，请检查保存位置。");
+        if (!snapshot || !saveImage(window, snapshot.get())) error(L"保存失败，请检查保存位置。");
         break;
     }
     case PinActZoomReset:
@@ -795,6 +800,7 @@ void showHome() {
 }
 
 HWND thumbnail = nullptr;
+std::wstring thumbnailText;
 
 LRESULT CALLBACK thumbnailProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PAINT) {
@@ -812,8 +818,8 @@ LRESULT CALLBACK thumbnailProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         } else {
             SetDCBrushColor(dc, RGB(31,36,46));
             FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-            ui::drawText(dc, r, ui::hasChineseFont() ? L"已复制到剪贴板" : L"Image copied",
-                         ui::windowDpi(w), 13, FW_SEMIBOLD, RGB(255,255,255), DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+            ui::drawText(dc, r, thumbnailText.c_str(), ui::windowDpi(w), 13, FW_SEMIBOLD, RGB(255,255,255),
+                         DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
         }
         EndPaint(w, &ps);
         return 0;
@@ -827,8 +833,9 @@ LRESULT CALLBACK thumbnailProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, msg, wp, lp);
 }
 
-void previewCopy(HBITMAP image) {
+void previewCopy(HBITMAP image, const std::wstring& message) {
     if (thumbnail) DestroyWindow(thumbnail);
+    thumbnailText = !message.empty() ? message : ui::hasChineseFont() ? L"已复制到剪贴板" : L"Image copied";
     POINT point{};
     GetCursorPos(&point);
     HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
@@ -847,16 +854,21 @@ void previewCopy(HBITMAP image) {
     if (!thumbnail) return;
     const UINT dpi = ui::windowDpi(thumbnail);
     int width = ui::px(156,dpi), height = ui::px(36,dpi);
+    if (HDC dc = GetDC(thumbnail)) {
+        int text = ui::measureTextWidth(dc, thumbnailText.c_str(), dpi, 13, FW_SEMIBOLD) + ui::px(32,dpi);
+        width = std::clamp(text, width, ui::px(420,dpi));
+        ReleaseDC(thumbnail, dc);
+    }
     BITMAP b{};
     Image copy;
-    if (capturePrefs.thumbnail && GetObjectW(image,sizeof b,&b) && b.bmWidth>0 && b.bmHeight>0) {
+    if (image && capturePrefs.thumbnail && GetObjectW(image,sizeof b,&b) && b.bmWidth>0 && b.bmHeight>0) {
         double scale = std::min({1., double(ui::px(220, dpi)) / b.bmWidth,
                                 double(ui::px(144, dpi)) / b.bmHeight});
         int w = std::max(1, int(b.bmWidth * scale)), h = std::max(1, int(b.bmHeight * scale));
         copy.reset(static_cast<HBITMAP>(CopyImage(image, IMAGE_BITMAP, w, h, LR_CREATEDIBSECTION)));
         if (copy) { width = w; height = h; }
     }
-    UINT timeout = copy ? 2500 : 1250;
+    UINT timeout = copy || !message.empty() ? 2500 : 1250;
     if (copy) SetWindowLongPtrW(thumbnail, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(copy.release()));
     else {
         int radius = ui::px(16,dpi);
@@ -999,12 +1011,25 @@ void installTray() {
     tray.uID = 1;
     tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     tray.uCallbackMessage = trayMessage;
-    tray.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    HICON mark = trayIcon::create();
+    tray.hIcon = mark ? mark : LoadIconW(instance, MAKEINTRESOURCEW(101));
     wcscpy_s(tray.szTip, L"BloodSnap · 截图与贴图");
     if (!Shell_NotifyIconW(NIM_ADD, &tray)) {
         tray.hWnd = nullptr;
         showHome();
     }
+    if (mark) DestroyIcon(mark); // The taskbar keeps its own copy.
+}
+
+// The taskbar can change color or scale while the app is running.
+void refreshTray() {
+    HICON mark = tray.hWnd ? trayIcon::create() : nullptr;
+    if (!mark) return;
+    NOTIFYICONDATAW change = tray;
+    change.uFlags = NIF_ICON;
+    change.hIcon = mark;
+    Shell_NotifyIconW(NIM_MODIFY, &change);
+    DestroyIcon(mark);
 }
 
 // ============================================================================
@@ -1258,6 +1283,13 @@ LRESULT CALLBACK homeProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_SETTINGCHANGE:
+        if (lp && !wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet")) refreshTray();
+        break;
+    case WM_DISPLAYCHANGE:
+        refreshTray();
+        break;
+
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(window, &ps);
@@ -1344,27 +1376,41 @@ void manageShortcuts(HWND window, HWND button, int index) {
     if (IsWindow(home)) refreshShortcuts(home);
 }
 
-bool saveSelection(HWND owner, HBITMAP bitmap, const std::wstring& folder, bool ask) {
-    if (!ask && !folder.empty()) {
-        // Encode once and publish without replacing any existing screenshot.
-        wchar_t temp[MAX_PATH]{};
-        if (GetTempFileNameW(folder.c_str(), L"bss", 0, temp)) {
-            if (writePng(bitmap, temp)) {
-                SYSTEMTIME t{};
-                GetLocalTime(&t);
-                wchar_t name[80];
-                swprintf_s(name, L"BloodSnap-%04u%02u%02u-%02u%02u%02u-%03u",
-                           t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-                for (int n = 0; n < 100; ++n) {
-                    auto path = folder + L"\\" + name + (n ? L"-" + std::to_wstring(n) : L"") + L".png";
-                    if (MoveFileExW(temp, path.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
-                    DWORD err = GetLastError();
-                    if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS) break;
-                }
-            }
-            DeleteFileW(temp);
-        }
+std::wstring publishCapture(const std::wstring& temp, const wchar_t* extension) {
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    wchar_t name[80];
+    swprintf_s(name, L"BloodSnap-%04u%02u%02u-%02u%02u%02u-%03u",
+               t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    const auto base = temp.substr(0, temp.find_last_of(L"\\/") + 1) + name;
+    for (int n = 0; n < 100; ++n) {
+        auto path = base + (n ? L"-" + std::to_wstring(n) : L"") + extension;
+        if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) return path;
+        DWORD err = GetLastError();
+        if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS) break;
     }
+    return {};
+}
+
+void announceSaved(const std::wstring& path) {
+    previewCopy(nullptr, L"已保存到 " + editorMenu::folderName(path.substr(0, path.find_last_of(L"\\/"))));
+}
+
+// Encode once and publish without replacing any existing screenshot.
+static bool quickSave(HBITMAP bitmap, const std::wstring& folder) {
+    wchar_t temp[MAX_PATH]{};
+    if (folder.empty() || !GetTempFileNameW(folder.c_str(), L"bss", 0, temp)) return false;
+    const auto path = writePng(bitmap, temp) ? publishCapture(temp, L".png") : std::wstring();
+    if (path.empty()) {
+        DeleteFileW(temp);
+        return false;
+    }
+    announceSaved(path);
+    return true;
+}
+
+bool saveSelection(HWND owner, HBITMAP bitmap, const std::wstring& folder, bool ask) {
+    if (!ask && quickSave(bitmap, folder)) return true;
     bool canceled = false;
     if (save(owner, bitmap, &canceled)) return !canceled;
     MessageBoxW(owner, L"保存失败，请检查保存位置。", L"BloodSnap", MB_ICONWARNING);
@@ -1396,7 +1442,10 @@ bool deliver(HWND owner, HBITMAP cropped, CaptureAction action) {
     }
 }
 
-bool saveImage(HWND owner, HBITMAP bitmap) { return save(owner, bitmap); }
+bool saveImage(HWND owner, HBITMAP bitmap, bool ask) {
+    if (!ask && GetKeyState(VK_SHIFT) >= 0 && quickSave(bitmap, editorMenu::defaultFolder())) return true;
+    return save(owner, bitmap);
+}
 bool restoreImage(HBITMAP bitmap, bool asPin) { return asPin ? pin(bitmap) : copyToClipboard(bitmap); }
 
 static int selfTest() {
@@ -1477,6 +1526,9 @@ static int renderPreviews() {
 
 static int runApp(HINSTANCE app, LPWSTR args) {
     instance = app;
+    // The argument keeps a relaunch from repeating. Elevated runs stay elevated.
+    if (!*args && !FindWindowW(mainClass, nullptr) && !shellLaunch::elevated() &&
+        shellLaunch::startedByAnotherApp() && shellLaunch::throughExplorer(L"--from-shell")) return 0;
     ULONG_PTR gdip = 0;
     Gdiplus::GdiplusStartupInput input;
     if (Gdiplus::GdiplusStartup(&gdip, &input, nullptr) != Gdiplus::Ok) return 1;

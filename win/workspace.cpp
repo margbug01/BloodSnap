@@ -7,7 +7,7 @@
 #include <vector>
 
 bool restoreImage(HBITMAP, bool);
-bool saveImage(HWND, HBITMAP);
+bool saveImage(HWND, HBITMAP, bool ask);
 void showCollage(HWND);
 bool addCollage(HBITMAP);
 
@@ -488,8 +488,7 @@ void runCardAction(HWND w, int idx, int act) {
         ok = restoreImage(it->image, true);
         if (ok) showToast(L"已创建贴图");
     } else if (act == 4) {
-        ok = saveImage(w, it->image);
-        if (ok) showToast(L"已保存 PNG");
+        ok = saveImage(w, it->image, false); // Shows where the file went.
     }
     if (!ok) {
         MessageBoxW(w, L"操作失败，请检查图片数量、尺寸或保存路径。", L"BloodSnap", MB_ICONWARNING);

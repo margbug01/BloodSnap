@@ -15,6 +15,9 @@ from PIL import Image
 from pathlib import Path
 import sys
 icon = Image.open('Resources/Icon.png').convert('RGBA')
+# Windows adds no margin of its own. Trim the macOS one, as generate-icon.sh does.
+edge = round(icon.width * (1 - 1/1.2) / 2)
+icon = icon.crop((edge, edge, icon.width-edge, icon.height-edge))
 for n in (16, 24, 32, 48, 64, 128, 256):
     icon.resize((n,n), Image.Resampling.LANCZOS).save(Path(sys.argv[1])/f'{n}.png')
 PY

@@ -10,12 +10,15 @@ cat > "$work/icon.c" <<'EOF'
 #include <string.h>
 
 int main(int argc, char **argv) {
-    if (argc!=3) return 1;
+    if (argc!=3 && argc!=4) return 1;
     int n=atoi(argv[1]);
+    double zoom=argc==4 ? atof(argv[3]) : 1;
     CGColorSpaceRef cs=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef c=CGBitmapContextCreate(NULL,n,n,8,n*4,cs,kCGImageAlphaPremultipliedLast);
     if (!c) return 2;
-    CGContextScaleCTM(c,n/1024.,n/1024.);
+    CGContextTranslateCTM(c,n/2.,n/2.);
+    CGContextScaleCTM(c,zoom*n/1024.,zoom*n/1024.);
+    CGContextTranslateCTM(c,-512,-512);
     CGPathRef tile=CGPathCreateWithRoundedRect(CGRectMake(100,100,824,824),190,190,NULL);
     CGContextSaveGState(c);
     CGContextSetShadow(c,CGSizeMake(0,-10*n/1024.),24*n/1024.);
@@ -45,7 +48,8 @@ clang -I"$(dirname "$0")/../mac" -std=c17 -O2 -Wall -Wextra -Werror "$work/icon.
 if [[ "$out" == --windows ]]; then
     mkdir -p "${2:?Missing PNG output directory}"
     for size in 16 24 32 48 64 128 256; do
-        "$work/icon" "$size" "$2/$size.png"
+        # The macOS margin makes taskbar icons look small on Windows.
+        "$work/icon" "$size" "$2/$size.png" 1.2
     done
     exit 0
 fi

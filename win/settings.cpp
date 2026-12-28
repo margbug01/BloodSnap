@@ -1,6 +1,7 @@
 #include "service.h"
 #include "ui_theme.h"
 #include "preferences.h"
+#include "editor_menu.h"
 #include <shellapi.h>
 #include <wincred.h>
 #include <algorithm>
@@ -41,7 +42,7 @@ enum Page { General, Capture, Recognition, Shortcuts, Services, Appearance, Page
 enum {
     Language = 11, Startup, Thumbnail, Permissions, Magnifier, Coordinates, SmartWindow,
     PenWidth, FontSize, OpenServices, Preferences, Nav, Shortcut = Nav + PageCount,
-    ShortcutCount = shortcutPageSize, FontChoice = Shortcut + ShortcutCount, PrimaryKeys, ExtraKeys, ControlCount
+    ShortcutCount = shortcutPageSize, FontChoice = Shortcut + ShortcutCount, PrimaryKeys, ExtraKeys, SaveFolder, ControlCount
 };
 constexpr const wchar_t* languages[] = {L"简体中文", L"繁體中文", L"English"};
 constexpr COLORREF sidebar = RGB(216, 226, 240), footer = RGB(201, 215, 235);
@@ -131,6 +132,7 @@ struct Draft {
     CapturePrefs capture{};
     int language = 0;
     bool startup = false, mic = false, audio = false, history = false, deleteKey = false;
+    std::wstring folder;
 
     bool* toggle(int id) {
         switch (id) {
@@ -212,14 +214,16 @@ struct Layout {
         for (int i = 0; i < PageCount; ++i)
             add(Nav + i, AllPages, rect(side, 10, 113 + 41 * i, 170, 35), pages[i]);
 
-        int y = 0;
+        int y = 0, step = 62;
         auto group = [&](Page page, int top, int count, const wchar_t* title, int height = 62) {
             groups.push_back({page, rect(content, 30, top, 490, count * height), title, count});
             y = top;
+            step = height;
         };
         auto row = [&](int id, const wchar_t* title, const wchar_t* hint) {
-            add(id, groups.back().page, rect(content, 39, y + 3, 472, 56), title, hint);
-            y += 62;
+            const int height = std::min(56, step - 2);
+            add(id, groups.back().page, rect(content, 39, y + (step - height) / 2, 472, height), title, hint);
+            y += step;
         };
         group(General, 121, 3, tr(L"使用偏好", L"使用偏好", L"Preferences"));
         row(Language, tr(L"界面语言", L"介面語言", L"Language"),
@@ -235,13 +239,16 @@ struct Layout {
             tr(L"在 Windows 设置中管理麦克风访问权限", L"在 Windows 設定中管理麥克風存取權限",
                L"Manage microphone access in Windows Settings"));
 
-        group(Capture, 121, 2, tr(L"选区辅助", L"選取輔助", L"Selection tools"));
+        group(Capture, 108, 3, tr(L"保存与选区", L"儲存與選取", L"Saving & selection"), 56);
+        row(SaveFolder, tr(L"默认保存位置", L"預設儲存位置", L"Default save folder"),
+            tr(L"截图和录屏直接存到这里，按住 Shift 可另选", L"截圖和錄影直接存到這裡，按住 Shift 可另選",
+               L"Captures and recordings. Hold Shift to choose."));
         row(Magnifier, tr(L"像素放大镜", L"像素放大鏡", L"Pixel magnifier"),
             tr(L"放大指针周围的画面，方便精确选取", L"放大游標周圍的畫面，方便精確選取",
                L"Enlarge the area around the pointer for precise selection"));
         row(Coordinates, tr(L"显示坐标", L"顯示座標", L"Show coordinates"),
             tr(L"在放大镜和选区尺寸旁显示坐标", L"在放大鏡和選取尺寸旁顯示座標", L"Show coordinates in the magnifier and beside the selection size"));
-        group(Capture, 294, 2, tr(L"录屏音频 · 仅本次运行", L"錄影音訊 · 僅本次執行", L"Recording audio · This session only"));
+        group(Capture, 311, 2, tr(L"录屏音频 · 仅本次运行", L"錄影音訊 · 僅本次執行", L"Recording audio · This session only"), 56);
         row(kIdMic, tr(L"MP4 麦克风", L"MP4 麥克風", L"MP4 microphone"),
             tr(L"录制麦克风声音，默认关闭", L"錄製麥克風聲音，預設關閉", L"Record microphone audio (off by default)"));
         row(kIdSysAudio, tr(L"MP4 系统声音", L"MP4 系統聲音", L"MP4 system audio"),
@@ -402,7 +409,7 @@ void drawControl(HDC dc, const Layout& layout, Page page, Draft& draft, int id, 
         arrow(r);
     } else {
         bool* checked = draft.toggle(id);
-        bool choice = id == Language || id == PenWidth || id == FontSize || id == FontChoice;
+        bool choice = id == Language || id == PenWidth || id == FontSize || id == FontChoice || id == SaveFolder;
         int width = checked ? 44 : isEdit(id) ? 285 : id == FontChoice ? 204 : id == Language ? 148 : 110;
         const int left = 463 - width;
         COLORREF color = id == kIdDelKey && draft.deleteKey ? clr::Danger : clr::TextPrimary;
@@ -419,6 +426,7 @@ void drawControl(HDC dc, const Layout& layout, Page page, Draft& draft, int id, 
             rounded(action, 6, pressed ? clr::CardBorderStrong : hover ? clr::ControlHover : RGB(237, 240, 245));
             if (choice) {
                 auto value = id == Language ? std::wstring(languages[draft.language])
+                    : id == SaveFolder ? editorMenu::folderName(draft.folder)
                     : id == FontChoice ? (draft.capture.fontChoice ? theme::uiFontFamily(draft.capture.fontChoice) : layout.autoFont)
                     : std::to_wstring(id == PenWidth ? draft.capture.penWidth : draft.capture.fontSize) + L" px";
                 text(layout.rect(action, 11, 0, width - 38, 26), value.c_str(), 13, FW_NORMAL, clr::TextPrimary);
@@ -585,7 +593,8 @@ LRESULT CALLBACK childProc(HWND child, UINT msg, WPARAM wp, LPARAM lp) {
 bool createControls(HWND w) {
     const auto& config = settings();
     g.layout.build(theme::windowDpi(w), config.language);
-    g.draft = {capturePrefs, config.language, startsAtLogin(), microphoneEnabled, systemAudioEnabled, historyEnabled(), false};
+    g.draft = {capturePrefs, config.language, startsAtLogin(), microphoneEnabled, systemAudioEnabled, historyEnabled(), false,
+               editorMenu::defaultFolder()};
     g.originalStartup = g.draft.startup;
     g.editFont.reset(theme::createFont(g.layout.dpi, 13));
     for (int id : g.layout.order) {
@@ -689,6 +698,13 @@ void saveSettings(HWND w) {
         return;
     }
     capturePrefs = draft.capture;
+    if (draft.folder != editorMenu::defaultFolder() && !editorMenu::setDefaultFolder(draft.folder)) {
+        selectPage(w, Capture);
+        MessageBoxW(w, ui(L"无法设置默认目录，请检查路径长度和权限。", L"無法設定預設目錄，請檢查路徑長度和權限。",
+                          L"Could not set the default folder. Check the path length and permissions."),
+                    L"BloodSnap", MB_ICONWARNING);
+        return;
+    }
     if (theme::activeFontChoice != capturePrefs.fontChoice) {
         theme::activeFontChoice = capturePrefs.fontChoice;
         EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM) -> BOOL {
@@ -721,6 +737,11 @@ void clicked(HWND w, int id) {
         CheckDlgButton(w, id, *checked ? BST_UNCHECKED : BST_CHECKED);
     } else if (id == Language || id == PenWidth || id == FontSize || id == FontChoice || id == Preferences) {
         chooseValue(w, id);
+    } else if (id == SaveFolder) {
+        auto path = editorMenu::browse(w);
+        if (path.empty() || !IsWindow(w)) return;
+        g.draft.folder = std::move(path);
+        InvalidateRect(GetDlgItem(w, id), nullptr, FALSE);
     } else if (id == Permissions) {
         auto result = ShellExecuteW(w, L"open", L"ms-settings:privacy-microphone", nullptr, nullptr, SW_SHOWNORMAL);
         if (reinterpret_cast<INT_PTR>(result) <= 32)
@@ -804,6 +825,7 @@ bool renderSettingsPreview(HDC dc, int dpi, int page) {
     Layout layout{};
     layout.build(dpi, 0);
     Draft demo{};
+    demo.folder = editorMenu::folder(FOLDERID_Downloads);
     if (page == Shortcuts) {
         for (int i = 0; i < ShortcutCount; ++i)
             layout.controls[Shortcut + i].title = shortcutDescription(i, true);
