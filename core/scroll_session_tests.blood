@@ -1,0 +1,144 @@
+namespace bloodsnap_core
+
+priv const VIEW_W: u32 = 480
+priv const VIEW_H: u32 = 300
+priv const SIDE_W: u32 = 100
+
+@derive(Copy)
+priv struct PageView {
+    priv offset: u32
+    // One level of dithering over the whole screen.
+    priv dither: bool = false
+    // Color of a playing video tile, or none.
+    priv video: Option<u8> = .None
+}
+
+/// A text page between a plain toolbar, a plain status bar and a fixed sidebar.
+priv fn page_pixel(x: u32, y: u32, height: u32) -> Rgba {
+    if y < 40 || y + 26 >= height { return rgba(192, 196, 200, 255) }
+    if x < SIDE_W { return rgba(40, 60, (y / 17 * 9 % 200).to_u8(), 255) }
+    let line = y / 19
+    if y % 19 < 12 && x > 110 && x < 440 - line * 53 % 120 && (x / 5 + line * 3) % 7 < 5 {
+        return rgba((line * 37 % 180).to_u8(), 30, 50, 255)
+    }
+    rgba(250, 250, 250, 255)
+}
+
+priv fn page_view(v: PageView, horizontal: bool) -> Vec<u8> {
+    let out = Vec.filled<u8>(VIEW_W.to_u64() * VIEW_H.to_u64() * 4u64, 255u8)
+    for y in 0u32..VIEW_H {
+        for x in 0u32..VIEW_W {
+            let fixed = x < SIDE_W || y < 40
+            let c = if fixed { page_pixel(x, y, VIEW_H) } else { page_pixel(x, y + v.offset, VIEW_H + v.offset) }
+            if v.dither { c = rgba(c.r + 1, c.g + 1, c.b + 1, 255) }
+            if v.video is .Some(tone) && x >= 380 && x < 430 && y >= 90 && y < 150 { c = rgba(tone, 90, 140, 255) }
+            let at = if horizontal { x * VIEW_H + y } else { y * VIEW_W + x }.to_u64() * 4u64
+            out[at] = c.r
+            out[at + 1u64] = c.g
+            out[at + 2u64] = c.b
+        }
+    }
+    out
+}
+
+priv fn show(mut s: ScrollSession, v: PageView, horizontal: bool) -> i32 {
+    if horizontal { scroll_session_push(mut s, page_view(v, true), VIEW_H, VIEW_W) }
+    else { scroll_session_push(mut s, page_view(v, false), VIEW_W, VIEW_H) }
+}
+
+/// Everything right of the sidebar has exactly one correct value.
+priv fn assert_page(s: ScrollSession, offset: u32, horizontal: bool) {
+    let height = VIEW_H + offset
+    assert scroll_session_length(s) == height
+    let out = Vec.filled<u8>(VIEW_W.to_u64() * height.to_u64() * 4u64, 0u8)
+    assert scroll_session_render(s, 1, mut out)
+    for y in 0u32..height {
+        for x in SIDE_W..VIEW_W {
+            let at = if horizontal { x * height + y } else { y * VIEW_W + x }.to_u64() * 4u64
+            let want = page_pixel(x, y, height)
+            assert out[at] == want.r && out[at + 1u64] == want.g && out[at + 2u64] == want.b
+        }
+    }
+}
+
+test "session stitches pages between plain bars exactly, including steps past half the page" {
+    for horizontal in [false, true] {
+        let s = scroll_session_new(horizontal)
+        assert show(mut s, PageView { offset: 0 }, horizontal) == VIEW_H.to_i32()
+        for offset in [57u32, 126, 279, 432] {
+            assert show(mut s, PageView { offset }, horizontal) > 0
+            assert_page(s, offset, horizontal)
+        }
+    }
+}
+
+test "session does not stitch back the frame still on screen after undo" {
+    let s = scroll_session_new(false)
+    for offset in [0u32, 57, 126] { assert show(mut s, PageView { offset }, false) > 0 }
+    assert scroll_session_undo(mut s) && scroll_session_undo(mut s) && !scroll_session_undo(mut s)
+    assert show(mut s, PageView { offset: 126 }, false) == 0
+    assert_page(s, 0, false)
+    assert show(mut s, PageView { offset: 80 }, false) == 80
+    assert_page(s, 80, false)
+}
+
+test "session ignores a playing video and dithering but reports a jump between fixed bars" {
+    let s = scroll_session_new(false)
+    assert show(mut s, PageView { offset: 40 }, false) == VIEW_H.to_i32()
+    assert show(mut s, PageView { offset: 97, dither: true, video: .Some(200) }, false) == 57
+    assert show(mut s, PageView { offset: 97, dither: true, video: .Some(20) }, false) == 0
+    assert show(mut s, PageView { offset: 170, dither: true, video: .Some(120) }, false) == 73
+    assert show(mut s, PageView { offset: 2600 }, false) == SCROLL_PUSH_LOST
+    assert scroll_session_length(s) == VIEW_H + 130
+}
+
+test "session returns zero when scrolling back and refuses frames of another size" {
+    let s = scroll_session_new(false)
+    for offset in [0u32, 57, 126] { assert show(mut s, PageView { offset }, false) > 0 }
+    assert show(mut s, PageView { offset: 57 }, false) == 0
+    assert show(mut s, PageView { offset: 190 }, false) == 64
+    assert_page(s, 190, false)
+    assert scroll_session_push(mut s, page_view(PageView { offset: 0 }, true), VIEW_H, VIEW_W) == SCROLL_PUSH_INVALID
+}
+
+/// A log table: every row repeats the last one except for its number and duration.
+priv fn table_view(offset: u32) -> Vec<u8> {
+    let w = 640u32
+    let h = 420u32
+    let out = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    // Five by seven dots per digit, drawn at twice the size.
+    let glyphs = [0x3a33ae62eu64, 0x11842108e, 0x3a211111f, 0x3a213062e, 0x08ca97c42, 0x7e1e0862e, 0x3a10f462e, 0x7c2222108, 0x3a317462e, 0x3a31784a2]
+    for y in 0u32..h {
+        let page_y = y + offset
+        let row = page_y / 24
+        let line = page_y % 24
+        if line < 5 || line >= 19 { continue }
+        for x in 24u32..600u32 {
+            let cell = (x - 24) / 12
+            let dot = (x - 24) % 12 / 2
+            let digit = match cell {
+                0 => row / 100 % 10,
+                1 => row / 10 % 10,
+                2 => row % 10,
+                45 => row * row % 7 + 1,
+                46 => row * 13 % 11 % 10,
+                _ => cell * 7 % 10,
+            }
+            if dot < 5 && cell % 9 != 8 && (glyphs[digit.to_u64()] >> (34 - (line - 5) / 2 * 5 - dot).to_u64()) & 1 == 1 {
+                let at = (y * w + x).to_u64() * 4u64
+                for channel in 0u64..3u64 { out[at + channel] = 40u8 }
+            }
+        }
+    }
+    out
+}
+
+test "session tells apart table rows that differ in a few digits" {
+    let s = scroll_session_new(false)
+    assert scroll_session_push(mut s, table_view(0), 640, 420) == 420
+    let at = 0u32
+    for step in [24u32, 61, 137, 240, 96, 300, 7] {
+        at += step
+        assert scroll_session_push(mut s, table_view(at), 640, 420) == step.to_i32()
+    }
+}

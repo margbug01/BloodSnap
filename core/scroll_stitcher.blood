@@ -259,17 +259,23 @@ priv fn ss_middle_strip(
     let join = body_top + advance + (body_end - body_top - advance) / 2
     let first = ss_min_u32(advance, ss_max_u32(join, seam) - seam)
     let bpr = upper.width * 4
-    let out = Vec.with_capacity<u8>(bpr.to_u64() * advance.to_u64())
-    ss_append_rows(mut out, upper, seam, first, lower, -advance.to_i32(), body_top, body_end)
-    ss_append_rows(mut out, lower, seam + first - advance, advance - first, upper, advance.to_i32(), body_top, body_end)
+    let out = Vec.filled<u8>(bpr.to_u64() * advance.to_u64(), 0u8)
+    ss_copy_rows(mut out, 0, upper, seam, first, lower, -advance.to_i32(), body_top, body_end)
+    ss_copy_rows(mut out, first, lower, seam + first - advance, advance - first, upper, advance.to_i32(), body_top, body_end)
     // The same stationary tile may obscure the alternate row too. Only replace
     // pixels with content actually visible in the other viewport.
-    if advance >= 4 && body_end > body_top + 64 {
+    // A plain toolbar has no texture, so it is not reported as sticky. Its unchanged
+    // rows are no substitute for page content either.
+    let moving_top = body_top
+    while moving_top < seam && sd_raw_row_unchanged(upper, lower, moving_top) { moving_top += 1 }
+    let moving_end = body_end
+    while moving_end > seam && sd_raw_row_unchanged(upper, lower, moving_end - 1) { moving_end -= 1 }
+    if advance >= 4 && moving_end > moving_top + 64 {
         // Only the two source intervals and their alternate rows can affect this strip.
         let radius = ss_max_u32(32, ((advance + 31) / 16) * 16)
-        let scan_top = ss_max_u32(body_top, seam - ss_min_u32(seam, radius))
-        let scan_end = ss_min_u32(body_end, seam + radius)
-        let overlays = detect_floating_overlays(upper, lower, advance.to_i32(), scan_top, scan_end)
+        let scan_top = ss_max_u32(moving_top, seam - ss_min_u32(seam, radius))
+        let scan_end = ss_min_u32(moving_end, seam + radius)
+        let overlays = detect_floating_overlays(upper, lower, advance.to_i32(), moving_top, moving_end, scan_top, scan_end)
         let occupied: Map<u64, bool> = Map.new()
         for tile in overlays {
             let cell = tile.y.to_u64() * upper.width.to_u64() + tile.x.to_u64()
@@ -281,7 +287,7 @@ priv fn ss_middle_strip(
                 let from_upper = sy >= seam && sy < seam + first
                 let row = if from_upper { sy } else { sy + advance }
                 if row < seam + (if from_upper { 0 } else { first }) || row >= seam + advance { continue }
-                if row < body_top + advance || row >= body_end { continue }
+                if row < moving_top + advance || row >= moving_end { continue }
                 let ay = if from_upper { row - advance } else { row }
                 if ay < scan_top || ay >= scan_end { continue }
                 let tile_y = ay - (ay - scan_top) % tile.h.to_u32()
@@ -306,8 +312,9 @@ priv fn ss_middle_strip(
     CanvasStrip { y_start: upper_top + seam.to_i32(), height: advance, pixels }
 }
 
-priv fn ss_append_rows(
+priv fn ss_copy_rows(
     mut out: Vec<u8>,
+    out_row: u32,
     src: PixelBuffer,
     y_start: u32,
     height: u32,
@@ -330,15 +337,11 @@ priv fn ss_append_rows(
         let ay = sy.to_i32() + alt_shift
         let repair = zone > 0 && ay >= alt_body_top.to_i32() && ay < alt_body_end.to_i32() && ss_scroller_covered(src, sy, alt, ay.to_u32(), x0)
         let clean_bytes = if repair { x0.to_u64() * 4 } else { row_bytes }
-        for bx in 0u64..clean_bytes {
-            out.push(if s_off + bx < src_data.len() { src_data[s_off + bx] } else { 0u8 })
-        }
+        let to = (out_row + r).to_u64() * row_bytes
+        out.copy_from_slice(to, src_data, s_off, clean_bytes)
         if repair {
             let a_off = ay.to_u64() * alt.bytes_per_row.to_u64()
-            let alt_data: [u8] = alt.data
-            for bx in clean_bytes..row_bytes {
-                out.push(if a_off + bx < alt_data.len() { alt_data[a_off + bx] } else { 0u8 })
-            }
+            out.copy_from_slice(to + clean_bytes, alt.data, a_off + clean_bytes, row_bytes - clean_bytes)
         }
     }
 }

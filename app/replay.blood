@@ -232,7 +232,7 @@ priv fn scenario_floating_overlay_detection() -> ReplayScenarioResult {
     paint_floating_badge(mut f0, badge)
     paint_floating_badge(mut f1, badge)
 
-    let overlays = bloodsnap_core.detect_floating_overlays(f0, f1, 40i32, 0u32, 120u32)
+    let overlays = bloodsnap_core.detect_floating_overlays(f0, f1, 40i32, 0u32, 120u32, 0u32, 120u32)
     let ok = !overlays.is_empty()
     ReplayScenarioResult {
         name: "floating_overlay_detection",

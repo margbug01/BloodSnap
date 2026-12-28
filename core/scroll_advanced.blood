@@ -372,27 +372,31 @@ pub fn detect_scroll_side_panels(
 
 /// Detects compact stationary floating overlays (FABs / back-to-top / chat bubbles)
 /// whose pixels stay identical at the same viewport coordinates while surrounding content moves.
+/// Scans `[scan_top, scan_bottom)`. Pixels whose moved counterpart lies outside the scrolling
+/// `[body_top, body_bottom)` in both frames say nothing about motion and are not counted.
 pub fn detect_floating_overlays(
     anchor: PixelBuffer,
     current: PixelBuffer,
     dy: i32,
     body_top: u32,
     body_bottom: u32,
+    scan_top: u32,
+    scan_bottom: u32,
 ) -> Vec<IntRect> {
     let out: Vec<IntRect> = []
     let w = current.width
     let h = current.height
-    if w != anchor.width || h != anchor.height || sa_abs_i32(dy) < 4i32 || body_bottom <= body_top + 16u32 {
+    if w != anchor.width || h != anchor.height || sa_abs_i32(dy) < 4i32 || scan_bottom <= scan_top + 16u32 {
         return out
     }
     let tile = 16u32
     let cols = w / tile
-    let rows = (body_bottom - body_top) / tile
+    let rows = (scan_bottom - scan_top) / tile
     if cols < 4u32 || rows < 4u32 {
         return out
     }
     for ty in 0u32..rows {
-        let y0 = body_top + ty * tile
+        let y0 = scan_top + ty * tile
         for tx in 0u32..cols {
             let x0 = tx * tile
             let still_textured: u32 = 0u32
@@ -400,8 +404,12 @@ pub fn detect_floating_overlays(
             let total: u32 = 0u32
             let y = y0
             while y + 1u32 < y0 + tile && y < h - 1u32 {
+                let ahead = y.to_i32() + dy
+                let behind = y.to_i32() - dy
+                let has_ahead = ahead >= body_top.to_i32() && ahead < body_bottom.to_i32()
+                let has_behind = behind >= body_top.to_i32() && behind < body_bottom.to_i32()
                 let x = x0
-                while x + 1u32 < x0 + tile && x < w - 1u32 {
+                while (has_ahead || has_behind) && x + 1u32 < x0 + tile && x < w - 1u32 {
                     let pa = pixel_at(anchor, x, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
                     let pb = pixel_at(current, x, y) ?? rgba(0u8, 0u8, 0u8, 255u8)
                     let pa_n = pixel_at(anchor, x + 1u32, y) ?? pa
@@ -410,13 +418,9 @@ pub fn detect_floating_overlays(
                         if sa_rgb_dist(pa, pb) <= 10i32 {
                             still_textured += 1u32
                         }
-                        let sy = y.to_i32() + dy
-                        if sy >= 0i32 && sy < h.to_i32() {
-                            let ps = pixel_at(anchor, x, sy.to_u32()) ?? pa
-                            if sa_rgb_dist(pb, ps) <= 10i32 {
-                                moved_match += 1u32
-                            }
-                        }
+                        let moved = (has_ahead && sa_rgb_dist(pb, pixel_at(anchor, x, ahead.to_u32()) ?? pa) <= 10i32)
+                            || (has_behind && sa_rgb_dist(pa, pixel_at(current, x, behind.to_u32()) ?? pb) <= 10i32)
+                        if moved { moved_match += 1u32 }
                     }
                     x += 2u32
                 }
@@ -627,7 +631,7 @@ pub fn scroll_context_push_frame(
             }
         }
         if ctx.prev_frame is .Some(prev_f) {
-            let overlays = detect_floating_overlays(prev_f, frame, dy, 0u32, frame.height)
+            let overlays = detect_floating_overlays(prev_f, frame, dy, 0u32, frame.height, 0u32, frame.height)
             ctx.stats.floating_overlay_tiles = overlays.len().to_u32()
         }
     }
@@ -639,26 +643,44 @@ pub fn scroll_context_push_frame(
 
 /// Live capture has a single continuous canvas. Sample its strips directly so that
 /// preview storage stays bounded even when the export is tens of thousands of rows.
-priv fn preview_rows(mut dst: PixelBuffer, src: PixelBuffer, y: i32, start: u32, rows: u32, step: u32, horizontal: bool) {
+priv fn preview_rows(mut dst: [u8], dst_w: u32, dst_h: u32, src: PixelBuffer, y: i32, start: u32, rows: u32, step: u32, horizontal: bool) {
     let limit = y + rows.to_i32()
     if limit <= 0 { return }
     let first = if y <= 0 { 0u32 } else { (y.to_u32() + step - 1u32) / step }
     let end = (limit.to_u32() + step - 1u32) / step
-    let stride = dst.bytes_per_row.to_u64()
-    let length = if horizontal { dst.width } else { dst.height }
-    let breadth = if horizontal { dst.height } else { dst.width }
+    let stride = dst_w.to_u64() * 4u64
+    let length = if horizontal { dst_w } else { dst_h }
+    let breadth = if horizontal { dst_h } else { dst_w }
     for dy in first..end {
         let sy = start + ((dy * step).to_i32() - y).to_u32()
         if dy >= length || sy >= src.height { break }
         let input = sy.to_u64() * src.bytes_per_row.to_u64()
+        if step == 1u32 && !horizontal {
+            let output = dy.to_u64() * stride
+            let _ = std.slice.copy_bytes(mut dst[output..(output + stride)], src.data[input..(input + stride)])
+            continue
+        }
         for x in 0u32..breadth {
             let output = if horizontal { x.to_u64() * stride + dy.to_u64() * 4u64 } else { dy.to_u64() * stride + x.to_u64() * 4u64 }
             let pixel = input + x.to_u64() * 4u64 * step.to_u64()
             for channel in 0u64..4u64 {
-                dst.data[output + channel] = src.data[pixel + channel]
+                dst[output + channel] = src.data[pixel + channel]
             }
         }
     }
+}
+
+/// Samples every `step`-th pixel of the continuous canvas from `offset` on into a tightly packed `w`x`h` image.
+pub fn render_rows(mut out: [u8], w: u32, h: u32, c: ScrollPageCanvas, offset: i32, step: u32, horizontal: bool) {
+    let middle = c.frame_height / 2u32
+    preview_rows(mut out, w, h, c.low_frame, -offset, 0u32, middle, step, horizontal)
+    for strip in c.up_strips {
+        preview_rows(mut out, w, h, strip.pixels, strip.y_start - c.low_top - offset, 0u32, strip.height, step, horizontal)
+    }
+    for strip in c.down_strips {
+        preview_rows(mut out, w, h, strip.pixels, strip.y_start - c.low_top - offset, 0u32, strip.height, step, horizontal)
+    }
+    preview_rows(mut out, w, h, c.high_frame, c.high_top - c.low_top + middle.to_i32() - offset, middle, c.frame_height - middle, step, horizontal)
 }
 
 pub fn scroll_live_preview(c: ScrollPageCanvas) -> PixelBuffer {
@@ -687,16 +709,7 @@ priv fn scroll_render_selection(c: ScrollPageCanvas, before: u32, after: u32, ho
         width: w, height, bytes_per_row: w * 4u32, scale: if preview { 1.0 } else { c.scale }, color_space: c.color_space,
         data: Vec.filled<u8>(w.to_u64() * height.to_u64() * 4u64, 0u8),
     }
-    let middle = c.frame_height / 2u32
-    let offset = before.to_i32()
-    preview_rows(mut out, c.low_frame, -offset, 0u32, middle, step, horizontal)
-    for strip in c.up_strips {
-        preview_rows(mut out, strip.pixels, strip.y_start - c.low_top - offset, 0u32, strip.height, step, horizontal)
-    }
-    for strip in c.down_strips {
-        preview_rows(mut out, strip.pixels, strip.y_start - c.low_top - offset, 0u32, strip.height, step, horizontal)
-    }
-    preview_rows(mut out, c.high_frame, c.high_top - c.low_top + middle.to_i32() - offset, middle, c.frame_height - middle, step, horizontal)
+    render_rows(mut out.data, w, height, c, before.to_i32(), step, horizontal)
     out
 }
 

@@ -1,0 +1,109 @@
+/// One live scrolling capture for hosts that poll the screen. Frames arrive as top-down
+/// 4-byte pixels in screen orientation. Horizontal captures are transposed once on entry,
+/// so the stitcher always works along rows.
+namespace bloodsnap_core
+
+// A GDI bitmap has to hold the whole export.
+priv const SESSION_MAX_LENGTH: u32 = 32768
+priv const SESSION_MAX_PIXELS: u32 = 32000000
+
+pub const SCROLL_PUSH_LOST: i32 = -1
+pub const SCROLL_PUSH_FULL: i32 = -2
+pub const SCROLL_PUSH_INVALID: i32 = -3
+
+pub struct ScrollSession {
+    priv horizontal: bool
+    priv stitcher: ScrollStitcher
+    // The frame still on screen after an undo. A polling host sees it again at once,
+    // and must not stitch back what the user just removed.
+    priv rejected: Option<PixelBuffer>
+}
+
+pub fn scroll_session_new(horizontal: bool) -> ScrollSession {
+    let stitcher = scroll_stitcher_new(SESSION_MAX_LENGTH)
+    stitcher.allow_page_breaks = false
+    ScrollSession { horizontal, stitcher, rejected: .None }
+}
+
+priv fn session_frame(pixels: [u8], w: u32, h: u32, horizontal: bool) -> PixelBuffer {
+    let data = if horizontal { Vec.filled<u8>(pixels.len(), 0u8) } else { pixels.to_vec() }
+    if horizontal {
+        let sw = w.to_u64()
+        let sh = h.to_u64()
+        for y in 0u64..sh {
+            for x in 0u64..sw {
+                let from = (y * sw + x) * 4u64
+                let to = (x * sh + y) * 4u64
+                for channel in 0u64..4u64 { data[to + channel] = pixels[from + channel] }
+            }
+        }
+    }
+    let width = if horizontal { h } else { w }
+    PixelBuffer {
+        width,
+        height: if horizontal { w } else { h },
+        bytes_per_row: width * 4u32,
+        color_space: .Srgb,
+        scale: 1.0,
+        data,
+    }
+}
+
+/// Returns the added length in pixels, zero when nothing new was found, or a `SCROLL_PUSH_*` code.
+pub fn scroll_session_push(mut s: ScrollSession, pixels: [u8], w: u32, h: u32) -> i32 {
+    if w == 0 || h == 0 || w > SESSION_MAX_LENGTH || h > SESSION_MAX_LENGTH
+        || pixels.len() != w.to_u64() * h.to_u64() * 4u64 {
+        return SCROLL_PUSH_INVALID
+    }
+    let frame = session_frame(pixels, w, h, s.horizontal)
+    if s.stitcher.canvas is .Some(c) {
+        if frame.width != c.width || frame.height != c.frame_height { return SCROLL_PUSH_INVALID }
+    } else {
+        let room = SESSION_MAX_PIXELS / frame.width
+        if room < frame.height { return SCROLL_PUSH_FULL }
+        if room < s.stitcher.max_height_px { s.stitcher.max_height_px = room }
+    }
+    if s.rejected is .Some(old) {
+        let seen = find_row_displacement(build_frame_digest(old, true), build_frame_digest(frame, true), old, frame, row_search_default())
+        if seen.status is .NoMove { return 0 }
+    }
+    s.rejected = .None
+    match push_frame(mut s.stitcher, frame) {
+        .Initial => frame.height.to_i32(),
+        .Extended { dy } => if dy < 0 { -dy } else { dy },
+        .NoMove | .ScrolledBack { dy: _ } => 0,
+        .LimitReached => SCROLL_PUSH_FULL,
+        // A frame too small to match never starts a canvas.
+        .Ambiguous | .Desynced | .PageBreakStarted =>
+            if s.stitcher.canvas is .None { SCROLL_PUSH_INVALID } else { SCROLL_PUSH_LOST },
+    }
+}
+
+pub fn scroll_session_can_undo(s: ScrollSession) -> bool {
+    if s.stitcher.canvas is .Some(c) { scroll_canvas_can_undo(c) } else { false }
+}
+
+pub fn scroll_session_undo(mut s: ScrollSession) -> bool {
+    if !scroll_session_can_undo(s) { return false }
+    // Undoing twice still leaves the first rejected frame on screen.
+    if s.rejected is .None { s.rejected = s.stitcher.last_frame.clone() }
+    scroll_stitcher_undo(mut s.stitcher)
+}
+
+/// Stitched length along the scroll axis, zero before the first frame.
+pub fn scroll_session_length(s: ScrollSession) -> u32 {
+    if s.stitcher.canvas is .Some(c) { scroll_canvas_total_height(c) } else { 0u32 }
+}
+
+/// Writes every `step`-th pixel in screen orientation. Both output sides are rounded up.
+pub fn scroll_session_render(s: ScrollSession, step: u32, mut out: [u8]) -> bool {
+    let .Some(c) = s.stitcher.canvas else { return false }
+    if step == 0 { return false }
+    let breadth = (c.width + step - 1u32) / step
+    let length = (scroll_canvas_total_height(c) + step - 1u32) / step
+    if out.len() != breadth.to_u64() * length.to_u64() * 4u64 { return false }
+    let w = if s.horizontal { length } else { breadth }
+    let h = if s.horizontal { breadth } else { length }
+    render_rows(mut out, w, h, c, 0, step, s.horizontal)
+    true
+}

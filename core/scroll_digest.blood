@@ -536,6 +536,40 @@ priv fn sd_raw_row_unchanged(buf_a: PixelBuffer, buf_b: PixelBuffer, y: u32) -> 
     true
 }
 
+/// Counts rows from an edge that really stand still, up to `limit`. A bar may hold one small
+/// moving part such as a clock. A second one means table rows whose digests merely look alike.
+priv fn sd_fixed_rows(a: PixelBuffer, b: PixelBuffer, limit: u32, from_bottom: bool) -> u32 {
+    let w = b.width
+    let zone = scroller_zone_width(w)
+    let right = if w > zone { w - zone } else { w }
+    let parts: u32 = 0
+    let part_start: u32 = 0
+    let last_changed: u32 = 0
+    for offset in 0u32..limit {
+        let y = if from_bottom { b.height - 1 - offset } else { offset }
+        let row_a = y.to_u64() * a.bytes_per_row.to_u64()
+        let row_b = y.to_u64() * b.bytes_per_row.to_u64()
+        let first = right
+        let last: u32 = 0
+        let bytes = right.to_u64() * 4u64
+        if a.data[row_a..(row_a + bytes)] == b.data[row_b..(row_b + bytes)] { continue }
+        for x in 0u32..right {
+            if !sd_pixel_near(a.data, row_a + x.to_u64() * 4u64, b.data, row_b + x.to_u64() * 4u64) {
+                if first == right { first = x }
+                last = x
+            }
+        }
+        if first == right { continue }
+        if parts == 0 || offset > last_changed + 4 {
+            parts += 1
+            part_start = offset
+        }
+        last_changed = offset
+        if parts > 1 || offset - part_start >= 36 || (last - first) * 6 > w { return part_start }
+    }
+    limit
+}
+
 /// Detects static/sticky top & bottom margins and refines the boundary with raw pixels
 /// to recover rows blurred by vertical `[1, 2, 1]` smoothing.
 pub fn detect_static_margins(
@@ -562,8 +596,10 @@ pub fn detect_static_margins(
             bot += 1
         }
     }
-    let sticky_top = if m.sticky_top > 0 && m.sticky_top == m.match_top { top } else { m.sticky_top }
-    let sticky_bottom = if m.sticky_bottom > 0 && m.sticky_bottom == m.match_bottom { bot } else { m.sticky_bottom }
+    top = sd_fixed_rows(buf_a, buf_b, top, false)
+    bot = sd_fixed_rows(buf_a, buf_b, bot, true)
+    let sticky_top = if m.sticky_top == m.match_top { top } else { sd_min_u32(m.sticky_top, top) }
+    let sticky_bottom = if m.sticky_bottom == m.match_bottom { bot } else { sd_min_u32(m.sticky_bottom, bot) }
     StaticMargins {
         match_top: top,
         match_bottom: bot,
@@ -708,30 +744,186 @@ priv fn sd_verify_stroke_motion(
     matched_strokes >= 3 && moved_strokes >= 2
 }
 
-// A video or floating panel can dominate the average error. Count only textured
-// rows where a majority of active bands agree and several actually moved.
-priv fn sd_motion_votes(a: ScrollFrameDigest, b: ScrollFrameDigest, top: i32, bottom: i32, dy: i32, active: u16) -> i32 {
-    if dy == 0 { return 0 }
-    let lo = sd_max_i32(top, top - dy)
-    let hi = sd_min_i32(bottom, bottom - dy)
-    let count = std.u16.popcount(active)
-    let votes = 0i32
-    for y in lo..hi {
-        let ref = a.rows[(y + dy).to_u64()]
-        let curr = b.rows[y.to_u64()]
-        let aligned = active & ~row_changed_bands(ref, curr, 3)
-        if std.u16.popcount(aligned) * 2 <= count { continue }
-        let moving = aligned & row_changed_bands(a.rows[y.to_u64()], curr, 12)
-        if std.u16.popcount(moving) >= 4 && row_has_texture(curr, moving) && row_has_texture(ref, moving) {
-            votes += 1
+/// Pixels of `curr` that changed in place and have vertical detail, as `(x, y)`. Fixed bars and
+/// blank paper never qualify, so whatever scrolled has to explain these points.
+priv struct MovedPixels {
+    priv points: Vec<(u32, u32)>
+    // Index of the first point at or below each row.
+    priv row_start: Vec<u64>
+    // Everything that changed fits in a third of the frame each way: a video, a caret, a hover.
+    priv small: bool
+}
+
+priv fn sd_moved_pixels(a: PixelBuffer, b: PixelBuffer, top: u32, bottom: u32) -> MovedPixels {
+    let w = b.width
+    let points = Vec.new<(u32, u32)>()
+    let zone = scroller_zone_width(w)
+    let right = if w > zone { w - zone } else { w }
+    let dx = sd_max_u32(1, w / 480)
+    let dy = sd_max_u32(1, b.height / 600)
+    let min_x = right
+    let max_x: u32 = 0
+    let min_y = bottom
+    let max_y: u32 = 0
+    let row_start = Vec.with_capacity<u64>(b.height.to_u64() + 1u64)
+    let y = sd_max_u32(top, 2)
+    while y < bottom && y + 2 < b.height {
+        while row_start.len() <= y.to_u64() { row_start.push(points.len()) }
+        let row_a = y.to_u64() * a.bytes_per_row.to_u64()
+        let row_b = y.to_u64() * b.bytes_per_row.to_u64()
+        let two = 2u64 * b.bytes_per_row.to_u64()
+        let x: u32 = 0
+        while x < right {
+            let at = row_b + x.to_u64() * 4u64
+            if !sd_pixel_near(a.data, row_a + x.to_u64() * 4u64, b.data, at) {
+                min_x = sd_min_u32(min_x, x)
+                max_x = sd_max_u32(max_x, x)
+                min_y = sd_min_u32(min_y, y)
+                max_y = y
+                // Even a soft gradient counts. Only flat color fits everywhere.
+                let textured = for i in 0u64..3u64 {
+                    if b.data[at - two + i] != b.data[at + i] || b.data[at + two + i] != b.data[at + i] { break true }
+                } else { false }
+                if textured { points.push((x, y)) }
+            }
+            x += dx
+        }
+        y += dy
+    }
+    while row_start.len() <= b.height.to_u64() { row_start.push(points.len()) }
+    let small = max_x < min_x || ((max_x - min_x) * 3 < w && (max_y - min_y) * 3 < b.height)
+    MovedPixels { points, row_start, small }
+}
+
+@overflow(wrap)
+priv fn sd_pixel_near(a: [u8], at_a: u64, b: [u8], at_b: u64) -> bool {
+    for i in 0u64..3u64 {
+        if sd_abs_i32(a[at_a + i].to_i32() - b[at_b + i].to_i32()) > 6 { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Unexplained {
+    priv missed: u32
+    priv total: u32
+}
+
+priv fn Unexplained.share(u: Unexplained) -> f64 { u.missed.to_f64() / u.total.to_f64() }
+
+/// How closely a pixel has to repeat after scrolling.
+@derive(Copy, Eq)
+priv enum PixelMatch {
+    Exact,
+    // Dithering and color management shift a level or two.
+    Close,
+    // Browsers also scroll by fractions of a pixel, which blends vertical neighbors.
+    Blended,
+}
+
+/// Moved pixels that `dy` fails to explain, or none with too few to judge. Reads about `most` of
+/// the points whose source is inside the overlap.
+@overflow(wrap)
+priv fn sd_unexplained(moved: MovedPixels, a: PixelBuffer, b: PixelBuffer, top: i32, bottom: i32, dy: i32, rule: PixelMatch, most: u64) -> Option<Unexplained> {
+    let total: u32 = 0
+    let missed: u32 = 0
+    let seen_rows: u32 = 0
+    let last_row: u32 = 0
+    let stride = a.bytes_per_row.to_u64()
+    let slack: i32 = if rule is .Exact { 0 } else { 6 }
+    let reach: u64 = if rule is .Blended { stride } else { 0u64 }
+    let rows = b.height.to_i32()
+    let first = sd_min_i32(rows, sd_max_i32(0, sd_max_i32(top, 1) - dy))
+    let after = sd_min_i32(rows, sd_max_i32(first, sd_min_i32(bottom, rows - 1) - dy))
+    let next = moved.row_start[first.to_u64()]
+    let end = moved.row_start[after.to_u64()]
+    let every = 1u64 + (end - next) / most
+    while next < end {
+        let (x, y) = moved.points[next]
+        next += every
+        let from = y.to_i32() + dy
+        total += 1
+        if y != last_row {
+            seen_rows += 1
+            last_row = y
+        }
+        let at_a = from.to_u64() * stride + x.to_u64() * 4u64
+        let at_b = y.to_u64() * b.bytes_per_row.to_u64() + x.to_u64() * 4u64
+        for i in 0u64..3u64 {
+            let here = a.data[at_a + i].to_i32()
+            let above = a.data[at_a - reach + i].to_i32()
+            let below = a.data[at_a + reach + i].to_i32()
+            let v = b.data[at_b + i].to_i32()
+            if v < sd_min_i32(here, sd_min_i32(above, below)) - slack || v > sd_max_i32(here, sd_max_i32(above, below)) + slack {
+                missed += 1
+                break
+            }
         }
     }
-    if votes >= 8 && votes * 5 >= hi - lo { votes } else { 0 }
+    // A border or a single line of text fits wherever there is another one.
+    if total < 24 || seen_rows < 8 { .None } else { .Some(Unexplained { missed, total }) }
+}
+
+/// Shifts that explain a sample of the moved pixels best. Rows of a table can have equal digests,
+/// so this finds shifts the digests cannot rank.
+priv fn sd_nominate(moved: MovedPixels, a: PixelBuffer, b: PixelBuffer, top: i32, bottom: i32, lo: i32, hi: i32) -> Vec<i32> {
+    let count = (hi - lo + 1).to_u64()
+    let sampled = Vec.with_capacity<f64>(count)
+    for dy in lo..=hi {
+        let u = sd_unexplained(moved, a, b, top, bottom, dy, .Close, 300)
+        sampled.push(if u is .Some(u) { u.share() } else { 1.0 })
+    }
+    let shifts = Vec.with_capacity<i32>(16)
+    for _ in 0u64..16u64 {
+        let at: u64 = 0
+        for idx in 1u64..count { if sampled[idx] < sampled[at] { at = idx } }
+        if sampled[at] >= 0.5 { break }
+        sampled[at] = 1.0
+        let dy = lo + at.to_i32()
+        if dy != 0 { shifts.push(dy) }
+    }
+    shifts
+}
+
+/// Lets the moved pixels decide between `shifts`: `Found`, `Ambiguous` when several fit, `Missing`
+/// when none does, or none when too few pixels moved to say.
+priv fn sd_judge(moved: MovedPixels, a: PixelBuffer, b: PixelBuffer, top: i32, bottom: i32, shifts: Vec<i32>) -> Option<(RowSearchStatus, i32)> {
+    let status: Option<RowSearchStatus> = .None
+    for rule in [PixelMatch.Exact, PixelMatch.Close, PixelMatch.Blended] {
+        let pick: i32 = 0
+        let miss: f64 = 1.0
+        let support: u32 = 0
+        let judged = Vec.with_capacity<(i32, Unexplained)>(shifts.len())
+        for dy in shifts {
+            if sd_unexplained(moved, a, b, top, bottom, dy, rule, 16000) is .Some(u) {
+                judged.push((dy, u))
+                if u.share() < miss || (u.share() == miss && u.total > support) {
+                    miss = u.share()
+                    support = u.total
+                    pick = dy
+                }
+            }
+        }
+        if judged.is_empty() { return .None }
+        // A playing video leaves some pixels unexplained at every shift, so the others must do
+        // worse in proportion. A single digit is enough to tell two table rows apart.
+        let clear = miss <= 0.25
+        for (dy, u) in judged {
+            // Blending makes the next pixel fit as well, and either one is right.
+            if dy == pick || (rule is .Blended && sd_abs_i32(dy - pick) <= 1) { continue }
+            let worse = u.missed.to_f64() - miss * 1.5 * u.total.to_f64()
+            if worse < 8.0 && worse < u.total.to_f64() * 0.1 { clear = false }
+        }
+        if clear { return .Some((.Found, pick)) }
+        status = .Some(if miss <= 0.25 { .Ambiguous } else { .Missing })
+    }
+    if status is .Some(st) { .Some((st, 0)) } else { .None }
 }
 
 /// Searches vertical displacement `dy` between `anchor` and `curr` (`curr.top = anchor.top + dy`).
-/// Rejects periodic patterns via best-vs-runner-up valley ratio (`runner >= best * 1.5 + 1.0`),
-/// verifies stroke-bearing overlap motion, and computes top/bottom unfollowed margins.
+/// The pixels that moved nominate shifts and decide between them, which tells apart table rows that
+/// differ in one digit and refuses truly periodic pages. Row digests add nominations when that is
+/// not conclusive, and decide alone only on a page with almost no detail.
 pub fn find_row_displacement(
     anchor: ScrollFrameDigest,
     curr: ScrollFrameDigest,
@@ -800,6 +992,20 @@ pub fn find_row_displacement(
         }
     }
 
+    let moved = sd_moved_pixels(buf_anchor, buf_curr, top, bottom)
+    if moved.small {
+        return RowSearchResult {
+            status: .NoMove,
+            dy: 0,
+            best_score: 0.0,
+            runner_score: std.f64.INFINITY,
+            active_mask: 0xFFFFu16,
+            margins,
+            unfollowed_top: 0,
+            unfollowed_bottom: 0,
+        }
+    }
+
     let det = detect_active_bands(anchor, curr, top, bottom)
     let kept: u16 = det.0 & (~search.ignored_bands)
     let active: u16 = if kept == 0u16 { det.0 } else { kept }
@@ -835,6 +1041,22 @@ pub fn find_row_displacement(
     let shift_lo = if search.direction > 0 { 0 } else { 0 - limit }
     let shift_hi = if search.direction < 0 { 0 } else { limit }
     let shift_count = (shift_hi - shift_lo + 1).to_u64()
+
+    let shifts = sd_nominate(moved, buf_anchor, buf_curr, top.to_i32(), bottom.to_i32(), shift_lo, shift_hi)
+    if sd_judge(moved, buf_anchor, buf_curr, top.to_i32(), bottom.to_i32(), shifts) is .Some((status, dy)) {
+        if status is .Found {
+            return RowSearchResult {
+                status,
+                dy,
+                best_score: 0.0,
+                runner_score: std.f64.INFINITY,
+                active_mask: active,
+                margins,
+                unfollowed_top: compute_unfollowed_rows(anchor, curr, dy, top, bottom, active, side_panel_text, false),
+                unfollowed_bottom: compute_unfollowed_rows(anchor, curr, dy, top, bottom, active, side_panel_text, true),
+            }
+        }
+    }
 
     let scores = Vec.with_capacity<f64>(shift_count)
     for idx in 0u64..shift_count {
@@ -903,6 +1125,24 @@ pub fn find_row_displacement(
         }
     }
 
+    // Scrolling by fractions of a pixel can hide the right shift from the sample above.
+    for dy in refined_shifts { if dy != 0 && !shifts.contains(dy) { shifts.push(dy) } }
+    if sd_judge(moved, buf_anchor, buf_curr, top.to_i32(), bottom.to_i32(), shifts) is .Some((status, dy)) {
+        // The page may stand still around a large video.
+        if status != .Missing || selected != 0 || best > 8.0 {
+            return RowSearchResult {
+                status,
+                dy,
+                best_score: best,
+                runner_score: runner,
+                active_mask: active,
+                margins,
+                unfollowed_top: compute_unfollowed_rows(anchor, curr, dy, top, bottom, active, side_panel_text, false),
+                unfollowed_bottom: compute_unfollowed_rows(anchor, curr, dy, top, bottom, active, side_panel_text, true),
+            }
+        }
+    }
+
     if best <= 8.0 {
         let distinct = !runner.is_finite() || runner >= (best * 1.5 + 1.0)
         if !distinct {
@@ -955,24 +1195,6 @@ pub fn find_row_displacement(
         }
     }
 
-    if active_cnt >= 6 && best.is_finite() {
-        let votes = 0i32
-        let next_votes = 0i32
-        for candidate in refined_shifts {
-            let n = sd_motion_votes(anchor, curr, top.to_i32(), bottom.to_i32(), candidate, active)
-            if n > votes {
-                next_votes = votes
-                votes = n
-                selected = candidate
-            } else if n > next_votes { next_votes = n }
-        }
-        if votes > 2 * next_votes {
-            return RowSearchResult {
-                status: .Found, dy: selected, best_score: best, runner_score: runner,
-                active_mask: active, margins, unfollowed_top: 0, unfollowed_bottom: 0,
-            }
-        }
-    }
     RowSearchResult {
         status: .Missing,
         dy: 0,

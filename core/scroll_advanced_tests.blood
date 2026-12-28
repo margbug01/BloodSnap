@@ -77,7 +77,7 @@ test "scroll floating overlays and animated inset panel detection" {
             let _ = set_pixel(mut f1, x, y, c)
         }
     }
-    let overlays = detect_floating_overlays(f0, f1, 32i32, 0u32, 128u32)
+    let overlays = detect_floating_overlays(f0, f1, 32i32, 0u32, 128u32, 0u32, 128u32)
     assert(overlays.len() >= 1u64)
 
     // Animated inset card on otherwise identical frame
