@@ -65,7 +65,7 @@ bool bloodsnap_mac_copy_after_save(void) { return !settingsSkipCopy; }
 @property(nonatomic,strong) NSArray<BloodSnapKeyButton *> *keys;
 @property(nonatomic,strong) NSPopUpButton *appearance, *position, *engine;
 @property(nonatomic,strong) NSSwitch *bubble;
-@property(nonatomic,strong) NSTextField *endpoint, *model, *feed;
+@property(nonatomic,strong) NSTextField *endpoint, *model;
 @property(nonatomic,strong) NSArray<NSString *> *actions;
 @property(nonatomic,strong) NSMutableArray<NSButton *> *actionRows;
 @property(nonatomic,strong) NSSecureTextField *password;
@@ -231,7 +231,7 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
     NSMutableDictionary *values=self.portableValues.mutableCopy;
     [values addEntriesFromDictionary:@{@"login":@(self.login.state),@"bubble":@(self.bubble.state),@"engine":@(self.engine.indexOfSelectedItem),
         @"endpoint":self.endpoint.stringValue,@"model":self.model.stringValue,@"password":self.password.stringValue,
-        @"feed":self.feed.stringValue,@"folder":self.folder,@"actions":self.actions}];
+        @"folder":self.folder,@"actions":self.actions}];
     return values;
 }
 - (BOOL)dirty { return ![self.formValues isEqual:self.saved]; }
@@ -268,8 +268,8 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
 - (void)save {
     [self stopRecording];
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
-    NSString *url=self.endpoint.stringValue, *feed=self.feed.stringValue;
-    if ((url.length && !bloodsnap_service_url(url,YES)) || (feed.length && !bloodsnap_service_url(feed,NO)) || ((self.engine.indexOfSelectedItem==1 || self.engine.indexOfSelectedItem==2 || self.password.stringValue.length) && (!url.length || !self.model.stringValue.length))) {
+    NSString *url=self.endpoint.stringValue;
+    if ((url.length && !bloodsnap_service_url(url,YES)) || ((self.engine.indexOfSelectedItem==1 || self.engine.indexOfSelectedItem==2 || self.password.stringValue.length) && (!url.length || !self.model.stringValue.length))) {
         [self selectPage:4];
         [self warn:bloodsnap_ui(@"检查模型名称和 HTTPS 地址。仅本机模型允许 HTTP。",@"檢查模型名稱和 HTTPS 位址。僅本機模型允許 HTTP。",@"Check model and HTTPS URLs. Only local models allow HTTP.")]; return;
     }
@@ -304,7 +304,6 @@ static NSPopUpButton *settings_popup(NSArray<NSString *> *titles, NSInteger inde
         self.password.stringValue=@"";
     }
     if (changed) { [d setObject:keys forKey:@"BloodSnap.hotkeys"]; bloodsnap_sync_menu_keys(); }
-    [d setObject:feed forKey:@"BloodSnap.releaseFeed"];
     [d setObject:url forKey:@"BloodSnap.endpoint"];
     [d setObject:self.model.stringValue forKey:@"BloodSnap.model"];
     [d setInteger:self.engine.indexOfSelectedItem forKey:@"BloodSnap.engine"];
@@ -482,7 +481,7 @@ static void settings_build(BloodSnapSettingsWindowController *c, NSString *langT
     c.folder=[d stringForKey:@"BloodSnapSaveDirectory"] ?: [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject.path;
     NSButton *folder=win_make_button(c.folder.lastPathComponent,@"Folder",@selector(chooseFolder:),c,NSMakeRect(0,0,140,26));
     folder.toolTip=c.folder;
-    g=settings_group(pages[4],ST("翻译与公式识别","翻譯與公式辨識","Translation and formula recognition"),346,5);
+    g=settings_group(pages[4],ST("翻译与公式识别","翻譯與公式辨識","Translation and formula recognition"),346,4);
     NSMutableArray *engines=[@[ST("Apple 离线","Apple 離線","Apple offline"),ST("自定义模型","自訂模型","Custom model"),ST("并排对照","並排對照","Compare both")] mutableCopy];
     BOOL hasProfiles=[cfg[@"translation_profiles"] isKindOfClass:NSArray.class] && [cfg[@"translation_profiles"] count];
     if (hasProfiles) [engines addObject:ST("配置文件服务","設定檔服務","Config profile")];
@@ -496,9 +495,6 @@ static void settings_build(BloodSnapSettingsWindowController *c, NSString *langT
     c.password=[[NSSecureTextField alloc] initWithFrame:NSMakeRect(0,0,220,24)];
     c.password.placeholderString=ST("留空保留现有密钥","留空保留現有金鑰","Leave blank to keep current key");
     settings_row(g,3,ST("API 密钥","API 金鑰","API key"),ST("仅存入系统钥匙串","僅存入系統鑰匙圈","Stored in Keychain"),c.password,284);
-    c.feed=[NSTextField textFieldWithString:[d stringForKey:@"BloodSnap.releaseFeed"] ?: @""];
-    c.feed.placeholderString=@"https://…/releases/latest";
-    settings_row(g,4,ST("BloodSnap 发布地址","BloodSnap 發布位址","Release feed"),@"HTTPS · JSON",c.feed,284);
     g=settings_group(pages[5],ST("显示与操作","顯示與操作","Display and controls"),346,5);
     c.appearance=settings_popup(@[ST("经典","經典","Classic"),ST("磨砂","磨砂","Frosted"),ST("液态玻璃","液態玻璃","Liquid Glass")],[d integerForKey:@"BloodSnap.surface"]);
     settings_row(g,0,ST("窗口外观","視窗外觀","Appearance"),ST("其他窗口重新打开后应用","其他視窗重新開啟後套用","Other windows change when reopened"),c.appearance,156);

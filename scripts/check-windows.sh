@@ -11,6 +11,9 @@ fail() { printf 'ISSUES %s\n' "$*" >&2; exit 1; }
 
 grep -q 'processorArchitecture="amd64"' win/BloodSnap.manifest || fail 'manifest is not amd64'
 grep -q 'PerMonitorV2' win/BloodSnap.manifest || fail 'PerMonitorV2 DPI declaration missing'
+version=$(sed -n 's/^name=BloodSnap-\(.*\)-windows-x64-preview$/\1/p' scripts/bundle-windows.sh)
+grep -qF "L\"$version\"" win/version.h || fail 'win/version.h does not match the package version'
+grep -qF "\"FileVersion\", \"$version\"" win/BloodSnap.rc || fail 'resource version does not match the package version'
 grep -q 'asInvoker' win/BloodSnap.manifest || fail 'requested execution level missing'
 grep -RniE 'AKIA[0-9A-Z]{16}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY|sk-[A-Za-z0-9]{20,}|Authorization:[[:space:]]*Bearer' win scripts/bundle-windows.sh && fail 'possible credential material in Windows sources'
 

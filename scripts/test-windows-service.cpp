@@ -2,7 +2,15 @@
 #include <cassert>
 #include <cstdio>
 int main(int argc,char** argv) {
+    if(argc==1) { // Reads the real release page.
+        auto latest=latestVersion();
+        printf("latest %ls\n",latest.c_str());
+        return latest.empty();
+    }
     assert(argc==2);
+    assert(newerVersion(L"0.1.10",L"0.1.9") && newerVersion(L"1.0.0",L"0.9.9"));
+    assert(!newerVersion(L"0.1.4",L"0.1.4") && !newerVersion(L"0.1.3",L"0.1.4"));
+    assert(!newerVersion(L"0.2.0-beta",L"0.1.4") && !newerVersion(L"0.2",L"0.1.4") && !newerVersion(L"",L"0.1.4"));
     assert(!validEndpoint(L"http://example.com/v1/chat/completions"));
     assert(!validEndpoint(L"https://user@example.com/path"));
     assert(validEndpoint(L"https://example.com/v1/chat/completions"));

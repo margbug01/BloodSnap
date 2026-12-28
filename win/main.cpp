@@ -1,4 +1,5 @@
 #define NOMINMAX
+#include "service.h"
 #include "ui_theme.h"
 #include "shortcut_recorder.h"
 #include "editor_actions.h"
@@ -8,6 +9,7 @@
 #include "tray_icon.h"
 #include "media.h"
 #include "image_clipboard.h"
+#include "version.h"
 #include "../stitch/session.h"
 #include "../ui/annotation_geometry.h"
 #include <windowsx.h>
@@ -22,6 +24,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 void showFormula(HWND, HBITMAP);
@@ -84,6 +87,7 @@ constexpr wchar_t mainClass[] = L"BloodSnap.Windows.Preview";
 constexpr wchar_t pinClass[]  = L"BloodSnap.Image.Pin";
 constexpr UINT trayMessage    = WM_APP + 1;
 constexpr UINT captureMessage = WM_APP + 3;
+constexpr UINT updateMessage  = WM_APP + 4;
 
 // Preserve exact Action command IDs (10..28) for automation & GetDlgItem compatibility.
 enum Action {
@@ -105,7 +109,8 @@ enum Action {
     Translation,
     Diagnostics,
     Collage,
-    Settings
+    Settings,
+    CheckUpdate
 };
 
 enum class Phase { Ready, Waiting, Capturing };
@@ -882,6 +887,61 @@ void previewCopy(HBITMAP image, const std::wstring& message) {
     else ShowWindow(thumbnail, SW_SHOWNOACTIVATE);
 }
 
+bool checkingUpdate = false;
+
+void checkUpdate() {
+    if (checkingUpdate) return;
+    checkingUpdate = true;
+    previewCopy(nullptr, ::ui(L"正在检查更新…", L"正在檢查更新…", L"Checking for updates…"));
+    // Stay until the result replaces it. A failed lookup can take a while.
+    if (thumbnail) SetTimer(thumbnail, 1, 60000, nullptr);
+    std::thread([window = home] {
+        auto latest = std::make_unique<std::wstring>(latestVersion());
+        if (PostMessageW(window, updateMessage, 0, reinterpret_cast<LPARAM>(latest.get()))) latest.release();
+    }).detach();
+}
+
+void showUpdate(const std::wstring& latest) {
+    // A capture started meanwhile must not contain this window.
+    if (phase != Phase::Ready) return;
+    if (latest.empty()) {
+        previewCopy(nullptr, ::ui(L"检查更新失败，请检查网络后重试", L"檢查更新失敗，請檢查網路後重試", L"Could not check for updates"));
+        return;
+    }
+    if (!newerVersion(latest, BLOODSNAP_VERSION)) {
+        previewCopy(nullptr, std::wstring(::ui(L"已是最新版本 ", L"已是最新版本 ", L"Up to date · ")) + BLOODSNAP_VERSION);
+        return;
+    }
+    if (thumbnail) DestroyWindow(thumbnail);
+    const auto title = ::ui(L"发现新版本 ", L"發現新版本 ", L"Update available · ") + latest;
+    const auto text = ::ui(L"当前版本是 ", L"目前版本是 ", L"You have ") + std::wstring(BLOODSNAP_VERSION) +
+        ::ui(L"。下载后退出 BloodSnap，用新文件替换旧文件即可，设置会保留。", L"。下載後結束 BloodSnap，用新檔案取代舊檔案即可，設定會保留。",
+             L". Download it, quit BloodSnap and replace the old files. Your settings stay.");
+    const TASKDIALOG_BUTTON buttons[] = {{IDOK, ::ui(L"前往下载", L"前往下載", L"Download")},
+                                         {IDCANCEL, ::ui(L"以后再说", L"以後再說", L"Later")}};
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof dialog;
+    dialog.hwndParent = IsWindowVisible(home) ? home : nullptr;
+    dialog.hInstance = instance;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+    dialog.pszWindowTitle = L"BloodSnap";
+    dialog.pszMainIcon = MAKEINTRESOURCEW(101);
+    dialog.pszMainInstruction = title.c_str();
+    dialog.pszContent = text.c_str();
+    dialog.cButtons = UINT(std::size(buttons));
+    dialog.pButtons = buttons;
+    dialog.nDefaultButton = IDOK;
+    dialog.pfCallback = [](HWND w, UINT event, WPARAM, LPARAM, LONG_PTR) -> HRESULT {
+        if (event == TDN_CREATED) SetForegroundWindow(w);
+        return S_OK;
+    };
+    int chosen = 0;
+    if (FAILED(TaskDialogIndirect(&dialog, &chosen, nullptr, nullptr)) || chosen != IDOK) return;
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"https://github.com/margbug01/BloodSnap/releases/latest",
+                                                nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        error(::ui(L"无法打开 GitHub 发布页。", L"無法開啟 GitHub 發布頁。", L"Could not open GitHub Releases."));
+}
+
 void invoke(int action) {
     if (phase == Phase::Capturing) {
         HWND live = FindWindowW(L"BloodSnap.Live", nullptr);
@@ -901,6 +961,7 @@ void invoke(int action) {
     if (action == Diagnostics) { diagnostics(); return; }
     if (action == Collage) { showCollage(home); return; }
     if (action == Settings) { showSettings(home); return; }
+    if (action == CheckUpdate) { checkUpdate(); return; }
     if (action == PinClipboard) {
         bool ok = false;
         if (OpenClipboard(home)) {
@@ -995,6 +1056,7 @@ void trayMenu() {
     for (const auto& c : kTrayCommands) append(c.action, c.label);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     for (auto action : {History, Translation, Diagnostics, Collage, Settings}) append(action, shortcutName(action));
+    append(CheckUpdate, ::ui(L"检查更新…", L"檢查更新…", L"Check for Updates…"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Quit, L"退出 BloodSnap");
     POINT pt;
@@ -1338,6 +1400,12 @@ LRESULT CALLBACK homeProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 1 && GetWindowLongPtrW(window, GWLP_USERDATA) == Delayed) startCapture();
         return 0;
 
+    case updateMessage: {
+        std::unique_ptr<std::wstring> latest(reinterpret_cast<std::wstring*>(lp));
+        showUpdate(*latest);
+        checkingUpdate = false;
+        return 0;
+    }
     case trayMessage:
         if (lp == WM_LBUTTONUP) invoke(Open);
         if (lp == WM_RBUTTONUP && phase != Phase::Capturing) trayMenu();

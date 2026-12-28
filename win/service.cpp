@@ -4,6 +4,7 @@
 #include <roapi.h>
 #include <winstring.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <memory>
 
 namespace {
@@ -105,6 +106,26 @@ std::wstring request(const Service& service,const std::wstring& source,const std
     }
     return decode(response);
 }
+}
+std::wstring latestVersion() {
+    // The release page redirects to /releases/tag/v1.2.3. This needs no API quota and sends no user data.
+    Http session(WinHttpOpen(L"BloodSnap",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
+    if(!session || !WinHttpSetTimeouts(session.get(),5000,5000,10000,10000)) return {};
+    Http connection(WinHttpConnect(session.get(),L"github.com",INTERNET_DEFAULT_HTTPS_PORT,0),WinHttpCloseHandle);
+    Http req(connection?WinHttpOpenRequest(connection.get(),L"HEAD",L"/margbug01/BloodSnap/releases/latest",nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE):nullptr,WinHttpCloseHandle);
+    if(!req || !WinHttpSendRequest(req.get(),nullptr,0,nullptr,0,0,0) || !WinHttpReceiveResponse(req.get(),nullptr)) return {};
+    wchar_t url[1024]{}; DWORD bytes=sizeof url-sizeof(wchar_t);
+    if(!WinHttpQueryOption(req.get(),WINHTTP_OPTION_URL,url,&bytes)) return {};
+    const std::wstring page=url, tag=L"/releases/tag/v";
+    const auto at=page.find(tag);
+    if(page.rfind(L"https://github.com/",0)!=0 || at==std::wstring::npos) return {};
+    auto version=page.substr(at+tag.size());
+    return newerVersion(version,L"0.0.0") ? version : std::wstring();
+}
+bool newerVersion(const std::wstring& candidate,const std::wstring& current) {
+    unsigned a[3],b[3]; wchar_t rest;
+    if(swscanf(candidate.c_str(),L"%5u.%5u.%5u%lc",a,a+1,a+2,&rest)!=3 || swscanf(current.c_str(),L"%5u.%5u.%5u%lc",b,b+1,b+2,&rest)!=3) return false;
+    return std::lexicographical_compare(b,b+3,a,a+3);
 }
 bool validEndpoint(const std::wstring& url){ return Endpoint{}.parse(url); }
 std::wstring translateText(Service service,std::wstring source,std::wstring target) {

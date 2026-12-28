@@ -6,7 +6,7 @@
 static inline void bloodsnap_register_legacy_defaults(NSUserDefaults *defaults) {
     NSMutableDictionary *fallback = [NSMutableDictionary dictionary];
     for (NSString *key in @[@"language", @"hotkeys", @"target", @"engine", @"endpoint",
-                            @"model", @"releaseFeed", @"surface", @"ocrPosition", @"bubble",
+                            @"model", @"surface", @"ocrPosition", @"bubble",
                             @"actions", @"mic", @"systemAudio"]) {
         id value = [defaults objectForKey:[@"MySs." stringByAppendingString:key]];
         if (value) fallback[[@"BloodSnap." stringByAppendingString:key]] = value;
