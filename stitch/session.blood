@@ -1,0 +1,72 @@
+namespace bloodsnap_stitch
+
+@export("bs_stitch_new")
+pub fn create(horizontal: i32) -> u64 {
+    std.hot.box_new(bloodsnap_core.scroll_session_new(horizontal != 0))
+}
+
+@export("bs_stitch_free")
+pub fn free(session: u64) {
+    std.hot.box_drop<bloodsnap_core.ScrollSession>(session)
+}
+
+@export("bs_stitch_push")
+pub fn push(session: u64, pixels: [u8], w: u32, h: u32) -> i32 {
+    std.hot.with_box_mut<bloodsnap_core.ScrollSession, i32>(session, { mut s => bloodsnap_core.scroll_session_push(mut s, pixels, w, h) })
+}
+
+@export("bs_stitch_length")
+pub fn length(session: u64) -> u32 {
+    std.hot.with_box<bloodsnap_core.ScrollSession, u32>(session, { s => bloodsnap_core.scroll_session_length(s) })
+}
+
+@export("bs_stitch_can_undo")
+pub fn can_undo(session: u64) -> i32 {
+    std.hot.with_box<bloodsnap_core.ScrollSession, i32>(session, { s => if bloodsnap_core.scroll_session_can_undo(s) { 1 } else { 0 } })
+}
+
+@export("bs_stitch_undo")
+pub fn undo(session: u64) -> i32 {
+    std.hot.with_box_mut<bloodsnap_core.ScrollSession, i32>(session, { mut s => if bloodsnap_core.scroll_session_undo(mut s) { 1 } else { 0 } })
+}
+
+@export("bs_stitch_render")
+pub fn render(session: u64, step: u32, mut out: [u8]) -> i32 {
+    // A closure passed to `with_box` may not write to the caller's buffer.
+    let s = std.hot.box_take<bloodsnap_core.ScrollSession>(session)
+    let done = bloodsnap_core.scroll_session_render(s, step, mut out)
+    std.hot.box_put(session, move s)
+    if done { 1 } else { 0 }
+}
+
+/// Roots every export for the Windows IR build, which starts from one entry. The
+/// Windows self-test also runs it to check the linked runtime.
+@export("bs_stitch_check")
+pub fn check() -> u8 {
+    // Rows of "text" that all differ, so there is exactly one way to align them.
+    let row = 160u64 * 4u64
+    let page = Vec.filled<u8>(240u64 * row, 250u8)
+    for y in 0u64..240u64 {
+        let line = y / 8u64
+        if y % 8u64 > 5u64 { continue }
+        for x in 0u64..160u64 {
+            if (x + line * line * 7u64 + y % 8u64 * 3u64) % (13u64 + line % 11u64) < 6u64 {
+                page[y * row + x * 4u64] = (30u64 + line * 6u64).to_u8()
+                page[y * row + x * 4u64 + 1u64] = 40u8
+            }
+        }
+    }
+    let s = create(0)
+    defer free(s)
+    if push(s, page[0u64..(160u64 * row)], 160, 160) != 160 { return 1u8 }
+    if push(s, page[(53u64 * row)..(213u64 * row)], 160, 160) != 53 || length(s) != 213 { return 2u8 }
+    let out = Vec.filled<u8>(213u64 * row, 0u8)
+    if render(s, 1, mut out) != 1 { return 3u8 }
+    for i in 0u64..out.len() { if out[i] != page[i] { return 4u8 } }
+    if can_undo(s) != 1 || undo(s) != 1 || length(s) != 160 { return 5u8 }
+    0u8
+}
+
+test "exported session stitches, renders and undoes" {
+    assert check() == 0u8
+}

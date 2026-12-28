@@ -41,11 +41,12 @@ PY
 cp win/BloodSnap.{rc,manifest} "$work/"
 (cd "$work" && "${prefix}windres" BloodSnap.rc -O coff -o resource.o)
 bash scripts/build-ink.sh windows-x64 "$work"
+bash scripts/build-stitch.sh "$work"
 exe="$work/$name/BloodSnap.exe"
 "${prefix}g++" -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -municode -mwindows -s \
     -Wl,--dynamicbase,--nxcompat,--high-entropy-va,--no-insert-timestamp \
-    win/main.cpp win/live.cpp win/editor.cpp win/ocr.cpp win/capture.cpp win/longshot.cpp win/recording.cpp win/history.cpp win/workspace.cpp win/collage.cpp win/settings.cpp win/translation.cpp win/service.cpp "$work/resource.o" "$work"/ink-*.o \
-    -limm32 -lwtsapi32 -lwinhttp -ladvapi32 -lgdiplus -lruntimeobject -ldwmapi -lgdi32 -lmsimg32 -lcomdlg32 -lcomctl32 -lole32 -loleacc -loleaut32 -luuid -lwinmm -lmfplat -lmfreadwrite -lmfuuid -o "$exe"
+    win/main.cpp win/live.cpp win/editor.cpp win/ocr.cpp win/capture.cpp win/longshot.cpp win/recording.cpp win/history.cpp win/workspace.cpp win/collage.cpp win/settings.cpp win/translation.cpp win/service.cpp "$work/resource.o" "$work"/ink-*.o "$work/stitch.o" \
+    -limm32 -lwtsapi32 -lwinhttp -ladvapi32 -lgdiplus -lruntimeobject -ldwmapi -lgdi32 -lmsimg32 -lcomdlg32 -lcomctl32 -lole32 -loleacc -loleaut32 -luuid -lwinmm -lmfplat -lmfreadwrite -lmfuuid -lsynchronization -o "$exe"
 "${prefix}objdump" -p "$exe" > "$work/pe.txt"
 python3 - "$work" "$name" <<'PY'
 import pathlib,re,sys,zipfile,hashlib

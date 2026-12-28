@@ -4,9 +4,10 @@ cd "$(dirname "$0")/.."
 if [[ $OSTYPE == msys* ]]; then : "${CXX:=g++}"; else : "${CXX:=x86_64-w64-mingw32-g++}"; fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-media.XXXXXX")
 trap 'rm -rf "$work"' EXIT
+bash scripts/build-stitch.sh "$work"
 "$CXX" -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
-  scripts/test-windows-media.cpp win/capture.cpp win/longshot.cpp win/recording.cpp \
-  -lgdiplus -lgdi32 -lole32 -lmfplat -lmfreadwrite -lmfuuid -o "$work/test.exe"
+  scripts/test-windows-media.cpp win/capture.cpp win/longshot.cpp win/recording.cpp "$work/stitch.o" \
+  -lgdiplus -lgdi32 -lole32 -lmfplat -lmfreadwrite -lmfuuid -lsynchronization -o "$work/test.exe"
 if [[ $OSTYPE == msys* ]]; then
     cd "$work"
     ./test.exe

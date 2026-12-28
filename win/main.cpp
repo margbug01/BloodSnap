@@ -8,6 +8,7 @@
 #include "tray_icon.h"
 #include "media.h"
 #include "image_clipboard.h"
+#include "../stitch/session.h"
 #include "../ui/annotation_geometry.h"
 #include <windowsx.h>
 #include <shellapi.h>
@@ -1451,7 +1452,7 @@ bool restoreImage(HBITMAP bitmap, bool asPin) { return asPin ? pin(bitmap) : cop
 static int selfTest() {
     const auto b = bs_annotation_rect(9, 2, 6, 10);
     const auto h = bs_annotation_arrow(0, 0, 40, 0, 4);
-    if (bs_annotation_check() || b.x != 6 || b.w != 3 || b.h != 8 || h.ax != 22 || h.by <= 0 ||
+    if (bs_annotation_check() || bs_stitch_check() || b.x != 6 || b.w != 3 || b.h != 8 || h.ax != 22 || h.by <= 0 ||
         bs_annotation_tool('D', 1) != BSInkHighlight) return 7;
     wchar_t dir[MAX_PATH], file[MAX_PATH];
     DWORD len = GetTempPathW(MAX_PATH, dir);
