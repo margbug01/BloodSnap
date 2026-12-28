@@ -3,12 +3,20 @@
 
 // Trim the transparent margins before centering the ink on the device pixel grid.
 static CGImageRef bloodsnap_ink_mask(NSString *name, CGFloat size, NSFontWeight weight, CGFloat scale) {
-    NSImage *symbol = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
-    NSImage *image = [symbol imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:weight]];
-    if ([name isEqual:@"bloodsnap.longshot"]) {
-        image = [NSImage imageWithSize:NSMakeSize(16,16) flipped:YES drawingHandler:^BOOL(NSRect rect) {
-            (void)rect;
+    NSImage *image;
+    // Keep the text tool as T even when SF Symbols localizes "character".
+    if ([name isEqual:@"bloodsnap.text"]) {
+        image = [NSImage imageWithSize:NSMakeSize(size*1.5,size*1.4) flipped:YES drawingHandler:^BOOL(__unused NSRect rect) {
+            [@"T" drawAtPoint:NSZeroPoint withAttributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:size*1.2 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName: NSColor.blackColor
+            }];
+            return YES;
+        }];
+    } else if ([name isEqual:@"bloodsnap.longshot"]) {
+        image = [NSImage imageWithSize:NSMakeSize(size,size) flipped:YES drawingHandler:^BOOL(NSRect rect) {
             CGContextRef c=NSGraphicsContext.currentContext.CGContext;
+            CGContextScaleCTM(c,NSWidth(rect)/16,NSHeight(rect)/16);
             CGContextSetStrokeColorWithColor(c,NSColor.blackColor.CGColor);
             CGContextSetLineWidth(c,1.62); CGContextSetLineCap(c,kCGLineCapRound); CGContextSetLineJoin(c,kCGLineJoinRound);
             CGContextMoveToPoint(c,1.9,8.6); CGContextAddLineToPoint(c,1.9,3.25);
@@ -20,6 +28,12 @@ static CGImageRef bloodsnap_ink_mask(NSString *name, CGFloat size, NSFontWeight 
             CGContextMoveToPoint(c,9.75,11.05); CGContextAddLineToPoint(c,5.05,5.55); CGContextStrokePath(c);
             return YES;
         }];
+    } else {
+        NSImage *symbol = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+        if (!symbol && [name isEqual:@"translate"]) {
+            symbol = [NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil];
+        }
+        image = [symbol imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:weight]];
     }
     NSInteger w = ceil(image.size.width * scale) + 8*scale, h = ceil(image.size.height * scale) + 8*scale;
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:4*w bitsPerPixel:32];

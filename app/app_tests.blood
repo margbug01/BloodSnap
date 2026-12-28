@@ -82,7 +82,14 @@ test "capture menu waits for a valid display and region before starting a live s
         dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_RECORD_MP4, 0i64, 0i64, 12i64, 55i64, display))
         assert !rt.recording_active
         dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_RECORD_GIF, 30i64, 80i64, 360i64, 240i64, display))
+        assert !rt.recording_active && rt.recording_display == 42u32
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_REC_CANCEL, 0i64, 0i64, 0i64, 0i64, []))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_REC_BEGIN, 30i64, 80i64, 15i64, 0i64, []))
+        assert !rt.recording_active && rt.recording_display == 0u32
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_MENU_RECORD_GIF, 30i64, 80i64, 360i64, 240i64, display))
+        dispatch_event(mut rt, move make_event(bloodsnap_mac.EVENT_REC_BEGIN, 40i64, 60i64, 15i64, 0i64, []))
         assert rt.recording_active && rt.recording_kind is .Gif
+        assert rt.recording_display == 0u32
     }
 }
 

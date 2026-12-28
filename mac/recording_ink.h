@@ -1,4 +1,5 @@
 #pragma once
+#import <AppKit/AppKit.h>
 #import "ui_language.h"
 
 typedef NS_ENUM(NSInteger, BloodSnapInkTool) {
@@ -6,7 +7,7 @@ typedef NS_ENUM(NSInteger, BloodSnapInkTool) {
 };
 
 @interface BloodSnapInkStroke : NSObject
-@property BloodSnapInkTool tool;
+@property(nonatomic) BloodSnapInkTool tool;
 @property NSPoint start, end;
 @property(nonatomic,strong) NSBezierPath *path;
 @property(nonatomic,copy) NSString *label;
@@ -71,30 +72,32 @@ typedef NS_ENUM(NSInteger, BloodSnapInkTool) {
 @property(nonatomic,strong) NSMutableArray<BloodSnapInkStroke *> *strokes;
 @property(nonatomic,strong) BloodSnapInkStroke *draft;
 @property(nonatomic,strong) NSTextField *text;
-@property(nonatomic,strong) NSButton *fade;
-@property(nonatomic,weak) NSPopUpButton *micPicker;
+@property BOOL fade;
+@property(nonatomic,copy) void (^changed)(void);
 @property(nonatomic,strong) NSTimer *animation;
-@property BloodSnapInkTool tool;
+@property(nonatomic) BloodSnapInkTool tool;
 @end
 
 @implementation BloodSnapRecordingInk
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
-- (void)choose:(NSPopUpButton *)sender {
-    _tool = sender.indexOfSelectedItem;
-    self.window.ignoresMouseEvents = _tool == InkOff;
+- (void)setTool:(BloodSnapInkTool)tool {
+    _draft = nil;
+    _tool = tool;
+    self.window.ignoresMouseEvents = tool == InkOff;
     self.needsDisplay = YES;
-    _text.hidden = _tool != InkText;
-    _micPicker.hidden = !_text.hidden;
-    if (!_text.hidden) [_text.window makeFirstResponder:_text];
+    _text.hidden = tool != InkText;
 }
 - (void)undo:(id)sender {
     (void)sender;
+    if (!_strokes.count) return;
     [_strokes removeLastObject];
+    if (_changed) _changed();
     self.needsDisplay = YES;
 }
 - (void)clear:(id)sender {
     (void)sender;
     [_strokes removeAllObjects];
+    if (_changed) _changed();
     _draft = nil;
     [_animation invalidate];
     _animation = nil;
@@ -132,13 +135,15 @@ typedef NS_ENUM(NSInteger, BloodSnapInkTool) {
     if (!_draft) return;
     [self mouseDragged:event];
     [_strokes addObject:_draft];
-    if (_fade.state == NSControlStateValueOn) {
+    if (_changed) _changed();
+    if (_fade) {
         _draft.fadeAt = CACurrentMediaTime() + 2.6;
         if (!_animation) {
             __weak BloodSnapRecordingInk *weak = self;
             _animation = [NSTimer timerWithTimeInterval:1.0/30 repeats:YES block:^(NSTimer *timer) {
                 BloodSnapRecordingInk *ink = weak;
                 BOOL pending = NO;
+                NSUInteger before = ink.strokes.count;
                 double now = CACurrentMediaTime();
                 for (NSInteger i = ink.strokes.count; i > 0; --i) {
                     double end = ink.strokes[i-1].fadeAt;
@@ -147,6 +152,7 @@ typedef NS_ENUM(NSInteger, BloodSnapInkTool) {
                     else pending = YES;
                     if (now >= end-0.5) ink.needsDisplay = YES;
                 }
+                if (before != ink.strokes.count && ink.changed) ink.changed();
                 if (!pending) { [timer invalidate]; ink.animation = nil; }
             }];
             [NSRunLoop.mainRunLoop addTimer:_animation forMode:NSRunLoopCommonModes];

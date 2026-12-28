@@ -31,6 +31,8 @@ extern "C" {
 #define BLOODSNAP_EVENT_REC_CANCEL          52u
 #define BLOODSNAP_EVENT_REC_TRIM_EXPORT     53u
 #define BLOODSNAP_EVENT_REC_TRIM_CLOSED     54u
+/* Global Quartz x/y, requested FPS and system sound for the prepared region. */
+#define BLOODSNAP_EVENT_REC_BEGIN           55u
 
 /* ---- LongShot SCStream Sampler, 60Hz Synthetic Scroll & Live Preview (mac_longshot.m) ---- */
 double bloodsnap_mac_longshot_window(uint32_t display, double x, double y, double w, double h,
@@ -148,8 +150,8 @@ int32_t bloodsnap_mac_rec_export_clip(
     int32_t to_gif
 );
 
-/* Recording HUD (click-through border, countdown, control bar, live ink) & Trim Window */
-int32_t bloodsnap_mac_rec_hud_show(double x, double y, double w, double h, uint32_t countdown_sec);
+/* Recording HUD (click-through border, ready controls, live ink) & Trim Window */
+int32_t bloodsnap_mac_rec_hud_show(double x, double y, double w, double h, uint32_t is_gif);
 void bloodsnap_mac_rec_hud_close(void);
 int32_t bloodsnap_mac_rec_trim_show(const uint8_t *media_path, uint64_t media_path_len);
 void bloodsnap_mac_rec_trim_close(void);

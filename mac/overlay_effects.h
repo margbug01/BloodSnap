@@ -6,7 +6,7 @@ void bloodsnap_detect_sensitive(CGImageRef crop, CGFloat scale, void (^completio
 
 typedef NS_ENUM(NSInteger, BloodSnapEffectKind) { BloodSnapEffectWatermark, BloodSnapEffectCorner, BloodSnapEffectBackdrop };
 typedef NS_ENUM(NSInteger, BloodSnapMarkStyle) { BloodSnapMarkOff, BloodSnapMarkCorner, BloodSnapMarkTiled };
-static const CGFloat kSideDiameter = 36, kSidePitch = 40;
+static const CGFloat kSideDiameter = 42, kSidePitch = 46;
 static NSRect bloodsnap_side_button(NSRect frame, NSInteger slot) {
     // Backdrop is always last. Pin editing omits window snapping.
     CGFloat y = slot==3 ? NSMaxY(frame)-kSideDiameter : NSMinY(frame)+slot*kSidePitch;

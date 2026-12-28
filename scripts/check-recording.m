@@ -5,8 +5,15 @@
 
 int32_t bloodsnap_mac_show_toast(const uint8_t *, uint64_t, const uint8_t *, uint64_t, uint32_t) { abort(); }
 static int trimClosed;
-int32_t bloodsnap_mac_event_push(uint32_t kind, int64_t, int64_t, int64_t, int64_t, uint64_t, uint64_t) {
-    assert(kind == BLOODSNAP_EVENT_REC_TRIM_CLOSED);
+static uint32_t hudEvent;
+static int64_t hudArgs[4];
+int32_t bloodsnap_mac_event_push(uint32_t kind, int64_t x, int64_t y, int64_t fps, int64_t sound, uint64_t, uint64_t) {
+    if (kind != BLOODSNAP_EVENT_REC_TRIM_CLOSED) {
+        assert(g_rec_hud && (kind==BLOODSNAP_EVENT_REC_BEGIN || kind==BLOODSNAP_EVENT_REC_PAUSE_TOGGLE ||
+                             kind==BLOODSNAP_EVENT_REC_STOP || kind==BLOODSNAP_EVENT_REC_CANCEL));
+        hudEvent=kind; hudArgs[0]=x; hudArgs[1]=y; hudArgs[2]=fps; hudArgs[3]=sound;
+        return BLOODSNAP_MAC_OK;
+    }
     trimClosed++;
     return BLOODSNAP_MAC_OK;
 }
@@ -189,11 +196,14 @@ static void checkInk(void) {
     }
 }
 
+#import "check-recording-hud.h"
+
 int main(void) {
     @autoreleasepool {
         checkSampler();
         checkLongshotExport();
         checkInk();
+        checkRecordingHUD();
         NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         NSFileManager *files = NSFileManager.defaultManager;
         assert([files createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:NULL]);

@@ -66,7 +66,7 @@
     bloodsnap_fx_bar_radius(c,self.bounds,dark,8);
     CGContextSetFillColorWithColor(c,[bloodsnap_fx_color(dark?0xffffff:0x141f33) colorWithAlphaComponent:(dark?26:28)/255.].CGColor);
     CGContextFillRect(c,CGRectMake(32.5,5,1,16));
-    NSArray *symbols=@[@"arrow.up.and.down.and.arrow.left.and.right",@"pencil.tip",@"text.viewfinder",@"character.bubble",@"doc.on.doc",@"square.and.arrow.down",@"xmark",@"cursorarrow.rays"];
+    NSArray *symbols=@[@"arrow.up.and.down.and.arrow.left.and.right",@"pencil.tip",@"text.viewfinder",@"translate",@"doc.on.doc",@"square.and.arrow.down",@"xmark",@"cursorarrow.rays"];
     for (NSInteger i=0;i<8;i++) {
         NSRect r=[self slot:i];
         if (_hover==i) bloodsnap_fx_round(c,r,5.5,[bloodsnap_fx_color(dark?0xffffff:0x0f1c38) colorWithAlphaComponent:(dark?23:17)/255.],0);

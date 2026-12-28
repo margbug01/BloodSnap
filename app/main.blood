@@ -44,6 +44,8 @@ priv struct AppRuntime {
     pub longshot_plan: bloodsnap_core.ScrollCapturePlan
     pub longshot_tick_ms: f64
     pub longshot_lost: bool
+    pub recording_display: u32
+    pub recording_bounds: bloodsnap_core.Rect
     pub recording_active: bool
     pub recording_kind: RecordOutputKind
     pub recording_out_path: str
@@ -71,6 +73,8 @@ priv fn runtime_new(home: str) -> AppRuntime {
         longshot_plan: bloodsnap_core.plan_scroll_capture(bloodsnap_core.rect(0.0,0.0,0.0,0.0), bloodsnap_core.rect(0.0,0.0,0.0,0.0), 1.0, .Vertical),
         longshot_tick_ms: 0.0,
         longshot_lost: false,
+        recording_display: 0u32,
+        recording_bounds: bloodsnap_core.rect(0.0, 0.0, 0.0, 0.0),
         recording_active: false,
         recording_kind: .Mp4,
         recording_out_path: "",
@@ -727,33 +731,31 @@ priv fn tick_longshot(mut rt: AppRuntime) needs { bloodsnap_mac.MacHost, std.sys
 
 priv fn start_recording(
     mut rt: AppRuntime,
-    kind: RecordOutputKind,
-    display_id: u32,
-    bounds: bloodsnap_core.Rect,
+    x: i64, y: i64, fps: i64, system_audio: bool,
 ) needs { bloodsnap_mac.MacHost, std.sys.Stdio } {
-    if !ensure_permission(rt, .ScreenRecording) {
+    if rt.recording_display == 0u32 || rt.recording_active { return }
+    let display_id = rt.recording_display
+    rt.recording_display = 0u32
+    let kind = rt.recording_kind
+    let bounds = bloodsnap_core.rect(x.to_f64(), y.to_f64(), rt.recording_bounds.w, rt.recording_bounds.h)
+    let capture_mic = kind is .Mp4 && bloodsnap_mac.MacHost.rec_mic_enabled()
+    if fps < 5i64 || fps > 120i64 || !ensure_permission(rt, .ScreenRecording)
+        || (capture_mic && !ensure_permission(rt, .Microphone)) {
+        bloodsnap_mac.MacHost.rec_hud_close()
         return
     }
-    let capture_mic = kind is .Mp4 && bloodsnap_mac.MacHost.rec_mic_enabled()
-    if capture_mic && !ensure_permission(rt, .Microphone) { return }
     let rec_dir = (try bloodsnap_mac.MacHost.rec_recovered_dir()).ok()
         ?? std.path.join(rt.home, ".cache/bloodsnap/recordings")
     // GIF sessions use a silent, seekable source until the user chooses a trim range.
     let prefix = if kind is .Gif { "BloodSnap-GIF" } else { "BloodSnap-Rec" }
     let out_path = std.path.join(rec_dir, "${prefix}-${rt.next_capture_seq}.mp4")
     rt.next_capture_seq += 1u64
-    try { bloodsnap_mac.MacHost.rec_hud_show(bounds, 0u32)? } catch {
-        err => {
-            log_mac_error("rec_hud_show", err)
-            return
-        }
-    }
     let opts = bloodsnap_mac.RecLiveOptions {
         display_id,
         bounds,
         is_gif: kind is .Gif,
-        fps: if kind is .Gif { 15u32 } else { 30u32 },
-        capture_sys_audio: kind is .Mp4,
+        fps: fps.to_u32(),
+        capture_sys_audio: kind is .Mp4 && system_audio,
         capture_mic,
         out_path: out_path.clone(),
     }
@@ -772,7 +774,6 @@ priv fn start_recording(
     }
     if started {
         rt.recording_active = true
-        rt.recording_kind = kind
         rt.recording_out_path = out_path
     }
 }
@@ -1094,9 +1095,17 @@ pub fn dispatch_event(
             if rt.longshot_active { return }
             rt.longshot_bounds = bounds
             start_longshot(mut rt, id.to_u32(), .Vertical)
-        } else if !rt.recording_active {
-            let kind: RecordOutputKind = if k == bloodsnap_mac.EVENT_MENU_RECORD_GIF { .Gif } else { .Mp4 }
-            start_recording(mut rt, kind, id.to_u32(), bounds)
+        } else if !rt.recording_active && rt.recording_display == 0u32 {
+            let gif = k == bloodsnap_mac.EVENT_MENU_RECORD_GIF
+            try { bloodsnap_mac.MacHost.rec_hud_show(bounds, gif)? } catch {
+                err => {
+                    log_mac_error("rec_hud_show", err)
+                    return
+                }
+            }
+            rt.recording_kind = if gif { .Gif } else { .Mp4 }
+            rt.recording_display = id.to_u32()
+            rt.recording_bounds = bounds
         }
         return
     }
@@ -1134,10 +1143,12 @@ pub fn dispatch_event(
     if k == bloodsnap_mac.EVENT_MENU_RECORD_MP4
         || (k == bloodsnap_mac.EVENT_HOTKEY && ev.param1 == HOTKEY_RECORD_MP4.to_i64())
     {
+        if rt.recording_active || rt.recording_display != 0u32 { return }
         start_area_capture(rt, bloodsnap_mac.EVENT_MENU_RECORD_MP4)
         return
     }
     if k == bloodsnap_mac.EVENT_MENU_RECORD_GIF {
+        if rt.recording_active || rt.recording_display != 0u32 { return }
         start_area_capture(rt, bloodsnap_mac.EVENT_MENU_RECORD_GIF)
         return
     }
@@ -1315,7 +1326,12 @@ pub fn dispatch_event(
     }
 
     // Recording HUD & Trim window events
+    if k == bloodsnap_mac.EVENT_REC_BEGIN {
+        start_recording(mut rt, ev.param1, ev.param2, ev.param3, ev.param4 != 0i64)
+        return
+    }
     if k == bloodsnap_mac.EVENT_REC_PAUSE_TOGGLE {
+        if !rt.recording_active { return }
         let _ = try bloodsnap_mac.MacHost.rec_pause_toggle()
         return
     }
@@ -1345,6 +1361,7 @@ pub fn dispatch_event(
         return
     }
     if k == bloodsnap_mac.EVENT_REC_CANCEL {
+        rt.recording_display = 0u32
         bloodsnap_mac.MacHost.rec_hud_close()
         rt.recording_active = false
         bloodsnap_mac.MacHost.rec_cancel_live()

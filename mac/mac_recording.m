@@ -2,7 +2,7 @@
  * - SCStream + AVAssetWriter zero-copy H.264/AAC (60_000 timescale) + AVCaptureSession mic
  * - Seekable video source, streaming GIF export and deterministic SparseGIF encoder
  * - AVMutableComposition / AVMutableVideoComposition / AVAssetExportSession trim/crop/speed/MP4->GIF
- * - Click-through recording border HUD, countdown, control bar, RecordingTrimWindow (AVPlayerLayer)
+ * - Click-through recording border HUD, ready state, control bar, RecordingTrimWindow (AVPlayerLayer)
  * - Crash-recovery directory helper (`~/Library/Application Support/BloodSnap/Recovered Recordings`)
  */
 #include "bridge.h"
@@ -745,7 +745,7 @@ void bloodsnap_mac_rec_recover(void) {
 
 
 static NSArray<SCWindow *> *rec_excluded_windows(NSArray<SCWindow *> *windows);
-static void rec_hud_started(BOOL mic);
+static void rec_hud_started(void);
 static void rec_hud_paused(BOOL paused);
 
 @interface BloodSnapLiveRecorder : NSObject <SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate> {
@@ -753,6 +753,7 @@ static void rec_hud_paused(BOOL paused);
     pthread_mutex_t _mu;
     bool _isGif;
     bool _paused;
+    bool _micMuted, _systemMuted;
     bool _stopped;
     uint32_t _fps;
     uint32_t _frameCount;
@@ -833,7 +834,23 @@ static void rec_hud_paused(BOOL paused);
     timing.presentationTimeStamp = CMTimeMakeWithSeconds(MAX(start, *end), 60000);
     timing.decodeTimeStamp = kCMTimeInvalid;
     CMSampleBufferRef adjusted = NULL;
-    if (CMSampleBufferCreateCopyWithNewTiming(NULL, sample, 1, &timing, &adjusted) == noErr) {
+    // Feed silence on the same timeline while muted. A missing run of samples
+    // can otherwise shift an AAC track relative to the video on export.
+    if (mic ? _micMuted : _systemMuted) {
+        CMAudioFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+        const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format);
+        if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM) return;
+        size_t bytes = CMSampleBufferGetTotalSampleSize(sample);
+        CMBlockBufferRef silence = NULL;
+        if (!bytes || CMBlockBufferCreateWithMemoryBlock(NULL,NULL,bytes,NULL,NULL,0,bytes,0,&silence) != noErr) return;
+        if (CMBlockBufferFillDataBytes(0,silence,0,bytes) == noErr) {
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(NULL,silence,format,CMSampleBufferGetNumSamples(sample),timing.presentationTimeStamp,NULL,&adjusted);
+        }
+        CFRelease(silence);
+    } else {
+        CMSampleBufferCreateCopyWithNewTiming(NULL,sample,1,&timing,&adjusted);
+    }
+    if (adjusted) {
         if ([input appendSampleBuffer:adjusted]) {
             double duration = CMTimeGetSeconds(CMSampleBufferGetDuration(sample));
             *end = CMTimeGetSeconds(timing.presentationTimeStamp) + (isfinite(duration) ? duration : 0);
@@ -907,10 +924,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 static BloodSnapLiveRecorder *g_recorder = nil;
 static BOOL rec_is_active(NSString *path) { return [path isEqual:g_recorder.outputPath]; }
 
-int32_t bloodsnap_mac_rec_mic_enabled(void) {
-    return [NSUserDefaults.standardUserDefaults boolForKey:@"BloodSnap.mic"];
-}
-
 void bloodsnap_mac_rec_cancel_live(void) {
     BloodSnapLiveRecorder *rec = g_recorder;
     g_recorder = nil;
@@ -975,7 +988,7 @@ int32_t bloodsnap_mac_rec_start_live(
         NSString *path = rec_copy_utf8(out_path, out_path_len);
         if (g_recorder || !path || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w < 32.0 || h < 32.0) return BLOODSNAP_MAC_ERR_INVALID_ARG;
         if (is_gif) capture_mic = capture_sys_audio = 0;
-        capture_sys_audio = capture_sys_audio && [NSUserDefaults.standardUserDefaults boolForKey:@"BloodSnap.systemAudio"];
+        // System sound is chosen per session in the ready toolbar.
         if (rec_low_space(path)) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 rec_notice(bloodsnap_ui(@"磁盘空间不足，请至少腾出 128 MB", @"磁碟空間不足，請至少騰出 128 MB", @"Low disk space. Free at least 128 MB before recording."));
@@ -1081,7 +1094,7 @@ int32_t bloodsnap_mac_rec_start_live(
             bloodsnap_mac_rec_cancel_live();
             return BLOODSNAP_MAC_ERR_FAILED;
         }
-        rec_hud_started(capture_mic != 0);
+        rec_hud_started();
         return BLOODSNAP_MAC_OK;
     }
 }
@@ -1162,253 +1175,7 @@ int32_t bloodsnap_mac_rec_stop_live(
 
 /* ---- Click-Through Recording Frame HUD & Trim Preview Window (AVPlayerLayer) ---- */
 
-@interface BloodSnapRecBorderView : NSView
-@end
-
-@implementation BloodSnapRecBorderView
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    [[NSColor clearColor] setFill];
-    NSRectFill(self.bounds);
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 2.0, 2.0) xRadius:4.0 yRadius:4.0];
-    p.lineWidth = 3.0;
-    [[NSColor systemRedColor] setStroke];
-    [p stroke];
-}
-@end
-
-#import "recording_ink.h"
-
-@interface BloodSnapRecHudController : NSObject
-@property (nonatomic, strong) NSWindow *inkWin;
-@property (nonatomic, strong) BloodSnapRecordingInk *ink;
-@property (nonatomic, strong) NSPopUpButton *micPicker;
-@property (nonatomic, strong) NSButton *pause;
-@property (nonatomic, strong) NSTimer *clock;
-@property (nonatomic, strong) NSWindow *borderWin;
-@property (nonatomic, strong) NSPanel *barPanel;
-@property (nonatomic, strong) NSTextField *timerLabel;
-@end
-
-@implementation BloodSnapRecHudController
-- (void)selectMic:(NSPopUpButton *)picker {
-    AVCaptureSession *session = g_recorder.micSession;
-    AVCaptureDeviceInput *previous = (id)session.inputs.firstObject;
-    AVCaptureDevice *device = [AVCaptureDevice deviceWithUniqueID:picker.selectedItem.representedObject];
-    AVCaptureDeviceInput *next = device ? [AVCaptureDeviceInput deviceInputWithDevice:device error:NULL] : nil;
-    [session beginConfiguration];
-    if (previous) [session removeInput:previous];
-    BOOL ok = next && [session canAddInput:next];
-    if (ok) [session addInput:next];
-    else if (previous && [session canAddInput:previous]) [session addInput:previous];
-    [session commitConfiguration];
-    if (!ok) {
-        [picker selectItemAtIndex:[picker indexOfItemWithRepresentedObject:previous.device.uniqueID]];
-        rec_notice(bloodsnap_ui(@"无法切换麦克风", @"無法切換麥克風", @"Cannot switch microphones"));
-    }
-}
-- (void)onPause:(id)sender { (void)sender; bloodsnap_mac_event_push(BLOODSNAP_EVENT_REC_PAUSE_TOGGLE, 0, 0, 0, 0, 0, 0); }
-- (void)onStop:(id)sender  { (void)sender; bloodsnap_mac_event_push(BLOODSNAP_EVENT_REC_STOP, 0, 0, 0, 0, 0, 0); }
-- (void)onCancel:(id)sender { (void)sender; bloodsnap_mac_event_push(BLOODSNAP_EVENT_REC_CANCEL, 0, 0, 0, 0, 0, 0); }
-@end
-
-static BloodSnapRecHudController *g_rec_hud = nil;
-
-static NSArray<SCWindow *> *rec_excluded_windows(NSArray<SCWindow *> *windows) {
-    if (!g_rec_hud) return @[];
-    NSMutableArray *excluded = [NSMutableArray array];
-    for (SCWindow *window in windows) {
-        if (window.windowID == g_rec_hud.barPanel.windowNumber || window.windowID == g_rec_hud.borderWin.windowNumber)
-            [excluded addObject:window];
-    }
-    return excluded.count == 2 ? excluded : nil;
-}
-
-static void rec_hud_started(BOOL mic) {
-    if (!g_rec_hud) return;
-    if (g_recorder.sysAudioInput) g_rec_hud.barPanel.title = bloodsnap_ui(@"录屏 · 系统声音", @"錄影 · 系統聲音", @"Recording · System audio");
-    if (mic) {
-        NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(298,6,176,26) pullsDown:NO];
-        picker.accessibilityLabel = bloodsnap_ui(@"麦克风", @"麥克風", @"Microphone");
-        picker.target = g_rec_hud;
-        picker.action = @selector(selectMic:);
-        AVCaptureDeviceInput *current = (id)g_recorder.micSession.inputs.firstObject;
-        AVCaptureDeviceDiscoverySession *devices = [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal] mediaType:AVMediaTypeAudio position:AVCaptureDevicePositionUnspecified];
-        for (AVCaptureDevice *device in devices.devices) {
-            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:device.localizedName action:nil keyEquivalent:@""];
-            item.image = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:picker.accessibilityLabel];
-            item.representedObject = device.uniqueID;
-            [picker.menu addItem:item];
-        }
-        [picker selectItemAtIndex:[picker indexOfItemWithRepresentedObject:current.device.uniqueID]];
-        g_rec_hud.micPicker = picker;
-        g_rec_hud.ink.micPicker = picker;
-        [g_rec_hud.barPanel.contentView addSubview:picker positioned:NSWindowBelow relativeTo:g_rec_hud.ink.text];
-    }
-    __block double nextCheck = 0;
-    g_rec_hud.clock = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
-        BloodSnapLiveRecorder *rec = g_recorder;
-        if (!rec) { [timer invalidate]; return; }
-        pthread_mutex_lock(&rec->_mu);
-        int seconds = rec->_startTime ? (int)((rec->_paused ? rec->_pauseTime : CACurrentMediaTime()) - rec->_startTime) : 0;
-        pthread_mutex_unlock(&rec->_mu);
-        g_rec_hud.timerLabel.stringValue = [NSString stringWithFormat:@"%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60];
-        if (CACurrentMediaTime() < nextCheck) return;
-        nextCheck = CACurrentMediaTime() + 2;
-        if (rec_low_space(rec.outputPath)) [rec requestStop:bloodsnap_ui(@"磁盘空间不足，已停止录屏并尝试保存", @"磁碟空間不足，已停止錄影並嘗試儲存", @"Low disk space. Stopping and saving recording.")];
-        else if (rec.writer.status == AVAssetWriterStatusFailed) [rec requestStop:bloodsnap_ui(@"无法继续写入录屏", @"無法繼續寫入錄影", @"Recording could not be written")];
-        else if (rec.micSession && (!rec.micSession.running || ![(AVCaptureDeviceInput *)rec.micSession.inputs.firstObject device].connected))
-            [rec requestStop:bloodsnap_ui(@"麦克风已断开，正在保存录屏", @"麥克風已斷開，正在儲存錄影", @"Microphone disconnected. Saving recording.")];
-    }];
-}
-
-static void rec_hud_paused(BOOL paused) {
-    g_rec_hud.pause.title = paused ? bloodsnap_ui(@"继续", @"繼續", @"Resume") : bloodsnap_ui(@"暂停", @"暫停", @"Pause");
-    g_rec_hud.pause.image = [NSImage imageWithSystemSymbolName:paused ? @"play.fill" : @"pause.fill" accessibilityDescription:nil];
-    g_rec_hud.timerLabel.textColor = paused ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
-}
-
-int32_t bloodsnap_mac_rec_hud_show(double x, double y, double w, double h, uint32_t countdown_sec) {
-    @autoreleasepool {
-        if (NSApp == nil) return BLOODSNAP_MAC_ERR_NO_APP;
-        bloodsnap_mac_rec_hud_close();
-
-        CGFloat screenH = CGRectGetHeight(CGDisplayBounds(CGMainDisplayID()));
-        CGFloat cocoaY = screenH - (CGFloat)(y + h);
-
-        BloodSnapRecHudController *ctrl = [[BloodSnapRecHudController alloc] init];
-        NSWindow *border = [[NSWindow alloc] initWithContentRect:NSMakeRect((CGFloat)x - 3.0, cocoaY - 3.0, (CGFloat)w + 6.0, (CGFloat)h + 6.0)
-                                                       styleMask:NSWindowStyleMaskBorderless
-                                                         backing:NSBackingStoreBuffered
-                                                           defer:NO];
-        border.opaque = NO;
-        border.releasedWhenClosed = NO;
-        border.backgroundColor = [NSColor clearColor];
-        border.ignoresMouseEvents = YES;
-        border.level = NSFloatingWindowLevel;
-        border.contentView = [[BloodSnapRecBorderView alloc] initWithFrame:NSMakeRect(0, 0, (CGFloat)w + 6.0, (CGFloat)h + 6.0)];
-
-        NSWindow *inkWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(x, cocoaY, w, h)
-            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-        inkWin.opaque = NO;
-        inkWin.backgroundColor = NSColor.clearColor;
-        inkWin.hasShadow = NO;
-        inkWin.ignoresMouseEvents = YES;
-        inkWin.releasedWhenClosed = NO;
-        inkWin.level = NSFloatingWindowLevel;
-        ctrl.inkWin = inkWin;
-        ctrl.ink = [[BloodSnapRecordingInk alloc] initWithFrame:NSMakeRect(0,0,w,h)];
-        inkWin.contentView = ctrl.ink;
-        NSPanel *bar = [[NSPanel alloc] initWithContentRect:NSMakeRect(x, cocoaY - 106, 484, 74)
-                                                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskNonactivatingPanel)
-                                                    backing:NSBackingStoreBuffered
-                                                      defer:NO];
-        bar.title = bloodsnap_ui(@"正在录屏", @"正在錄影", @"Recording");
-        bar.level = NSFloatingWindowLevel + 1;
-        bar.hidesOnDeactivate = NO;
-        bar.releasedWhenClosed = NO;
-        for (NSWindow *win in @[bar, border, inkWin]) win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-        for (NSScreen *s in NSScreen.screens) {
-            if (!NSPointInRect(NSMakePoint(x + w/2, cocoaY + h/2), s.frame)) continue;
-            NSRect frame = bar.frame, visible = s.visibleFrame;
-            if (NSMinY(frame) < NSMinY(visible)) frame.origin.y = cocoaY + h + 6;
-            frame.origin.y = MIN(NSMaxY(visible)-frame.size.height, MAX(NSMinY(visible), frame.origin.y));
-            frame.origin.x = MIN(NSMaxX(visible)-frame.size.width, MAX(NSMinX(visible), frame.origin.x));
-            [bar setFrame:frame display:NO];
-            break;
-        }
-        bar.floatingPanel = YES;
-
-        NSView *cv = bar.contentView;
-        NSTextField *lbl = [NSTextField labelWithString:(countdown_sec > 0u ? [NSString stringWithFormat:@"%us", countdown_sec] : @"REC")];
-        lbl.frame = NSMakeRect(10, 9, 72, 20);
-        lbl.textColor = [NSColor systemRedColor];
-        lbl.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightBold];
-        [cv addSubview:lbl];
-
-        NSButton *pauseBtn = [[NSButton alloc] initWithFrame:NSMakeRect(82, 6, 90, 26)];
-        ctrl.pause = pauseBtn;
-        pauseBtn.title = bloodsnap_ui(@"暂停", @"暫停", @"Pause");
-        pauseBtn.bezelStyle = NSBezelStyleRounded;
-        pauseBtn.target = ctrl;
-        pauseBtn.action = @selector(onPause:);
-        [cv addSubview:pauseBtn];
-
-        NSButton *stopBtn = [[NSButton alloc] initWithFrame:NSMakeRect(174, 6, 76, 26)];
-        stopBtn.title = bloodsnap_ui(@"完成", @"完成", @"Finish");
-        stopBtn.bezelStyle = NSBezelStyleRounded;
-        stopBtn.target = ctrl;
-        stopBtn.action = @selector(onStop:);
-        [cv addSubview:stopBtn];
-
-        NSButton *cancelBtn = [[NSButton alloc] initWithFrame:NSMakeRect(252, 6, 42, 26)];
-        cancelBtn.title = bloodsnap_ui(@"取消", @"取消", @"Cancel");
-        cancelBtn.bezelStyle = NSBezelStyleRounded;
-        cancelBtn.target = ctrl;
-        cancelBtn.action = @selector(onCancel:);
-        pauseBtn.image = [NSImage imageWithSystemSymbolName:@"pause.fill" accessibilityDescription:nil];
-        stopBtn.image = [NSImage imageWithSystemSymbolName:@"stop.fill" accessibilityDescription:nil];
-        pauseBtn.imagePosition = stopBtn.imagePosition = NSImageLeading;
-        stopBtn.bezelColor = NSColor.systemBlueColor;
-        cancelBtn.image = [NSImage imageWithSystemSymbolName:@"trash" accessibilityDescription:cancelBtn.title];
-        cancelBtn.imagePosition = NSImageOnly;
-        cancelBtn.toolTip = cancelBtn.title;
-        [cv addSubview:cancelBtn];
-
-        NSPopUpButton *tools = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(8,40,138,28) pullsDown:NO];
-        [tools addItemsWithTitles:@[bloodsnap_ui(@"操作屏幕",@"操作螢幕",@"Interact"), bloodsnap_ui(@"画笔",@"畫筆",@"Pen"),
-            bloodsnap_ui(@"荧光笔",@"螢光筆",@"Highlighter"), bloodsnap_ui(@"箭头",@"箭頭",@"Arrow"),
-            bloodsnap_ui(@"矩形",@"矩形",@"Rectangle"), bloodsnap_ui(@"椭圆",@"橢圓",@"Ellipse"),
-            bloodsnap_ui(@"序号",@"序號",@"Step"), bloodsnap_ui(@"文字",@"文字",@"Text"), bloodsnap_ui(@"聚光灯",@"聚光燈",@"Spotlight")]];
-        NSArray *symbols = @[@"cursorarrow", @"pencil", @"highlighter", @"arrow.up.right", @"rectangle", @"oval", @"1.circle", @"textformat", @"flashlight.on.fill"];
-        for (NSInteger i = 0; i < tools.numberOfItems; i++)
-            [tools itemAtIndex:i].image = [NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:nil];
-        tools.target = ctrl.ink;
-        tools.action = @selector(choose:);
-        [cv addSubview:tools];
-        ctrl.ink.fade = [NSButton checkboxWithTitle:bloodsnap_ui(@"渐隐 2.6 秒", @"漸隱 2.6 秒", @"Fade 2.6 s") target:nil action:nil];
-        ctrl.ink.fade.frame = NSMakeRect(152,42,118,24);
-        [cv addSubview:ctrl.ink.fade];
-        NSButton *undo = [NSButton buttonWithTitle:bloodsnap_ui(@"撤销", @"復原", @"Undo") target:ctrl.ink action:@selector(undo:)];
-        undo.frame = NSMakeRect(272,40,94,26);
-        [cv addSubview:undo];
-        NSButton *clear = [NSButton buttonWithTitle:bloodsnap_ui(@"清空", @"清空", @"Clear") target:ctrl.ink action:@selector(clear:)];
-        clear.frame = NSMakeRect(370,40,104,26);
-        undo.image = [NSImage imageWithSystemSymbolName:@"arrow.uturn.backward" accessibilityDescription:nil];
-        clear.image = [NSImage imageWithSystemSymbolName:@"eraser" accessibilityDescription:nil];
-        undo.imagePosition = clear.imagePosition = NSImageLeading;
-        [cv addSubview:clear];
-        ctrl.ink.text = [NSTextField textFieldWithString:@""];
-        ctrl.ink.text.placeholderString = bloodsnap_ui(@"输入文字再点击画面", @"輸入文字再點擊畫面", @"Type, then click video");
-        ctrl.ink.text.frame = NSMakeRect(298,8,176,24);
-        ctrl.ink.text.hidden = YES;
-        [cv addSubview:ctrl.ink.text];
-        ctrl.borderWin = border;
-        ctrl.barPanel = bar;
-        ctrl.timerLabel = lbl;
-        g_rec_hud = ctrl;
-        [border orderFrontRegardless];
-        [inkWin orderFrontRegardless];
-        [bar orderFrontRegardless];
-        return BLOODSNAP_MAC_OK;
-    }
-}
-
-void bloodsnap_mac_rec_hud_close(void) {
-    @autoreleasepool {
-        BloodSnapRecHudController *ctrl = g_rec_hud;
-        g_rec_hud = nil;
-        if (ctrl != nil) {
-            [ctrl.clock invalidate];
-            [ctrl.ink clear:nil];
-            [ctrl.inkWin close];
-            [ctrl.borderWin orderOut:nil];
-            [ctrl.borderWin close];
-            [ctrl.barPanel orderOut:nil];
-            [ctrl.barPanel close];
-        }
-    }
-}
+#import "recording_hud.h"
 
 @interface BloodSnapTrimWindowController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;

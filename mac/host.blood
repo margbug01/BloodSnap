@@ -62,6 +62,7 @@ pub const EVENT_REC_PAUSE_TOGGLE: u32 = 51u32
 pub const EVENT_REC_CANCEL: u32 = 52u32
 pub const EVENT_REC_TRIM_EXPORT: u32 = 53u32
 pub const EVENT_REC_TRIM_CLOSED: u32 = 54u32
+pub const EVENT_REC_BEGIN: u32 = 55u32
 pub const EVENT_SSE_CHUNK: u32 = 60u32
 pub const EVENT_SSE_DONE: u32 = 61u32
 pub const EVENT_SSE_ERROR: u32 = 62u32
@@ -483,7 +484,7 @@ pub extern service MacSys {
         crop_h: i32,
         to_gif: i32,
     ) -> i32 = "bloodsnap_mac_rec_export_clip"
-    fn rec_hud_show(x: f64, y: f64, w: f64, h: f64, countdown_sec: u32) -> i32 = "bloodsnap_mac_rec_hud_show"
+    fn rec_hud_show(x: f64, y: f64, w: f64, h: f64, is_gif: u32) -> i32 = "bloodsnap_mac_rec_hud_show"
     fn rec_hud_close() = "bloodsnap_mac_rec_hud_close"
     fn rec_trim_show(media_path: [u8]) -> i32 = "bloodsnap_mac_rec_trim_show"
     fn rec_trim_close() = "bloodsnap_mac_rec_trim_close"
@@ -632,7 +633,7 @@ pub service MacHost {
     fn rec_encode_mp4_frames(frames_rgba: [u8], width: u32, height: u32, frame_count: u32, fps: u32, out_path: str) fails { MacError }
     fn rec_encode_sparse_gif(frames_rgba: [u8], width: u32, height: u32, frame_count: u32, delay_cs: u32) -> Vec<u8> fails { MacError }
     fn rec_export_clip(spec: RecExportSpec) fails { MacError }
-    fn rec_hud_show(bounds: bloodsnap_core.Rect, countdown_sec: u32) fails { MacError }
+    fn rec_hud_show(bounds: bloodsnap_core.Rect, is_gif: bool) fails { MacError }
     fn rec_hud_close()
     fn rec_trim_show(media_path: str) fails { MacError }
     fn rec_trim_close()
@@ -1479,9 +1480,9 @@ pub layer MacHost.Live: MacHost needs { MacSys } {
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
-    fn rec_hud_show(bounds: bloodsnap_core.Rect, countdown_sec: u32) fails { MacError } {
+    fn rec_hud_show(bounds: bloodsnap_core.Rect, is_gif: bool) fails { MacError } {
         if !(std.os.target() is .MacOs) { fail .Unsupported }
-        let rc = MacSys.rec_hud_show(bounds.x, bounds.y, bounds.w, bounds.h, countdown_sec)
+        let rc = MacSys.rec_hud_show(bounds.x, bounds.y, bounds.w, bounds.h, if is_gif { 1u32 } else { 0u32 })
         if rc != MAC_OK { fail status_to_error(rc) }
     }
 
@@ -1949,7 +1950,7 @@ pub layer MacHost.Stub: MacHost {
     fn rec_encode_mp4_frames(_frames_rgba: [u8], _width: u32, _height: u32, _frame_count: u32, _fps: u32, _out_path: str) fails { MacError } {}
     fn rec_encode_sparse_gif(_frames_rgba: [u8], _width: u32, _height: u32, _frame_count: u32, _delay_cs: u32) -> Vec<u8> fails { MacError } { [] }
     fn rec_export_clip(_spec: RecExportSpec) fails { MacError } {}
-    fn rec_hud_show(_bounds: bloodsnap_core.Rect, _countdown_sec: u32) fails { MacError } {}
+    fn rec_hud_show(_bounds: bloodsnap_core.Rect, _is_gif: bool) fails { MacError } {}
     fn rec_hud_close() {}
     fn rec_trim_show(_media_path: str) fails { MacError } {}
     fn rec_trim_close() {}

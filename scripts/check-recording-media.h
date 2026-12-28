@@ -178,7 +178,13 @@ static void checkSyntheticSession(NSString *dir, BOOL longRun) {
         assert(!CMSampleBufferCreateReadyWithImageBuffer(NULL,pb,desc,&timing,&sample));
         [rec stream:(id)NSNull.null didOutputSampleBuffer:sample ofType:SCStreamOutputTypeScreen];
         CFRelease(sample); CFRelease(desc); CVPixelBufferRelease(pb);
-        if (!longRun) sendSilentAudio(now);
+        if (!longRun) {
+            rec->_micMuted = i>=120 && i<180;
+            rec->_systemMuted = i>=210 && i<270;
+            sendSilentAudio(now);
+            if (i==150) assert(rec->_micEnd>4.99);
+            if (i==240) assert(rec->_systemEnd>7.99);
+        }
         if (i == 360 && !longRun) assert([NSFileManager.defaultManager copyItemAtPath:path toPath:snapshot error:NULL]);
         if (i == 1800) warm = recordingFootprint();
         if (i == count/2) half = recordingFootprint();
