@@ -8,7 +8,7 @@ command -v clang >/dev/null || { echo 'missing clang for icon generation' >&2; e
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodsnap-win.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 prefix=x86_64-w64-mingw32
-name=BloodSnap-0.1.0-windows-x64-preview
+name=BloodSnap-0.1.1-windows-x64-preview
 mkdir -p dist "$work/$name"
 bash scripts/generate-icon.sh --windows "$work"
 python3 - "$work" <<'PY'

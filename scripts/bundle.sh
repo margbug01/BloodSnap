@@ -22,7 +22,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 ARCH="${1:-$(uname -m)}"
 OPT_LEVEL="${BLOODSNAP_OPT:-s}"
 LTO_MODE="${BLOODSNAP_LTO:-thin}"
-VERSION="0.1.0"
+VERSION="0.1.1"
 APP_NAME="BloodSnap"
 APP_DIR="$ROOT/dist/$APP_NAME.app"
 BIN_PATH="$APP_DIR/Contents/MacOS/$APP_NAME"
@@ -112,7 +112,7 @@ cat > "$PLIST_PATH" <<EOF
         </dict>
     </array>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.4</string>
     <key>LSUIElement</key>
