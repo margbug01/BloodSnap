@@ -1181,7 +1181,7 @@ static int32_t bloodsnap_show_toast_on_main(NSString *title, NSString *body, uin
 
     uint32_t clamped = (duration_ms == 0u) ? 1800u : duration_ms;
     if (clamped < 300u) clamped = 300u;
-    if (clamped > 15000u) clamped = 15000u;
+    if (clamped > 120000u) clamped = 120000u;
 
     dispatch_time_t fadeAt = dispatch_time(DISPATCH_TIME_NOW, (int64_t)clamped * (int64_t)NSEC_PER_MSEC);
     dispatch_after(fadeAt, dispatch_get_main_queue(), ^{

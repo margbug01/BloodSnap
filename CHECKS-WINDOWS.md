@@ -9,7 +9,7 @@
 - `BloodSnap.exe --debug-render` 在当前目录新建 `BloodSnap-previews`，输出快捷操作及冲突示例、六个设置页、标注示例、截图栏、选区侧栏、窗口识别、自绘卡片与放大镜、录屏准备与录制/暂停/放弃确认、GIF、纵横长图预览和翻译工作区在 96、120、144、192 DPI 下的 PNG。若目录已存在则退出，不覆盖。`scripts/check-windows-ui.py` 在临时目录验证 84 张图的尺寸、渲染内容和按钮边界，无需采集桌面。
 - `scripts/check-windows-capture.sh` 对纵横拼接的正文逐像素比对，覆盖固定侧栏、吸顶栏和底栏、轻微色差、局部动画、重复帧、失配恢复与撤销。还会生成 MP4 和 GIF，检查帧方向、颜色变化与合成 AAC 音轨。
 - `scripts/build-stitch.sh` 把 `core/` 的长图拼接编成一个 MinGW 目标文件，只导出 `bs_stitch_*`，并核对导出名与 `stitch/session.h` 一致。macOS 上用 `blood test` 跑同一份代码。
-- `scripts/test-windows-service.cpp` 不带参数运行时读取真实的 GitHub 发布页并输出最新版本号。检查更新在后台会话中验证过有新版、已是最新和连不上服务器三种结果。
+- `scripts/test-windows-update.cpp` 核对版本比较和 SHA-256 清单，带参数运行时读取真实的 GitHub 发布页。
 - `scripts/test-windows-collage.cpp` 打开真实拼图窗口，点击布局、背景和导出按钮，核对四种布局的尺寸与像素、透明背景的 Alpha 通道，以及超限时等比缩小。排版计算来自 `core/`，与 macOS 相同。导入的图片自带的透明部分仍按白色处理。
 - `scripts/test-windows-clipboard.cpp` 在专用窗口站和桌面中模拟剪贴板短暂占用，读回 DIB 像素、系统转换的位图和带透明度的 PNG。无法创建独立窗口站时跳过，不打开用户剪贴板。编辑器回归还验证复制失败后保留选区和标注、按回车可重试。
 - `scripts/test-windows-shortcuts.cpp` 使用原生录入窗口和模拟注册表及热键注册，检查旧设置、主键修改、清除、恢复默认、冲突、取消、仅收到抬起消息的 PrtSc、Shift+A、VK_PROCESSKEY 扫描码恢复和保存失败回滚。

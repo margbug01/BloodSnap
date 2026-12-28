@@ -9,6 +9,7 @@
 #include "tray_icon.h"
 #include "media.h"
 #include "image_clipboard.h"
+#include "updater.h"
 #include "version.h"
 #include "../stitch/session.h"
 #include "../ui/annotation_geometry.h"
@@ -888,37 +889,28 @@ void previewCopy(HBITMAP image, const std::wstring& message) {
 }
 
 bool checkingUpdate = false;
+bool restartUpdated = false;
 
 void checkUpdate() {
     if (checkingUpdate) return;
     checkingUpdate = true;
+    std::thread([window = home] {
+        auto report = [window](Update found) {
+            auto message = std::make_unique<Update>(std::move(found));
+            if (PostMessageW(window, updateMessage, 0, reinterpret_cast<LPARAM>(message.get()))) message.release();
+        };
+        const auto found = findUpdate();
+        report(found);
+        if (found.state == Update::Downloading) report(downloadUpdate(found.version));
+    }).detach();
     previewCopy(nullptr, ::ui(L"正在检查更新…", L"正在檢查更新…", L"Checking for updates…"));
     // Stay until the result replaces it. A failed lookup can take a while.
     if (thumbnail) SetTimer(thumbnail, 1, 60000, nullptr);
-    std::thread([window = home] {
-        auto latest = std::make_unique<std::wstring>(latestVersion());
-        if (PostMessageW(window, updateMessage, 0, reinterpret_cast<LPARAM>(latest.get()))) latest.release();
-    }).detach();
 }
 
-void showUpdate(const std::wstring& latest) {
-    // A capture started meanwhile must not contain this window.
-    if (phase != Phase::Ready) return;
-    if (latest.empty()) {
-        previewCopy(nullptr, ::ui(L"检查更新失败，请检查网络后重试", L"檢查更新失敗，請檢查網路後重試", L"Could not check for updates"));
-        return;
-    }
-    if (!newerVersion(latest, BLOODSNAP_VERSION)) {
-        previewCopy(nullptr, std::wstring(::ui(L"已是最新版本 ", L"已是最新版本 ", L"Up to date · ")) + BLOODSNAP_VERSION);
-        return;
-    }
+bool askUpdate(const std::wstring& title, const wchar_t* text, const wchar_t* accept) {
     if (thumbnail) DestroyWindow(thumbnail);
-    const auto title = ::ui(L"发现新版本 ", L"發現新版本 ", L"Update available · ") + latest;
-    const auto text = ::ui(L"当前版本是 ", L"目前版本是 ", L"You have ") + std::wstring(BLOODSNAP_VERSION) +
-        ::ui(L"。下载后退出 BloodSnap，用新文件替换旧文件即可，设置会保留。", L"。下載後結束 BloodSnap，用新檔案取代舊檔案即可，設定會保留。",
-             L". Download it, quit BloodSnap and replace the old files. Your settings stay.");
-    const TASKDIALOG_BUTTON buttons[] = {{IDOK, ::ui(L"前往下载", L"前往下載", L"Download")},
-                                         {IDCANCEL, ::ui(L"以后再说", L"以後再說", L"Later")}};
+    const TASKDIALOG_BUTTON buttons[] = {{IDOK, accept}, {IDCANCEL, ::ui(L"以后再说", L"以後再說", L"Later")}};
     TASKDIALOGCONFIG dialog{};
     dialog.cbSize = sizeof dialog;
     dialog.hwndParent = IsWindowVisible(home) ? home : nullptr;
@@ -927,7 +919,7 @@ void showUpdate(const std::wstring& latest) {
     dialog.pszWindowTitle = L"BloodSnap";
     dialog.pszMainIcon = MAKEINTRESOURCEW(101);
     dialog.pszMainInstruction = title.c_str();
-    dialog.pszContent = text.c_str();
+    dialog.pszContent = text;
     dialog.cButtons = UINT(std::size(buttons));
     dialog.pButtons = buttons;
     dialog.nDefaultButton = IDOK;
@@ -936,10 +928,51 @@ void showUpdate(const std::wstring& latest) {
         return S_OK;
     };
     int chosen = 0;
-    if (FAILED(TaskDialogIndirect(&dialog, &chosen, nullptr, nullptr)) || chosen != IDOK) return;
-    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"https://github.com/margbug01/BloodSnap/releases/latest",
-                                                nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-        error(::ui(L"无法打开 GitHub 发布页。", L"無法開啟 GitHub 發布頁。", L"Could not open GitHub Releases."));
+    return SUCCEEDED(TaskDialogIndirect(&dialog, &chosen, nullptr, nullptr)) && chosen == IDOK;
+}
+
+void showUpdate(const Update& update) {
+    if (update.state == Update::Downloading) {
+        if (phase != Phase::Ready) return;
+        previewCopy(nullptr, ::ui(L"正在下载 ", L"正在下載 ", L"Downloading ") + update.version + L"…");
+        if (thumbnail) SetTimer(thumbnail, 1, 120000, nullptr);
+        return;
+    }
+    // A capture started meanwhile must not contain these windows.
+    if (phase != Phase::Ready) {
+        discardUpdate();
+    } else if (update.state == Update::Offline) {
+        previewCopy(nullptr, ::ui(L"检查更新失败，请检查网络后重试", L"檢查更新失敗，請檢查網路後重試", L"Could not check for updates"));
+    } else if (update.state == Update::Current) {
+        previewCopy(nullptr, std::wstring(::ui(L"已是最新版本 ", L"已是最新版本 ", L"Up to date · ")) + BLOODSNAP_VERSION);
+    } else if (update.state == Update::Ready) {
+        const bool accepted = askUpdate(::ui(L"新版本 ", L"新版本 ", L"BloodSnap ") + update.version + ::ui(L" 已下载好", L" 已下載完成", L" is ready"),
+            ::ui(L"重启后完成更新，设置会保留。桌面贴图和暂存图片会清空，需要的请先保存。",
+                 L"重新啟動後完成更新，設定會保留。桌面貼圖和暫存圖片會清空，需要的請先儲存。",
+                 L"Restart to finish. Settings stay. Pinned and shelved images are cleared, so save what you need."),
+            ::ui(L"重启更新", L"重新啟動並更新", L"Restart"));
+        // A shortcut can start a capture while the question is open.
+        if (!accepted || phase != Phase::Ready) discardUpdate();
+        else if (installUpdate()) {
+            restartUpdated = true;
+            DestroyWindow(home);
+        } else {
+            discardUpdate();
+            error(::ui(L"无法替换程序文件，仍在使用原来的版本。", L"無法取代程式檔案，仍在使用原本的版本。",
+                       L"Could not replace the program. The current version is unchanged."));
+        }
+    } else {
+        const bool readOnly = update.state == Update::ReadOnly;
+        const bool accepted = askUpdate(::ui(L"发现新版本 ", L"發現新版本 ", L"Update available · ") + update.version,
+            readOnly ? ::ui(L"BloodSnap 所在的文件夹不能写入，无法自动更新。请手动下载后替换。", L"BloodSnap 所在的資料夾無法寫入，不能自動更新。請手動下載後取代。",
+                            L"BloodSnap cannot write to its own folder. Download the update and replace the files yourself.")
+                     : ::ui(L"自动下载没有完成，或文件没有通过校验。原来的版本不受影响，可以稍后重试或手动下载。", L"自動下載未完成，或檔案未通過驗證。原本的版本不受影響，可以稍後重試或手動下載。",
+                            L"The download failed or did not pass verification. Your current version is unchanged. Try again later or download it yourself."),
+            ::ui(L"手动下载", L"手動下載", L"Download"));
+        if (accepted && reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", releasePage, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            error(::ui(L"无法打开 GitHub 发布页。", L"無法開啟 GitHub 發布頁。", L"Could not open GitHub Releases."));
+    }
+    checkingUpdate = false;
 }
 
 void invoke(int action) {
@@ -1401,9 +1434,8 @@ LRESULT CALLBACK homeProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case updateMessage: {
-        std::unique_ptr<std::wstring> latest(reinterpret_cast<std::wstring*>(lp));
-        showUpdate(*latest);
-        checkingUpdate = false;
+        std::unique_ptr<Update> update(reinterpret_cast<Update*>(lp));
+        showUpdate(*update);
         return 0;
     }
     case trayMessage:
@@ -1658,6 +1690,10 @@ static int runApp(HINSTANCE app, LPWSTR args) {
 
     installTray();
     if (!autostart && tray.hWnd) showHome();
+    if (!wcscmp(args, L"--updated")) {
+        std::thread(removeOldVersion).detach();
+        previewCopy(nullptr, std::wstring(::ui(L"已更新到 ", L"已更新到 ", L"Updated to ")) + BLOODSNAP_VERSION);
+    }
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -1678,7 +1714,8 @@ static int runApp(HINSTANCE app, LPWSTR args) {
     }
 
     closePins();
-    if (guard) CloseHandle(guard);
+    if (guard) CloseHandle(guard); // The new version may only start once this is released.
+    if (restartUpdated) startInstalledVersion();
     Gdiplus::GdiplusShutdown(gdip);
     return static_cast<int>(message.wParam);
 }

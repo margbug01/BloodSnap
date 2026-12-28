@@ -39,6 +39,9 @@ if [[ $OSTYPE == msys* ]]; then
     g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
         scripts/test-windows-service.cpp win/service.cpp -lruntimeobject -lwinhttp -ladvapi32 -lole32 -o "$work/test.exe"
     python3 scripts/check-windows-service.py "$work/test.exe"
+    g++ -std=c++17 -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -Wall -Wextra -Werror -Os -static -Iwin \
+        scripts/test-windows-update.cpp win/updater.cpp -lwinhttp -lbcrypt -o "$work/test-update.exe"
+    "$work/test-update.exe"
     bash scripts/build-ink.sh windows-x64 "$work"
     g++ -std=c++17 -Os -static scripts/test-ink.cpp "$work"/ink-*.o -o "$work/test-ink.exe"
     "$work/test-ink.exe"
